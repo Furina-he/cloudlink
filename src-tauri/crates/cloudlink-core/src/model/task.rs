@@ -4,9 +4,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::delegation::ExecutionModeChoice;
 use super::env::EnvId;
 use super::guard::{InvocationSource, Operation};
 use super::memory::MemoryEntry;
+use super::remote::RemoteReturnScope;
 
 /// 任务状态（PRD §6.12、§8.8.7）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -129,6 +131,37 @@ impl TaskDeliveryChecks {
     }
 }
 
+/// 工作区文件改动的应用状态（PRD P12b：区分生成补丁、修改副本与原工作区已应用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "task.ts")]
+pub enum PatchApplyState {
+    PatchGenerated,
+    CopyModified,
+    WorkspaceApplied,
+}
+
+/// 远程直接编辑或委派执行产生的脱敏 Diff 记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "task.ts")]
+pub struct TaskFileDiff {
+    pub id: String,
+    pub workspace_id: String,
+    pub file_path: String,
+    pub unified_diff: String,
+    pub patch_state: PatchApplyState,
+    pub lines_added: u32,
+    pub lines_removed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verified_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub run_id: Option<String>,
+    pub created_at: String,
+}
+
 /// 单次执行／接力记录（PRD §3.6：同一任务可包含多次不同执行者或重试，各自有独立执行 ID）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +178,18 @@ pub struct TaskRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub executor: Option<InvocationSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub execution_mode: Option<ExecutionModeChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub executor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_run_ref: Option<String>,
     pub device_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -183,6 +228,27 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub current_executor: Option<InvocationSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub execution_mode: Option<ExecutionModeChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub executor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub return_scope: Option<RemoteReturnScope>,
+    /// 「先查，需要改再问我」：限定只读排查阶段，进入修改前暂停
+    #[serde(default)]
+    pub read_only_phase: bool,
     pub device_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -215,6 +281,8 @@ pub struct Task {
     pub operation_ids: Vec<String>,
     #[serde(default)]
     pub delivery: TaskDeliveryChecks,
+    #[serde(default)]
+    pub workspace_diffs: Vec<TaskFileDiff>,
     #[serde(default)]
     pub runs: Vec<TaskRun>,
     pub latest_handoff_revision: u64,

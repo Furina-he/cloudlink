@@ -2,6 +2,7 @@ import { CircleCheckIcon, ClockIcon, ShieldXIcon } from "lucide-react"
 
 import type { Operation } from "@/bindings"
 import { InvocationAvatar, invocationChannel, invocationName } from "@/components/app/InvocationAvatar"
+import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block"
 import {
   TraceCollapsible,
   TraceCollapsibleContent,
@@ -45,10 +46,22 @@ export function OperationLine({ op }: { op: Operation }) {
           {reason ? `${status.text}：${reason}` : status.text}
         </span>
         <span>{invocationName(op.caller)}</span>
-        <span>{invocationChannel(op.source)}</span>
+        <span>
+          {invocationChannel(op.source)}
+          {op.clientName ? ` · ${copy.execution.clientLabel(op.clientName)}` : ""}
+          {op.returnScope === "summary-only" ? ` · ${copy.execution.summaryOnlyTag}` : ""}
+        </span>
         {op.exitCode !== undefined && <span className="tabular-nums">{copy.execution.exitCode(op.exitCode)}</span>}
         {op.durationMs !== undefined && <span className="tabular-nums">{copy.execution.duration(formatDuration(op.durationMs))}</span>}
         <span className="font-mono">{op.cwd}</span>
+        {op.diff && (
+          <div className="mt-1 flex flex-col gap-1">
+            <span className="text-muted-foreground">{copy.execution.diffTitle}</span>
+            <CodeBlock size="sm">
+              <CodeBlockContent wrap>{op.diff}</CodeBlockContent>
+            </CodeBlock>
+          </div>
+        )}
         <span>{copy.operations.meta(formatDateTime(op.at), copy.env.long(op.envId), op.sessionId)}</span>
       </TraceCollapsibleContent>
     </TraceCollapsible>

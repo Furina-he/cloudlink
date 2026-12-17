@@ -9,6 +9,7 @@ mod memory;
 mod p4b;
 mod p4c;
 mod projects;
+pub mod remote;
 
 pub use memory::MemoryOrganizeMeta;
 pub use p4c::IngestClaim;
@@ -149,6 +150,8 @@ const MIGRATIONS: &[&str] = &[
     memory::MIGRATION,
     // v12: write receipts, migration tombstones and pending Markdown projections.
     memory::RETRY_MIGRATION,
+    // v13: P12 remote MCP clients, OAuth 2.1 tokens/codes/sessions, execution preferences and executors.
+    remote::MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

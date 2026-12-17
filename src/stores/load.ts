@@ -1,10 +1,12 @@
 // 首次加载与「重试」：各数据源互不依赖，同时发起，失败的各自记在自己的 error 里
 import { useAssetStore } from "./assets"
+import { useDelegationStore } from "./delegation"
 import { useDeliveryStore } from "./deliveries"
 import { useGuardStore } from "./guard"
 import { useMemoryStore } from "./memory"
 import { useNotesStore } from "./notes"
 import { useProjectStore } from "./projects"
+import { useRemoteStore } from "./remote"
 import { useSettingsStore } from "./settings"
 import { useSkillStore } from "./skills"
 import { useTargetStore } from "./targets"
@@ -26,6 +28,8 @@ export function loadAll() {
   void useNotesStore.getState().load()
   void useMemoryStore.getState().load()
   void useTaskStore.getState().load()
+  void useRemoteStore.getState().load()
+  void useDelegationStore.getState().load()
   void useSettingsStore.getState().load()
   // 检查更新失败不打扰用户（F-406），不计入下面的加载错误
   void useUpdateStore.getState().load()
@@ -43,6 +47,8 @@ export function useLoadError() {
     useNotesStore((s) => s.error),
     useMemoryStore((s) => s.error),
     useTaskStore((s) => s.error),
+    useRemoteStore((s) => s.error),
+    useDelegationStore((s) => s.error),
     useSettingsStore((s) => s.error),
   ]
   return errors.find(Boolean) ?? null

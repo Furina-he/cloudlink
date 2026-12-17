@@ -7,7 +7,17 @@ import { copy } from "@/lib/copy"
 import { cn } from "@/lib/utils"
 
 function knownCaller(caller?: InvocationSource) {
-  return caller?.agent && (caller.provenance === "self-reported" || caller.provenance === "hook" && caller.agent === "claude-code") ? caller : undefined
+  if (!caller) return undefined
+  if (caller.provenance === "remote-client") return caller
+  if (
+    caller.agent &&
+    (caller.provenance === "self-reported" ||
+      caller.provenance === "delegated-executor" ||
+      (caller.provenance === "hook" && caller.agent === "claude-code"))
+  ) {
+    return caller
+  }
+  return undefined
 }
 
 export const invocationName = (caller?: InvocationSource) => {
@@ -15,7 +25,16 @@ export const invocationName = (caller?: InvocationSource) => {
   return known ? copy.execution.sourceName(known.agent, known.provenance) : copy.execution.source
 }
 
-export const invocationChannel = (source?: OperationSource) => source === "runner" ? copy.execution.runnerSource : source === "hook" ? copy.execution.hookSource : copy.execution.unknownChannel
+export const invocationChannel = (source?: OperationSource) =>
+  source === "runner"
+    ? copy.execution.runnerSource
+    : source === "hook"
+      ? copy.execution.hookSource
+      : source === "remote-mcp"
+        ? copy.execution.remoteMcpSource
+        : source === "delegated"
+          ? copy.execution.delegatedSource
+          : copy.execution.unknownChannel
 
 /** The caller and execution channel are separate facts; historical records never inherit a brand. */
 export function InvocationAvatar({ caller, channel }: { caller?: InvocationSource; channel?: OperationSource }) {

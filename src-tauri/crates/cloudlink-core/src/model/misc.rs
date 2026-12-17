@@ -29,6 +29,8 @@ pub enum ActivityKind {
     Project,
     Memory,
     Task,
+    Remote,
+    Executor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -79,6 +81,24 @@ pub enum ActivityMessageId {
     TaskSaved,
     TaskStatusUpdated,
     TaskDeleted,
+    /// P12a–c：远程接入、隧道、客户端授权与任务委派活动
+    RemoteEnabled,
+    RemoteDisabled,
+    TunnelConnected,
+    TunnelReconnecting,
+    TunnelError,
+    RemoteClientCreated,
+    RemoteClientUpdated,
+    RemoteClientRevoked,
+    RemoteTokensRotated,
+    RemoteClientTested,
+    ExecutorDetected,
+    ExecutorEnabled,
+    ExecutorDisabled,
+    ExecutionPrefUpdated,
+    TaskDelegated,
+    TaskSwitched,
+    TaskCancelRequested,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -285,6 +305,18 @@ pub enum IpcErrorId {
     TaskScopeRequired,
     TaskEvidenceRequired,
     ScopeDenied,
+    RemoteDisabled,
+    RemoteStale,
+    RemotePortUnavailable,
+    TunnelBinaryMissing,
+    TunnelDownloadFailed,
+    TunnelConfigInvalid,
+    RemoteScopeConfirmationRequired,
+    ExecutorUnavailable,
+    DelegationDisabled,
+    WorkspaceConflict,
+    WorkspacePathBlocked,
+    PreferenceIntentRequired,
     Internal,
 }
 

@@ -1,4 +1,4 @@
-import { ChevronDownIcon, ChevronRightIcon, CopyIcon, KeyRoundIcon, PencilIcon, PlugIcon, RadarIcon, RefreshCwIcon, ServerIcon, Trash2Icon, type LucideIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronRightIcon, CopyIcon, KeyRoundIcon, PencilIcon, PlugIcon, RadarIcon, RadioIcon, RefreshCwIcon, ServerIcon, Trash2Icon, type LucideIcon } from "lucide-react"
 import { motion } from "motion/react"
 import { Fragment, useState, type ReactNode } from "react"
 
@@ -17,10 +17,12 @@ import { useGithubStore } from "@/stores/github"
 import { useConnectionStore } from "@/stores/connection"
 import { useTargetStore } from "@/stores/targets"
 import { isProbing, useProbeStore } from "@/stores/probe"
+import { selectAssetRemoteSummary, useRemoteStore } from "@/stores/remote"
 import { useUIStore } from "@/stores/ui"
 import { serverActions, useConverting } from "./actions"
 import { AgentPicker } from "./AgentPicker"
 import { isUnreachableByAgents } from "./includeState"
+import { RemoteAssetGrantDialog } from "./RemoteAssetGrantDialog"
 
 /** 状态点（DESIGN.md The Dot Not Stripe Rule）：实心带 3px 同色 soft 光晕；未验证是空心圈 */
 const DOT: Record<ConnState, string> = {
@@ -171,6 +173,12 @@ function RowShell({
   subtitle?: string
 }) {
   const { agents } = useAgentOptions()
+  const remoteOverview = useRemoteStore((s) => s.overview)
+  const remoteEnabled = !!remoteOverview?.config.enabled
+  const remoteSummary = remoteEnabled
+    ? selectAssetRemoteSummary(remoteOverview.clients, asset.id)
+    : null
+  const [remoteDialogOpen, setRemoteDialogOpen] = useState(false)
   return (
     <motion.div
       role="listitem"
@@ -215,7 +223,35 @@ function RowShell({
           </div>
           <div className="relative z-10 flex shrink-0 items-center gap-3">
             {fix}
-            {agents.length > 0 && <AgentPicker asset={asset} agents={agents} compact />}
+            <div className="flex items-center">
+              {agents.length > 0 && <AgentPicker asset={asset} agents={agents} compact />}
+              {remoteEnabled && remoteSummary && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        data-remote-asset={asset.id}
+                        aria-pressed={remoteSummary.clients.length > 0}
+                        aria-label={copy.remote.rowButtonTip(remoteSummary.clients.map((c) => c.name))}
+                        onClick={() => setRemoteDialogOpen(true)}
+                        className={cn(
+                          "ml-2 inline-flex size-7 shrink-0 items-center justify-center rounded-control border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          remoteSummary.clients.length > 0
+                            ? "border-foreground/30 bg-pill text-foreground hover:bg-pill-hover"
+                            : "border-line bg-card text-muted-foreground hover:bg-pill hover:text-foreground"
+                        )}
+                      />
+                    }
+                  >
+                    <RadioIcon className="size-3.5" aria-hidden />
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {copy.remote.rowButtonTip(remoteSummary.clients.map((c) => c.name))}
+                  </TooltipContent>
+                </Tooltip>
+              )}
+            </div>
             <ChevronRightIcon aria-hidden className="pointer-events-none size-4 text-faint" />
           </div>
         </ContextMenuTrigger>
@@ -231,6 +267,9 @@ function RowShell({
           ))}
         </ContextMenuContent>
       </ContextMenu>
+      {remoteDialogOpen && (
+        <RemoteAssetGrantDialog asset={asset} onClose={() => setRemoteDialogOpen(false)} />
+      )}
     </motion.div>
   )
 }

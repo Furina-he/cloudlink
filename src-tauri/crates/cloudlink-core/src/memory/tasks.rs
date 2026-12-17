@@ -641,6 +641,10 @@ fn persist_task(
             idempotency_key: key.map(str::to_owned),
             initiator,
             executor: if manual { None } else { current_executor },
+            execution_mode: existing.as_ref().and_then(|t| t.execution_mode),
+            executor_id: existing.as_ref().and_then(|t| t.executor_id.clone()),
+            client_id: existing.as_ref().and_then(|t| t.client_id.clone()),
+            external_run_ref: None,
             device_label: device_label.clone(),
             env_id: env_id.clone(),
             channel,
@@ -689,6 +693,13 @@ fn persist_task(
         status,
         initiator,
         current_executor,
+        execution_mode: existing.as_ref().and_then(|t| t.execution_mode),
+        executor_id: existing.as_ref().and_then(|t| t.executor_id.clone()),
+        client_id: existing.as_ref().and_then(|t| t.client_id.clone()),
+        workspace_id: existing.as_ref().and_then(|t| t.workspace_id.clone()),
+        grant_revision: existing.as_ref().and_then(|t| t.grant_revision),
+        return_scope: existing.as_ref().and_then(|t| t.return_scope),
+        read_only_phase: existing.as_ref().is_some_and(|t| t.read_only_phase),
         device_label,
         env_id: env_id.clone(),
         revision: next_rev,
@@ -739,6 +750,10 @@ fn persist_task(
         delivery: input
             .delivery
             .or_else(|| existing.as_ref().map(|t| t.delivery.clone()))
+            .unwrap_or_default(),
+        workspace_diffs: existing
+            .as_ref()
+            .map(|t| t.workspace_diffs.clone())
             .unwrap_or_default(),
         runs,
         latest_handoff_revision: next_handoff_rev,

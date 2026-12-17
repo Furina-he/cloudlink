@@ -1,6 +1,7 @@
 // 手写契约（PRD §3.6、F-111、F-112）：项目与可选本机工作区
 import type { CliScopeKind, Mode } from "./asset"
 import type { CompileStatus } from "./compile"
+import type { ProjectExecutionPreference, ProjectRemoteAccess } from "./delegation"
 import type { Delivery, Inclusion } from "./delivery"
 import type { EnvId } from "./env"
 import type { Detail } from "./misc"
@@ -100,6 +101,8 @@ export interface Project {
   revision: number
   workspaces: ProjectWorkspace[]
   links: ProjectLink[]
+  remoteAccess: ProjectRemoteAccess
+  executionPref: ProjectExecutionPreference
   createdAt: string
   updatedAt: string
 }

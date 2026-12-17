@@ -7,6 +7,7 @@ use ts_rs::TS;
 use super::Detail;
 use super::asset::{CliScopeKind, Mode};
 use super::compile::CompileStatus;
+use super::delegation::{ProjectExecutionPreference, ProjectRemoteAccess};
 use super::delivery::{Delivery, Inclusion};
 use super::env::EnvId;
 
@@ -196,6 +197,12 @@ pub struct Project {
     pub revision: u64,
     pub workspaces: Vec<ProjectWorkspace>,
     pub links: Vec<ProjectLink>,
+    /// P12b–c：项目远程访问权限与返回约束，初始全部关闭，独立于执行偏好
+    #[serde(default)]
+    pub remote_access: ProjectRemoteAccess,
+    /// P12c：项目执行偏好（字段为 None 时继承全局设置）
+    #[serde(default)]
+    pub execution_pref: ProjectExecutionPreference,
     pub created_at: String,
     pub updated_at: String,
 }

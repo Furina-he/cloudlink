@@ -10,6 +10,7 @@ import type {
   AgentNote,
   Asset,
   AssetInput,
+  CancelTaskRunRequest,
   CliEnvState,
   CliProvider,
   CliScopeItem,
@@ -19,11 +20,16 @@ import type {
   CompilePreview,
   CompileStatus,
   ConnectionTestRequest,
+  CreateRemoteClientRequest,
+  CreateRemoteClientResult,
+  DelegateTaskRequest,
   Delivery,
   DeleteResult,
   DistributeResult,
   EnvId,
   Environment,
+  ExecutionOverview,
+  Executor,
   GuardRules,
   GuardStatus,
   GithubScopeRequest,
@@ -53,18 +59,30 @@ import type {
   ProjectInput,
   ProjectSaveResult,
   Relation,
+  RemoteClient,
+  RemoteConfigPatch,
+  RemoteOverview,
+  RemoteRevokeAllResult,
   SaveResult,
+  SetAssetRemoteGrantRequest,
+  SetExecutorEnabledRequest,
   Settings,
   SkillConfig,
   SshConfigStatus,
   SshHostList,
+  SwitchTaskExecutorRequest,
   Target,
   Task,
   TaskDetail,
   TaskInput,
   TaskQuery,
   TaskStatusUpdateRequest,
+  TestRemoteClientResult,
   TrayCopy,
+  UpdateExecutionConfigRequest,
+  UpdateProjectExecutionPrefRequest,
+  UpdateProjectRemoteAccessRequest,
+  UpdateRemoteClientGrantsRequest,
   UpdateStatus,
   Theme,
 } from "@/bindings"
@@ -212,6 +230,40 @@ export const ipc = {
   updateTaskStatus: (req: TaskStatusUpdateRequest) =>
     invoke<Task>("update_task_status", { req }),
   deleteTask: (id: string) => invoke<void>("delete_task", { id }),
+  /** P12a–b：远程接入、托管 cloudflared 隧道与按客户端授权 */
+  getRemoteOverview: () => invoke<RemoteOverview>("get_remote_overview"),
+  updateRemoteConfig: (patch: RemoteConfigPatch) =>
+    invoke<RemoteOverview>("update_remote_config", { patch }),
+  downloadCloudflared: () => invoke<RemoteOverview>("download_cloudflared"),
+  startRemoteServer: () => invoke<RemoteOverview>("start_remote_server"),
+  stopRemoteServer: () => invoke<RemoteOverview>("stop_remote_server"),
+  createRemoteClient: (req: CreateRemoteClientRequest) =>
+    invoke<CreateRemoteClientResult>("create_remote_client", { req }),
+  updateRemoteClientGrants: (req: UpdateRemoteClientGrantsRequest) =>
+    invoke<RemoteClient>("update_remote_client_grants", { req }),
+  setAssetRemoteGrant: (req: SetAssetRemoteGrantRequest) =>
+    invoke<RemoteClient>("set_asset_remote_grant", { req }),
+  testRemoteClient: (clientId: string) =>
+    invoke<TestRemoteClientResult>("test_remote_client", { clientId }),
+  revokeRemoteClient: (clientId: string) =>
+    invoke<RemoteClient>("revoke_remote_client", { clientId }),
+  revokeAllRemoteTokens: () =>
+    invoke<RemoteRevokeAllResult>("revoke_all_remote_tokens"),
+  /** P12c：任务执行偏好、已验证执行端与后台委派 */
+  getExecutionOverview: () => invoke<ExecutionOverview>("get_execution_overview"),
+  detectExecutors: () => invoke<ExecutionOverview>("detect_executors"),
+  updateExecutionConfig: (req: UpdateExecutionConfigRequest) =>
+    invoke<ExecutionOverview>("update_execution_config", { req }),
+  setExecutorEnabled: (req: SetExecutorEnabledRequest) =>
+    invoke<Executor>("set_executor_enabled", { req }),
+  updateProjectRemoteAccess: (req: UpdateProjectRemoteAccessRequest) =>
+    invoke<Project>("update_project_remote_access", { req }),
+  updateProjectExecutionPref: (req: UpdateProjectExecutionPrefRequest) =>
+    invoke<Project>("update_project_execution_pref", { req }),
+  delegateTask: (req: DelegateTaskRequest) => invoke<Task>("delegate_task", { req }),
+  switchTaskExecutor: (req: SwitchTaskExecutorRequest) =>
+    invoke<Task>("switch_task_executor", { req }),
+  cancelTaskRun: (req: CancelTaskRunRequest) => invoke<Task>("cancel_task_run", { req }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),
   getSettings: () => invoke<Settings>("get_settings"),

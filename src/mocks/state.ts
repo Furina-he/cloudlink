@@ -11,6 +11,8 @@ import type {
   CompileStatus,
   Delivery,
   EnvId,
+  Executor,
+  GlobalExecutionConfig,
   HandoffRevision,
   RuntimeStatus,
   Inclusion,
@@ -19,6 +21,11 @@ import type {
   MemoryMigrationStatus,
   MemoryRevision,
   Project,
+  ProjectExecutionPreference,
+  ProjectRemoteAccess,
+  RemoteClient,
+  RemoteConfig,
+  RemoteServerStatus,
   SaveResult,
   ServerAsset,
   Target,
@@ -27,6 +34,95 @@ import type {
 import { cliEnvStatus, handleOf } from "@/stores/assets"
 import * as fx from "./fixtures"
 import { compileSkill, toStatus } from "./lint"
+
+export const EMPTY_PROJECT_REMOTE: ProjectRemoteAccess = {
+  enabled: false,
+  allowMetadata: false,
+  allowWsRead: false,
+  allowWsEdit: false,
+  allowWsExec: false,
+  allowDelegate: false,
+  delegateOnly: false,
+  summaryOnly: false,
+}
+
+export const EMPTY_PROJECT_EXEC_PREF: ProjectExecutionPreference = {}
+
+export function defaultExecutors(ts = new Date().toISOString()): Executor[] {
+  return [
+    {
+      id: "exec_win_codex",
+      deviceId: "local",
+      deviceLabel: "本机",
+      envId: "windows",
+      agent: "codex",
+      label: "Codex · Windows",
+      binaryPath: "C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd",
+      version: "codex-cli 0.34.0",
+      enabled: false,
+      online: true,
+      available: true,
+      capabilities: {
+        canStart: true,
+        canQuery: true,
+        canCancel: true,
+        canResume: true,
+        enforcesScope: true,
+        returnsDiff: true,
+        supportsSummaryOnly: true,
+      },
+      verifiedAt: ts,
+      evidence: "codex --version / exec --help verified",
+    },
+    {
+      id: "exec_win_claude",
+      deviceId: "local",
+      deviceLabel: "本机",
+      envId: "windows",
+      agent: "claude-code",
+      label: "Claude Code · Windows",
+      binaryPath: "C:\\Users\\me\\.local\\bin\\claude.exe",
+      version: "2.1.14",
+      enabled: false,
+      online: true,
+      available: true,
+      capabilities: {
+        canStart: true,
+        canQuery: true,
+        canCancel: true,
+        canResume: true,
+        enforcesScope: true,
+        returnsDiff: true,
+        supportsSummaryOnly: true,
+      },
+      verifiedAt: ts,
+      evidence: "claude --version / -p --help verified",
+    },
+    {
+      id: "exec_wsl_codex",
+      deviceId: "local",
+      deviceLabel: "本机",
+      envId: fx.WSL,
+      agent: "codex",
+      label: "Codex · WSL Ubuntu-24.04",
+      enabled: false,
+      online: true,
+      available: false,
+      capabilities: {
+        canStart: false,
+        canQuery: false,
+        canCancel: false,
+        canResume: false,
+        enforcesScope: false,
+        returnsDiff: false,
+        supportsSummaryOnly: false,
+      },
+      unavailableReason: "binary-missing",
+      verifiedAt: ts,
+      evidence: "codex binary not found in WSL PATH",
+    },
+  ]
+}
 
 export const db = {
   environments: structuredClone(fx.environments),
@@ -71,6 +167,36 @@ export const db = {
   sharedMismatches: new Set<string>(),
   crossEnvironmentTargets: new Set<string>(),
   runtime: { state: "active", epoch: "mock-session", revision: 1, checkedAt: new Date().toISOString() } as RuntimeStatus,
+  remoteConfig: {
+    enabled: false,
+    tunnelMode: "quick",
+    namedTunnelTokenConfigured: false,
+    publicPort: 0,
+    allowUnauthenticatedInitialize: false,
+    revision: 1,
+  } as RemoteConfig,
+  namedTunnelToken: null as string | null,
+  remoteStatus: {
+    running: false,
+    tunnelState: "stopped",
+    reconnectAttempt: 0,
+    cloudflared: {
+      installed: true,
+      path: "C:\\Users\\me\\.cloudlink\\bin\\cloudflared.exe",
+      version: "cloudflared 2026.2.1",
+      managed: true,
+      downloading: false,
+    },
+    revision: 1,
+    checkedAt: new Date().toISOString(),
+  } as RemoteServerStatus,
+  remoteClients: [] as RemoteClient[],
+  executionConfig: {
+    defaultPreference: "ask-as-needed",
+    allowRemoteDelegation: false,
+    revision: 1,
+  } as GlobalExecutionConfig,
+  executors: defaultExecutors(),
 }
 
 /**
@@ -132,7 +258,7 @@ if (scenario === "delivery-failed") {
   d.status = "broken"
   d.statusDetail = { id: "path-unavailable" }
 }
-if (scenario === "website" || scenario === "projects" || scenario === "p11c") {
+if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12") {
   const cf = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")
   if (cf) {
     cf.cli.scope.push(
@@ -148,7 +274,7 @@ if (scenario === "website" || scenario === "projects" || scenario === "p11c") {
     )
   }
 }
-if (scenario === "projects" || scenario === "p11c") {
+if (scenario === "projects" || scenario === "p11c" || scenario === "p12") {
   const ts = fx.ago(2 * fx.HOUR)
   db.projects = [
     {
@@ -233,6 +359,8 @@ if (scenario === "projects" || scenario === "p11c") {
           updatedAt: ts,
         },
       ],
+      remoteAccess: { ...EMPTY_PROJECT_REMOTE },
+      executionPref: { ...EMPTY_PROJECT_EXEC_PREF },
       createdAt: ts,
       updatedAt: ts,
     },
@@ -284,12 +412,14 @@ if (scenario === "projects" || scenario === "p11c") {
           updatedAt: ts,
         },
       ],
+      remoteAccess: { ...EMPTY_PROJECT_REMOTE },
+      executionPref: { ...EMPTY_PROJECT_EXEC_PREF },
       createdAt: ts,
       updatedAt: ts,
     },
   ]
 }
-if (scenario === "p11c" || scenario === "projects") {
+if (scenario === "p11c" || scenario === "projects" || scenario === "p12") {
   const t1 = fx.ago(12 * 60 * 1000)
   const t0 = fx.ago(50 * 60 * 1000)
   const d1 = t1.slice(0, 10)
@@ -445,6 +575,7 @@ if (scenario === "p11c" || scenario === "projects") {
       status: "needs-verification",
       initiator: { agent: "claude-code", provenance: "self-reported" },
       currentExecutor: { agent: "codex", provenance: "self-reported" },
+      readOnlyPhase: false,
       deviceLabel: "本机",
       envId: "windows",
       revision: 2,
@@ -466,6 +597,24 @@ if (scenario === "p11c" || scenario === "projects") {
         deploy: { status: "unknown", summary: "上次发布超时，结果待核实" },
         onlineVerify: { status: "not-started", summary: "等待先核实部署结果" },
       },
+      workspaceDiffs:
+        scenario === "p12"
+          ? [
+              {
+                id: "diff_worker_1",
+                workspaceId: "ws_website",
+                filePath: "worker/index.js",
+                unifiedDiff:
+                  "--- a/worker/index.js\n+++ b/worker/index.js\n@@ -42,3 +42,3 @@\n-const asset = assets.find((a) => a.name.endsWith('.exe'))\n+const asset = assets.find((a) => a.name.endsWith('x64-setup.exe'))\n",
+                patchState: "workspace-applied",
+                linesAdded: 1,
+                linesRemoved: 1,
+                verifiedHash: "sha256:9f3c2a1b",
+                runId: "run_download_2",
+                createdAt: t1,
+              },
+            ]
+          : [],
       runs: [
         {
           id: "run_download_1",
@@ -534,6 +683,196 @@ if (scenario === "p11c" || scenario === "projects") {
       },
     ],
   }
+}
+if (scenario === "p12") {
+  const ts = fx.ago(5 * 60 * 1000)
+  db.remoteConfig = {
+    enabled: true,
+    tunnelMode: "quick",
+    namedTunnelTokenConfigured: false,
+    publicPort: 0,
+    allowUnauthenticatedInitialize: false,
+    revision: 2,
+  }
+  db.remoteStatus = {
+    running: true,
+    listenAddr: "127.0.0.1:47921",
+    publicUrl: "https://quiet-steel-demo.trycloudflare.com",
+    tunnelState: "running",
+    reconnectAttempt: 0,
+    cloudflared: {
+      installed: true,
+      path: "C:\\Users\\me\\.cloudlink\\bin\\cloudflared.exe",
+      version: "cloudflared 2026.2.1",
+      managed: true,
+      downloading: false,
+    },
+    revision: 2,
+    checkedAt: ts,
+  }
+  db.remoteClients = [
+    {
+      id: "rc_claude",
+      name: "Claude 手机端",
+      preset: "claude",
+      authMethod: "oauth-pkce",
+      oauthClientId: "oauth_claude_1",
+      revoked: false,
+      lastUsedAt: ts,
+      lastTestOk: true,
+      lastTestAt: ts,
+      capabilities: {
+        verified: true,
+        supportsElicitation: true,
+        supportsCards: true,
+        supportsStreaming: true,
+        supportsNotifications: true,
+        protocolVersion: "2025-03-26",
+        clientName: "Claude",
+        verifiedAt: ts,
+      },
+      assetGrants: [
+        {
+          assetId: "ast_hk_edge",
+          allowRead: true,
+          allowQuery: true,
+          allowChange: true,
+          allowDangerous: false,
+          includeFutureScope: false,
+          returnScope: "full",
+        },
+        {
+          assetId: "ast_cloudflare",
+          allowRead: true,
+          allowQuery: true,
+          allowChange: false,
+          allowDangerous: false,
+          includeFutureScope: false,
+          returnScope: "full",
+        },
+      ],
+      projectGrants: [
+        {
+          projectId: "prj_website",
+          allowMetadata: true,
+          allowMemory: true,
+          allowHandoff: true,
+          allowWsRead: true,
+          allowWsEdit: false,
+          allowWsExec: false,
+          allowDelegate: true,
+          delegateOnly: false,
+          returnScope: "full",
+        },
+      ],
+      revision: 2,
+      createdAt: fx.ago(2 * fx.HOUR),
+      updatedAt: ts,
+    },
+    {
+      id: "rc_orca",
+      name: "Orca 工作台",
+      preset: "orca",
+      authMethod: "bearer",
+      tokenPrefix: "clk_9a2f",
+      revoked: false,
+      lastUsedAt: ts,
+      lastTestOk: true,
+      lastTestAt: ts,
+      capabilities: {
+        verified: true,
+        supportsElicitation: false,
+        supportsCards: false,
+        supportsStreaming: true,
+        supportsNotifications: false,
+        protocolVersion: "2025-03-26",
+        clientName: "Orca",
+        verifiedAt: ts,
+      },
+      assetGrants: [
+        {
+          assetId: "ast_hk_edge",
+          allowRead: true,
+          allowQuery: true,
+          allowChange: false,
+          allowDangerous: false,
+          includeFutureScope: false,
+          returnScope: "summary-only",
+        },
+      ],
+      projectGrants: [],
+      revision: 1,
+      createdAt: fx.ago(fx.HOUR),
+      updatedAt: ts,
+    },
+  ]
+  db.executionConfig = {
+    defaultPreference: "ask-as-needed",
+    defaultDeviceId: "local",
+    defaultExecutorId: "exec_win_codex",
+    allowRemoteDelegation: true,
+    revision: 2,
+  }
+  db.executors = defaultExecutors(ts).map((e) =>
+    e.available ? { ...e, enabled: true } : e
+  )
+  const web = db.projects.find((p) => p.id === "prj_website")
+  if (web) {
+    web.remoteAccess = {
+      enabled: true,
+      allowMetadata: true,
+      allowWsRead: true,
+      allowWsEdit: true,
+      allowWsExec: true,
+      allowDelegate: true,
+      delegateOnly: false,
+      summaryOnly: false,
+    }
+    web.workspaces = web.workspaces.map((w) => ({
+      ...w,
+      remoteAccess: {
+        enabled: true,
+        readFiles: true,
+        editFiles: true,
+        runCommands: true,
+        delegateOnly: false,
+        summaryOnly: false,
+      },
+    }))
+    web.executionPref = {
+      mode: "prefer-delegate",
+      defaultDeviceId: "local",
+      defaultExecutorId: "exec_win_codex",
+    }
+  }
+  const task = db.tasks.find((t) => t.id === "tsk_download_fix")
+  if (task) {
+    task.executionMode = "delegate"
+    task.executorId = "exec_win_codex"
+    task.clientId = "rc_claude"
+    task.returnScope = "full"
+  }
+  db.operations.unshift({
+    id: "op_p12_remote_1",
+    assetId: "ast_hk_edge",
+    envId: "windows",
+    at: ts,
+    sessionId: "mcp_claude_1",
+    cwd: "D:\\desk\\Desktop\\cloudlink\\website",
+    command: "ws_edit_file worker/index.js",
+    decision: "allowed",
+    source: "remote-mcp",
+    caller: { agent: "claude-code", provenance: "remote-client" },
+    checked: true,
+    executionState: "succeeded",
+    durationMs: 145,
+    clientId: "rc_claude",
+    clientName: "Claude 手机端",
+    taskId: "tsk_download_fix",
+    workspaceId: "ws_website",
+    diff: "--- a/worker/index.js\n+++ b/worker/index.js\n@@ -42,3 +42,3 @@\n-const asset = assets.find((a) => a.name.endsWith('.exe'))\n+const asset = assets.find((a) => a.name.endsWith('x64-setup.exe'))\n",
+    returnScope: "full",
+  })
 }
 export const LATENCY = scenario === "slow" ? 1500 : 120
 

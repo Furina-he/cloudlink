@@ -3,6 +3,7 @@ import { mockIPC } from "@tauri-apps/api/mocks"
 
 import { agentHandlers } from "./handlers-agents"
 import { cliHandlers } from "./handlers-cli"
+import { delegationHandlers } from "./handlers-delegation"
 import { githubHandlers } from "./handlers-github"
 import { executionHandlers } from "./handlers-execution"
 import { connectionHandlers } from "./handlers-connection"
@@ -10,6 +11,7 @@ import { memoryHandlers } from "./handlers-memory"
 import { miscHandlers } from "./handlers-misc"
 import { probeHandlers } from "./handlers-probe"
 import { projectHandlers } from "./handlers-projects"
+import { remoteHandlers } from "./handlers-remote"
 import { serverHandlers } from "./handlers-servers"
 import { taskHandlers } from "./handlers-tasks"
 import { updateHandlers } from "./handlers-update"
@@ -38,6 +40,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
   ...projectHandlers,
   ...memoryHandlers,
   ...taskHandlers,
+  ...remoteHandlers,
+  ...delegationHandlers,
   ...agentHandlers,
   ...miscHandlers,
   ...updateHandlers,

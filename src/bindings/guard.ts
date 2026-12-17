@@ -24,7 +24,7 @@ export interface GuardStatus {
 }
 
 export type OperationDecision = "allowed" | "denied"
-export type OperationSource = "hook" | "runner"
+export type OperationSource = "hook" | "runner" | "remote-mcp" | "delegated"
 
 /** 拦下或标注的原因（8.6 判定流程） */
 export type GuardReasonId =
@@ -64,6 +64,13 @@ export type GuardReasonId =
   | "github-dangerous"
   /** 内容不可见的脚本，例如管道交给 shell 执行的下载内容 */
   | "opaque-script"
+  | "remote-unauthorized"
+  | "remote-scope-restricted"
+  | "workspace-credential-blocked"
+  | "workspace-path-violation"
+  | "workspace-conflict"
+  | "delegate-only-blocked"
+  | "delegation-disabled"
 
 /** 护栏判定过的一条命令（F-307） */
 export type { Operation, InvocationSource, InvocationProvenance } from "./generated/guard"

@@ -27,6 +27,12 @@ impl Db {
             [],
         )?;
         for table in [
+            "remote_sessions",
+            "remote_tokens",
+            "remote_oauth_codes",
+            "remote_oauth_clients",
+            "remote_clients",
+            "executors",
             "inclusions",
             "deliveries",
             "targets",

@@ -31,7 +31,9 @@ import { useUIStore, type AgentsPage } from "@/stores/ui"
 import { AgentList } from "./AgentList"
 import { compileLabel, useAgentOptions } from "./agentKeys"
 import { allowExamples, groupAllowlist } from "./guardGroups"
+import { RemoteAccessSection } from "./RemoteAccessSection"
 import { ConventionsBlock, HealthCheckRow, RelationsBlock } from "./SkillContentSection"
+import { TaskExecutionSection } from "./TaskExecutionSection"
 
 const EMPTY_CONFIG: SkillConfigValues = { relationNotes: [], hiddenRelations: [], conventions: [] }
 
@@ -306,6 +308,8 @@ export function AgentsView({ focusTitle }: { focusTitle: boolean }) {
                 </div>
                 <CompileLine />
                 <AgentList />
+                <RemoteAccessSection />
+                <TaskExecutionSection />
                 <ContentRows control={form.control} />
                 <EnvironmentsGroup />
               </>

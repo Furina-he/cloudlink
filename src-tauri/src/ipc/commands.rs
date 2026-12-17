@@ -16,6 +16,11 @@ use crate::model::asset::{
 };
 use crate::model::compile::{CompilePreview, CompileStatus, PreviewRequest, Relation, SkillConfig};
 use crate::model::connection::{ConnectionTestRequest, KeyCheck, KeyCheckRequest};
+use crate::model::delegation::{
+    CancelTaskRunRequest, DelegateTaskRequest, ExecutionOverview, Executor, SetExecutorEnabledRequest,
+    SwitchTaskExecutorRequest, UpdateExecutionConfigRequest, UpdateProjectExecutionPrefRequest,
+    UpdateProjectRemoteAccessRequest,
+};
 use crate::model::delivery::{AddCustomTargetRequest, Delivery, Inclusion, Target};
 use crate::model::env::{EnvId, Environment, SshConfigStatus, SshHostList};
 use crate::model::execution::RuntimeStatus;
@@ -29,6 +34,10 @@ use crate::model::misc::{ActivityItem, ActivityQuery, DeleteResult, SaveResult, 
 use crate::model::notes::AgentNote;
 use crate::model::project::{
     Project, ProjectDeleteResult, ProjectDiscoverRequest, ProjectDiscoverResult, ProjectInput, ProjectSaveResult,
+};
+use crate::model::remote::{
+    CreateRemoteClientRequest, CreateRemoteClientResult, RemoteClient, RemoteConfigPatch, RemoteOverview,
+    RemoteRevokeAllResult, SetAssetRemoteGrantRequest, TestRemoteClientResult, UpdateRemoteClientGrantsRequest,
 };
 use crate::model::task::{Task, TaskDetail, TaskInput, TaskQuery, TaskStatusUpdateRequest};
 
@@ -542,6 +551,124 @@ pub async fn update_task_status(state: State<'_, Arc<Backend>>, req: TaskStatusU
 #[tauri::command]
 pub async fn delete_task(state: State<'_, Arc<Backend>>, id: String) -> Result<()> {
     blocking(state, move |backend| backend.delete_task(&id)).await
+}
+
+#[tauri::command]
+pub async fn get_remote_overview(state: State<'_, Arc<Backend>>) -> Result<RemoteOverview> {
+    early(state, |backend| backend.get_remote_overview()).await
+}
+
+#[tauri::command]
+pub async fn update_remote_config(state: State<'_, Arc<Backend>>, patch: RemoteConfigPatch) -> Result<RemoteOverview> {
+    blocking(state, move |backend| backend.update_remote_config(patch)).await
+}
+
+#[tauri::command]
+pub async fn download_cloudflared(state: State<'_, Arc<Backend>>) -> Result<RemoteOverview> {
+    blocking(state, |backend| backend.download_cloudflared()).await
+}
+
+#[tauri::command]
+pub async fn start_remote_server(state: State<'_, Arc<Backend>>) -> Result<RemoteOverview> {
+    blocking(state, |backend| backend.start_remote_server()).await
+}
+
+#[tauri::command]
+pub async fn stop_remote_server(state: State<'_, Arc<Backend>>) -> Result<RemoteOverview> {
+    blocking(state, |backend| backend.stop_remote_server()).await
+}
+
+#[tauri::command]
+pub async fn create_remote_client(
+    state: State<'_, Arc<Backend>>,
+    req: CreateRemoteClientRequest,
+) -> Result<CreateRemoteClientResult> {
+    blocking(state, move |backend| backend.create_remote_client(req)).await
+}
+
+#[tauri::command]
+pub async fn update_remote_client_grants(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateRemoteClientGrantsRequest,
+) -> Result<RemoteClient> {
+    blocking(state, move |backend| backend.update_remote_client_grants(req)).await
+}
+
+#[tauri::command]
+pub async fn set_asset_remote_grant(
+    state: State<'_, Arc<Backend>>,
+    req: SetAssetRemoteGrantRequest,
+) -> Result<RemoteClient> {
+    blocking(state, move |backend| backend.set_asset_remote_grant(req)).await
+}
+
+#[tauri::command]
+pub async fn test_remote_client(state: State<'_, Arc<Backend>>, client_id: String) -> Result<TestRemoteClientResult> {
+    blocking(state, move |backend| backend.test_remote_client(&client_id)).await
+}
+
+#[tauri::command]
+pub async fn revoke_remote_client(state: State<'_, Arc<Backend>>, client_id: String) -> Result<RemoteClient> {
+    blocking(state, move |backend| backend.revoke_remote_client(&client_id)).await
+}
+
+#[tauri::command]
+pub async fn revoke_all_remote_tokens(state: State<'_, Arc<Backend>>) -> Result<RemoteRevokeAllResult> {
+    blocking(state, |backend| backend.revoke_all_remote_tokens()).await
+}
+
+#[tauri::command]
+pub async fn get_execution_overview(state: State<'_, Arc<Backend>>) -> Result<ExecutionOverview> {
+    early(state, |backend| backend.get_execution_overview()).await
+}
+
+#[tauri::command]
+pub async fn detect_executors(state: State<'_, Arc<Backend>>) -> Result<ExecutionOverview> {
+    blocking(state, |backend| backend.detect_executors()).await
+}
+
+#[tauri::command]
+pub async fn update_execution_config(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateExecutionConfigRequest,
+) -> Result<ExecutionOverview> {
+    blocking(state, move |backend| backend.update_execution_config(req)).await
+}
+
+#[tauri::command]
+pub async fn set_executor_enabled(state: State<'_, Arc<Backend>>, req: SetExecutorEnabledRequest) -> Result<Executor> {
+    blocking(state, move |backend| backend.set_executor_enabled(req)).await
+}
+
+#[tauri::command]
+pub async fn update_project_remote_access(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateProjectRemoteAccessRequest,
+) -> Result<Project> {
+    blocking(state, move |backend| backend.update_project_remote_access(req)).await
+}
+
+#[tauri::command]
+pub async fn update_project_execution_pref(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateProjectExecutionPrefRequest,
+) -> Result<Project> {
+    blocking(state, move |backend| backend.update_project_execution_pref(req)).await
+}
+
+#[tauri::command]
+pub async fn delegate_task(state: State<'_, Arc<Backend>>, req: DelegateTaskRequest) -> Result<Task> {
+    blocking(state, move |backend| backend.delegate_task(req)).await
+}
+
+#[tauri::command]
+pub async fn switch_task_executor(state: State<'_, Arc<Backend>>, req: SwitchTaskExecutorRequest) -> Result<Task> {
+    blocking(state, move |backend| backend.switch_task_executor(req)).await
+}
+
+#[tauri::command]
+pub async fn cancel_task_run(state: State<'_, Arc<Backend>>, req: CancelTaskRunRequest) -> Result<Task> {
+    blocking(state, move |backend| backend.cancel_task_run(req)).await
 }
 
 #[tauri::command]

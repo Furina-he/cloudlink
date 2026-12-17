@@ -6,6 +6,7 @@ use ts_rs::TS;
 use super::Detail;
 use super::delivery::AgentBrand;
 use super::env::EnvId;
+use super::remote::RemoteReturnScope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
@@ -94,14 +95,23 @@ pub enum GuardReasonId {
     GithubDefaultBranch,
     GithubDangerous,
     OpaqueScript,
+    RemoteUnauthorized,
+    RemoteScopeRestricted,
+    WorkspaceCredentialBlocked,
+    WorkspacePathViolation,
+    WorkspaceConflict,
+    DelegateOnlyBlocked,
+    DelegationDisabled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 #[ts(export, export_to = "guard.ts")]
 pub enum OperationSource {
     Hook,
     Runner,
+    RemoteMcp,
+    Delegated,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -110,6 +120,8 @@ pub enum OperationSource {
 pub enum InvocationProvenance {
     Hook,
     SelfReported,
+    RemoteClient,
+    DelegatedExecutor,
     Unknown,
 }
 
@@ -130,6 +142,8 @@ impl InvocationSource {
             (self.provenance, self.agent),
             (InvocationProvenance::Hook, Some(AgentBrand::ClaudeCode))
                 | (InvocationProvenance::SelfReported, Some(_))
+                | (InvocationProvenance::RemoteClient, _)
+                | (InvocationProvenance::DelegatedExecutor, Some(_))
                 | (InvocationProvenance::Unknown, None)
         )
     }
@@ -174,6 +188,27 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub return_scope: Option<RemoteReturnScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

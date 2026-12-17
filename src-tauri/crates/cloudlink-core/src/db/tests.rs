@@ -432,6 +432,8 @@ fn migration_v10_starts_with_empty_projects_and_allows_same_name_projects() {
         revision: 1,
         workspaces: vec![],
         links: vec![],
+        remote_access: Default::default(),
+        execution_pref: Default::default(),
         created_at: testkit::NOW.into(),
         updated_at: testkit::NOW.into(),
     };
@@ -442,6 +444,8 @@ fn migration_v10_starts_with_empty_projects_and_allows_same_name_projects() {
         revision: 1,
         workspaces: vec![],
         links: vec![],
+        remote_access: Default::default(),
+        execution_pref: Default::default(),
         created_at: testkit::NOW.into(),
         updated_at: testkit::NOW.into(),
     };

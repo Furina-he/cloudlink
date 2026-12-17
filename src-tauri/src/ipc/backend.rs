@@ -68,7 +68,7 @@ pub(super) fn file_stamp(path: &Path) -> Option<(u64, u128)> {
 
 pub struct Backend {
     pub paths: Paths,
-    pub(super) db: Mutex<Db>,
+    pub(super) db: Arc<Mutex<Db>>,
     pub(super) envs: Mutex<Vec<EnvContext>>,
     pub(super) mutation: Mutex<()>,
     /// 本会话首次发现共用目录选择不一致；收窄后仍提示，明确开关一次后清除。
@@ -100,6 +100,10 @@ pub struct Backend {
     pub(super) autostart: std::sync::OnceLock<AutostartHook>,
     /// Runtime lease and in-memory approval ledger; raw commands are never serialized to disk.
     pub(super) execution: Mutex<super::execution::DesktopRuntime>,
+    /// P12a–b：远程接入数据面（PublicServer + 托管 cloudflared）
+    pub(super) remote: super::remote::RemoteService,
+    /// P12c：执行端探测与后台委派运行管理
+    pub(super) delegation: super::delegation::DelegationService,
 }
 
 pub type AutostartHook = Box<dyn Fn(bool) -> bool + Send + Sync>;
@@ -262,9 +266,12 @@ impl Backend {
             auto_check_updates,
             std::time::Instant::now(),
         ));
+        let isolated = paths.isolated || cfg!(test);
+        let remote = super::remote::RemoteService::new(&paths, isolated);
+        let delegation = super::delegation::DelegationService::new(isolated);
         let backend = Arc::new(Self {
             paths,
-            db: Mutex::new(db),
+            db: Arc::new(Mutex::new(db)),
             envs: Mutex::new(Vec::new()),
             mutation: Mutex::new(()),
             shared_mismatches: Mutex::new(BTreeSet::new()),
@@ -287,6 +294,8 @@ impl Backend {
             startup_environments: Mutex::new(None),
             autostart: std::sync::OnceLock::new(),
             execution: Mutex::new(execution),
+            remote,
+            delegation,
         });
         Ok(backend)
     }

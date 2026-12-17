@@ -964,6 +964,8 @@ fn projects_compile_only_confirmed_authorized_links_and_never_leak_workspace_pat
                 updated_at: testkit::NOW.into(),
             },
         ],
+        remote_access: Default::default(),
+        execution_pref: Default::default(),
         created_at: testkit::NOW.into(),
         updated_at: testkit::NOW.into(),
     };

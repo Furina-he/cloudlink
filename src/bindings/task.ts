@@ -1,7 +1,9 @@
 // 手写契约（P11c 任务与交接，PRD §3.6、F-315、§8.8.3、§8.8.7）
+import type { ExecutionModeChoice } from "./delegation"
 import type { EnvId } from "./env"
 import type { InvocationSource, Operation } from "./guard"
 import type { MemoryEntry } from "./memory"
+import type { RemoteReturnScope } from "./remote"
 
 export type TaskStatus =
   | "pending"
@@ -34,12 +36,31 @@ export interface TaskDeliveryChecks {
   onlineVerify: TaskDeliveryStep
 }
 
+export type PatchApplyState = "patch-generated" | "copy-modified" | "workspace-applied"
+
+export interface TaskFileDiff {
+  id: string
+  workspaceId: string
+  filePath: string
+  unifiedDiff: string
+  patchState: PatchApplyState
+  linesAdded: number
+  linesRemoved: number
+  verifiedHash?: string
+  runId?: string
+  createdAt: string
+}
+
 export interface TaskRun {
   id: string
   taskId: string
   idempotencyKey?: string
   initiator?: InvocationSource
   executor?: InvocationSource
+  executionMode?: ExecutionModeChoice
+  executorId?: string
+  clientId?: string
+  externalRunRef?: string
   deviceLabel: string
   envId?: EnvId
   channel: TaskChannel
@@ -60,6 +81,13 @@ export interface Task {
   status: TaskStatus
   initiator?: InvocationSource
   currentExecutor?: InvocationSource
+  executionMode?: ExecutionModeChoice
+  executorId?: string
+  clientId?: string
+  workspaceId?: string
+  grantRevision?: number
+  returnScope?: RemoteReturnScope
+  readOnlyPhase: boolean
   deviceLabel: string
   envId?: EnvId
   revision: number
@@ -75,6 +103,7 @@ export interface Task {
   nextSteps: string[]
   operationIds: string[]
   delivery: TaskDeliveryChecks
+  workspaceDiffs: TaskFileDiff[]
   runs: TaskRun[]
   latestHandoffRevision: number
   handoffArchived: boolean

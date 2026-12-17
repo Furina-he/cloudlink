@@ -51,7 +51,9 @@ import { useTaskStore } from "@/stores/tasks"
 import { useUIStore } from "@/stores/ui"
 import { evidenceText, PROJECT_LINK_ROLES } from "./linkHelpers"
 import { ProjectEditorDialog } from "./ProjectEditorDialog"
+import { ProjectExecutionSection } from "./ProjectExecutionSection"
 import { ProjectName } from "./ProjectName"
+import { ProjectRemoteSection } from "./ProjectRemoteSection"
 
 export function ProjectDetail({ project }: { project: Project }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
@@ -447,7 +449,16 @@ export function ProjectDetail({ project }: { project: Project }) {
               <PrefRow
                 warn={w.status !== "ok"}
                 label={w.label || w.path}
-                hint={copy.projects.workspaceMeta(w.deviceLabel, copy.env.long(w.envId), copy.mode[w.mode])}
+                hint={copy.projects.workspaceMeta(
+                  w.deviceLabel,
+                  copy.env.long(w.envId),
+                  copy.mode[w.mode],
+                  w.remoteAccess.delegateOnly
+                    ? copy.projects.workspaceRemoteState.delegateOnly
+                    : w.remoteAccess.enabled
+                      ? copy.projects.workspaceRemoteState.on
+                      : copy.projects.workspaceRemoteState.off
+                )}
               >
                 <CopyValue value={w.path} label={w.label || w.path} className="max-w-72" />
                 <Button type="button" variant="ghost" size="xs" onClick={() => setRemoveWsTarget(w)}>
@@ -479,11 +490,9 @@ export function ProjectDetail({ project }: { project: Project }) {
           )}
         </ListGroup>
 
-        <ListGroup id="project-remote" title={copy.projects.groups.remote}>
-          <PrefRow label={copy.projects.remoteTitle} hint={copy.projects.remoteHint}>
-            <span className="text-xs text-muted-foreground">{copy.projects.remoteOff}</span>
-          </PrefRow>
-        </ListGroup>
+        <ProjectExecutionSection project={project} />
+
+        <ProjectRemoteSection project={project} />
 
         <ListGroup
           id="project-memory"

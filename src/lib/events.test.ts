@@ -7,6 +7,9 @@ const fake = vi.hoisted(() => ({
   guard: vi.fn(),
   memory: vi.fn(),
   tasks: vi.fn(),
+  remote: vi.fn(),
+  executors: vi.fn(),
+  projects: vi.fn(),
   update: vi.fn(),
 }))
 
@@ -34,6 +37,15 @@ vi.mock("@/stores/memory", () => ({
 }))
 vi.mock("@/stores/tasks", () => ({
   useTaskStore: { getState: () => ({ refresh: fake.tasks }) },
+}))
+vi.mock("@/stores/remote", () => ({
+  useRemoteStore: { getState: () => ({ refresh: fake.remote }) },
+}))
+vi.mock("@/stores/delegation", () => ({
+  useDelegationStore: { getState: () => ({ refresh: fake.executors }) },
+}))
+vi.mock("@/stores/projects", () => ({
+  useProjectStore: { getState: () => ({ refresh: fake.projects }) },
 }))
 vi.mock("@/stores/operations", () => ({
   useOperationStore: { getState: () => ({ _onNew: vi.fn() }) },
@@ -117,6 +129,9 @@ describe("后端事件订阅", () => {
     for (const revision of [3, 2, 3]) {
       handlers.get("memory://changed")!({ payload: { entryId: "mem_1", revision } })
       handlers.get("tasks://changed")!({ payload: { taskId: "tsk_1", revision } })
+      handlers.get("remote://changed")!({ payload: { revision } })
+      handlers.get("executors://changed")!({ payload: { revision } })
+      handlers.get("projects://changed")!({ payload: { projectId: "prj_1", revision } })
     }
     expect(fake.connection).toHaveBeenCalledExactlyOnceWith(connection)
     expect(fake.guard).toHaveBeenCalledExactlyOnceWith(statuses)
@@ -124,9 +139,12 @@ describe("后端事件订阅", () => {
     expect(fake.setup).toHaveBeenCalledExactlyOnceWith(setup)
     expect(fake.memory).toHaveBeenCalledTimes(1)
     expect(fake.tasks).toHaveBeenCalledExactlyOnceWith("tsk_1")
+    expect(fake.remote).toHaveBeenCalledTimes(1)
+    expect(fake.executors).toHaveBeenCalledTimes(1)
+    expect(fake.projects).toHaveBeenCalledTimes(1)
     expect(handlers.has("execution://changed")).toBe(false)
     expect(handlers.has("execution://focus")).toBe(false)
-    expect(activeOffs).toHaveLength(15)
+    expect(activeOffs).toHaveLength(18)
     unsubscribe()
     for (const off of [...failedOffs, ...activeOffs])
       expect(off).toHaveBeenCalledTimes(1)

@@ -867,6 +867,8 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
             created_at: "2026-12-16T00:00:00Z".into(),
             updated_at: "2026-12-16T00:00:00Z".into(),
         }],
+        remote_access: Default::default(),
+        execution_pref: Default::default(),
         created_at: "2026-12-16T00:00:00Z".into(),
         updated_at: "2026-12-16T00:00:00Z".into(),
     };
@@ -892,6 +894,13 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
         epoch: None,
         exit_code: Some(0),
         duration_ms: Some(120),
+        client_id: None,
+        client_name: None,
+        task_id: None,
+        run_id: None,
+        workspace_id: None,
+        diff: None,
+        return_scope: None,
     })
     .unwrap();
 

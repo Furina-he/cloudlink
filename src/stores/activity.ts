@@ -23,6 +23,8 @@ export const OWN_ACTIVITY_KINDS: ActivityKind[] = [
   "project",
   "memory",
   "task",
+  "remote",
+  "executor",
   "update",
 ]
 

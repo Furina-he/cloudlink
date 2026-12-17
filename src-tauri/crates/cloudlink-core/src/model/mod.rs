@@ -4,6 +4,7 @@
 pub mod asset;
 pub mod compile;
 pub mod connection;
+pub mod delegation;
 pub mod delivery;
 pub mod env;
 pub mod execution;
@@ -14,6 +15,7 @@ pub mod misc;
 pub mod notes;
 pub mod probe;
 pub mod project;
+pub mod remote;
 pub mod task;
 
 use std::collections::BTreeMap;

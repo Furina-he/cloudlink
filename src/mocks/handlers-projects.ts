@@ -21,7 +21,7 @@ import type {
   WorkspaceStatus,
 } from "@/bindings"
 import { deriveRelations } from "./relations"
-import { db, fail, logActivity, newId, now, recompile } from "./state"
+import { db, EMPTY_PROJECT_EXEC_PREF, EMPTY_PROJECT_REMOTE, fail, logActivity, newId, now, recompile } from "./state"
 
 const DISABLED_REMOTE_ACCESS: WorkspaceRemoteAccess = {
   enabled: false,
@@ -482,6 +482,8 @@ function saveProject(input: ProjectInput): ProjectSaveResult {
     revision: (existing?.revision ?? 0) + 1,
     workspaces,
     links,
+    remoteAccess: existing?.remoteAccess ?? { ...EMPTY_PROJECT_REMOTE },
+    executionPref: existing?.executionPref ?? { ...EMPTY_PROJECT_EXEC_PREF },
     createdAt: existing?.createdAt ?? ts,
     updatedAt: ts,
   }

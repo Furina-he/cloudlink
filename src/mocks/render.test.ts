@@ -216,6 +216,17 @@ describe("mock Skill renderer", () => {
           updatedAt: "2026-12-17T00:00:00Z",
         },
       ],
+      remoteAccess: {
+        enabled: false,
+        allowMetadata: false,
+        allowWsRead: false,
+        allowWsEdit: false,
+        allowWsExec: false,
+        allowDelegate: false,
+        delegateOnly: false,
+        summaryOnly: false,
+      },
+      executionPref: {},
       createdAt: "2026-12-17T00:00:00Z",
       updatedAt: "2026-12-17T00:00:00Z",
     }

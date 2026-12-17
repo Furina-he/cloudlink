@@ -9,6 +9,8 @@ pub mod compile;
 #[cfg(feature = "storage")]
 pub mod db;
 #[cfg(feature = "storage")]
+pub mod delegation;
+#[cfg(feature = "storage")]
 pub mod env;
 #[cfg(feature = "storage")]
 pub mod error;
@@ -33,9 +35,13 @@ pub mod proc;
 #[cfg(feature = "storage")]
 pub mod projects;
 #[cfg(feature = "storage")]
+pub mod remote;
+#[cfg(feature = "storage")]
 pub mod ssh {
     pub mod validate;
 }
+#[cfg(feature = "storage")]
+pub mod workspace;
 
 #[cfg(all(feature = "storage", any(test, feature = "testkit")))]
 pub mod testkit;

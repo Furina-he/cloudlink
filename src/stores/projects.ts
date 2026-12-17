@@ -11,6 +11,8 @@ import type {
   ProjectLink,
   ProjectLinkRole,
   ProjectSaveResult,
+  UpdateProjectExecutionPrefRequest,
+  UpdateProjectRemoteAccessRequest,
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import { handleOf, type LoadStatus } from "./assets"
@@ -32,6 +34,8 @@ export interface ProjectState {
   save: (input: ProjectInput) => Promise<ProjectSaveResult>
   update: (id: string, build: (latest: Project) => ProjectInput) => Promise<ProjectSaveResult>
   verify: (id: string) => Promise<ProjectSaveResult>
+  updateRemoteAccess: (req: UpdateProjectRemoteAccessRequest) => Promise<Project>
+  updateExecutionPref: (req: UpdateProjectExecutionPrefRequest) => Promise<Project>
   remove: (id: string) => Promise<ProjectDeleteResult>
   _upsert: (project: Project) => void
 }
@@ -162,6 +166,36 @@ export const useProjectStore = create<ProjectState>()((set, get) => {
           throw toIpcError(e)
         } finally {
           set((s) => ({ verifyingIds: s.verifyingIds.filter((x) => x !== id) }))
+        }
+      }),
+
+    updateRemoteAccess: (req) =>
+      enqueue(req.projectId, async () => {
+        try {
+          const latest = get().byId[req.projectId]
+          const project = await ipc.updateProjectRemoteAccess({
+            ...req,
+            expectedRevision: req.expectedRevision ?? latest?.revision,
+          })
+          get()._upsert(project)
+          return project
+        } catch (e) {
+          throw toIpcError(e)
+        }
+      }),
+
+    updateExecutionPref: (req) =>
+      enqueue(req.projectId, async () => {
+        try {
+          const latest = get().byId[req.projectId]
+          const project = await ipc.updateProjectExecutionPref({
+            ...req,
+            expectedRevision: req.expectedRevision ?? latest?.revision,
+          })
+          get()._upsert(project)
+          return project
+        } catch (e) {
+          throw toIpcError(e)
         }
       }),
 

@@ -2,7 +2,8 @@
 
 pub mod cli;
 pub use cloudlink_core::{
-    compile, db, env, error, fsx, guard, memory, model, new_id, notes, operations, params, paths, proc, projects, time,
+    compile, db, delegation, env, error, fsx, guard, memory, model, new_id, notes, operations, params, paths, proc,
+    projects, remote, time, workspace,
 };
 pub mod deliver;
 mod desktop;
@@ -171,6 +172,26 @@ pub fn run() {
             ipc::commands::save_task,
             ipc::commands::update_task_status,
             ipc::commands::delete_task,
+            ipc::commands::get_remote_overview,
+            ipc::commands::update_remote_config,
+            ipc::commands::download_cloudflared,
+            ipc::commands::start_remote_server,
+            ipc::commands::stop_remote_server,
+            ipc::commands::create_remote_client,
+            ipc::commands::update_remote_client_grants,
+            ipc::commands::set_asset_remote_grant,
+            ipc::commands::test_remote_client,
+            ipc::commands::revoke_remote_client,
+            ipc::commands::revoke_all_remote_tokens,
+            ipc::commands::get_execution_overview,
+            ipc::commands::detect_executors,
+            ipc::commands::update_execution_config,
+            ipc::commands::set_executor_enabled,
+            ipc::commands::update_project_remote_access,
+            ipc::commands::update_project_execution_pref,
+            ipc::commands::delegate_task,
+            ipc::commands::switch_task_executor,
+            ipc::commands::cancel_task_run,
             ipc::commands::list_activity,
             ipc::commands::get_settings,
             ipc::commands::update_settings,

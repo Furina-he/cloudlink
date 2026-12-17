@@ -20,12 +20,15 @@ import { useAssetStore } from "@/stores/assets"
 import { useCliStore } from "@/stores/cli"
 import { onBackedUp, onTrayConfirmMode } from "@/stores/backups"
 import { useConnectionStore } from "@/stores/connection"
+import { useDelegationStore } from "@/stores/delegation"
 import { useDeliveryStore } from "@/stores/deliveries"
 import { useGuardStore } from "@/stores/guard"
 import { useMemoryStore } from "@/stores/memory"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
 import { useProbeStore } from "@/stores/probe"
+import { useProjectStore } from "@/stores/projects"
+import { useRemoteStore } from "@/stores/remote"
 import { useSkillStore } from "@/stores/skills"
 import { useTaskStore } from "@/stores/tasks"
 import { useUpdateStore } from "@/stores/update"
@@ -74,6 +77,15 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
       if (newer(`tasks/${payload.taskId}`, payload.revision)) {
         void useTaskStore.getState().refresh(payload.taskId === "*" ? undefined : payload.taskId)
       }
+    }),
+    listen<{ revision: number }>("remote://changed", ({ payload }) => {
+      if (newer("remote", payload.revision)) void useRemoteStore.getState().refresh()
+    }),
+    listen<{ revision: number }>("executors://changed", ({ payload }) => {
+      if (newer("executors", payload.revision)) void useDelegationStore.getState().refresh()
+    }),
+    listen<{ projectId: string; revision: number }>("projects://changed", ({ payload }) => {
+      if (newer(`projects/${payload.projectId}`, payload.revision)) void useProjectStore.getState().refresh()
     }),
     listen<{ item: ActivityItem }>("activity://new", (e) => {
       useActivityStore.getState()._onNew(e.payload.item)

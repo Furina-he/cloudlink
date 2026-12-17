@@ -351,7 +351,7 @@ fn isolated_include_status_and_reset_keep_original_backup_bytes() {
     }
 }
 
-fn server_input(server: &ServerAsset, id: Option<&str>) -> ServerAssetInput {
+pub(super) fn server_input(server: &ServerAsset, id: Option<&str>) -> ServerAssetInput {
     let connection = match server.connection.source {
         ConnectionSource::Managed => {
             let auth = server.connection.auth.as_ref().unwrap();

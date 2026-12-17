@@ -1,6 +1,7 @@
 import {
   BookMarkedIcon,
   CircleArrowUpIcon,
+  CpuIcon,
   FileCogIcon,
   FolderGit2Icon,
   FolderMinusIcon,
@@ -10,6 +11,7 @@ import {
   NotebookPenIcon,
   PlugIcon,
   RadarIcon,
+  RadioIcon,
   ShieldIcon,
   SquareTerminalIcon,
   TerminalIcon,
@@ -48,6 +50,8 @@ const KIND_ICON: Record<ActivityKind, LucideIcon> = {
   project: FolderGit2Icon,
   memory: BookMarkedIcon,
   task: ListChecksIcon,
+  remote: RadioIcon,
+  executor: CpuIcon,
   update: CircleArrowUpIcon,
 }
 

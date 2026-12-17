@@ -377,6 +377,13 @@ mod tests {
             epoch: None,
             exit_code: None,
             duration_ms: None,
+            client_id: None,
+            client_name: None,
+            task_id: None,
+            run_id: None,
+            workspace_id: None,
+            diff: None,
+            return_scope: None,
         };
         let item = ActivityItem {
             id: "act_op_atomic".into(),

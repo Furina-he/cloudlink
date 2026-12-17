@@ -317,6 +317,10 @@ impl Db {
             .ok_or_else(|| AppError::ipc_with(IpcErrorId::NotFound, p! {"id" => id}))
     }
 
+    pub fn upsert_task(&self, task: &Task) -> Result<()> {
+        self.upsert_task_with_handoff(task, None)
+    }
+
     pub(crate) fn upsert_task_with_handoff(&self, task: &Task, rev: Option<&HandoffRevision>) -> Result<()> {
         self.conn.execute(
             "INSERT INTO tasks (id, task_key, project_id, status, idempotency_key, updated_at, json)

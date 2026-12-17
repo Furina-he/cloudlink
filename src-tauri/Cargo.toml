@@ -34,7 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 guard-rules = { path = "crates/guard-rules" }
 cloudlink-core = { path = "crates/cloudlink-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process"] }
 ssh2-config = "0.9"
 keyring = { version = "3", features = ["windows-native"] }
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }

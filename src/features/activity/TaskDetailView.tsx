@@ -46,6 +46,7 @@ import { useMemoryStore } from "@/stores/memory"
 import { useProjectStore } from "@/stores/projects"
 import { isTaskEnded, useTaskStore } from "@/stores/tasks"
 import { useUIStore } from "@/stores/ui"
+import { TaskDelegateDialog } from "./TaskDelegateDialog"
 import { TaskHandoffDialog } from "./TaskHandoffDialog"
 import { TaskVerificationDialog } from "./TaskVerificationDialog"
 import { taskStatusTone } from "./TasksSection"
@@ -89,6 +90,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const [loadedTaskId, setLoadedTaskId] = useState<string | null>(detail ? taskId : null)
   const loading = !detail && loadedTaskId !== taskId
   const [busy, setBusy] = useState(false)
+  const [delegateOpen, setDelegateOpen] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
   const [verifyOpen, setVerifyOpen] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
@@ -162,13 +164,22 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   ) => {
     setBusy(true)
     try {
-      await useTaskStore.getState().updateStatus({
-        id: task.id,
-        expectedRevision: task.revision,
-        status: nextStatus,
-        runSummary: opts.runSummary,
-      })
-      toast.add({ title: opts.toastText, type: "success" })
+      if (nextStatus === "cancelled" && (task.executionMode === "delegate" || task.clientId)) {
+        await useTaskStore.getState().cancelRun({
+          taskId: task.id,
+          expectedRevision: task.revision,
+          reason: opts.runSummary,
+        })
+        toast.add({ title: copy.tasks.cancelRequestedToast, type: "success" })
+      } else {
+        await useTaskStore.getState().updateStatus({
+          id: task.id,
+          expectedRevision: task.revision,
+          status: nextStatus,
+          runSummary: opts.runSummary,
+        })
+        toast.add({ title: opts.toastText, type: "success" })
+      }
     } catch (e) {
       toastError(e)
     } finally {
@@ -226,6 +237,9 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
               {!ended && (
                 <>
+                  <Button variant="outline" size="sm" disabled={busy} onClick={() => setDelegateOpen(true)}>
+                    {copy.tasks.actionDelegate}
+                  </Button>
                   <Button variant="outline" size="sm" disabled={busy} onClick={() => setHandoffOpen(true)}>
                     <RefreshCwIcon data-icon="inline-start" />
                     {copy.tasks.actionHandoff}
@@ -286,6 +300,18 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
             </span>
             <span aria-hidden className="text-faint">·</span>
             <span>{copy.tasks.metaLine(projectName ?? copy.tasks.noProject, initiatorLabel, executorLabel, task.deviceLabel)}</span>
+            {task.executionMode && (
+              <>
+                <span aria-hidden className="text-faint">·</span>
+                <span>{copy.tasks.modeBadge[task.executionMode]}</span>
+              </>
+            )}
+            {task.returnScope === "summary-only" && (
+              <>
+                <span aria-hidden className="text-faint">·</span>
+                <span>{copy.tasks.summaryOnlyBadge}</span>
+              </>
+            )}
             <span aria-hidden className="text-faint">·</span>
             <span className="font-mono">{task.id}</span>
           </div>
@@ -380,6 +406,33 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
           )}
         </ListGroup>
 
+        {task.workspaceDiffs.length > 0 && (
+          <ListGroup
+            id="task-diffs"
+            title={copy.tasks.diffsGroup}
+            count={task.workspaceDiffs.length}
+          >
+            {task.workspaceDiffs.map((diff) => (
+              <PrefRow
+                key={diff.id}
+                label={
+                  <span className="flex flex-wrap items-baseline gap-x-2">
+                    <span className="font-mono text-xs">{diff.filePath}</span>
+                    <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                      +{diff.linesAdded} / -{diff.linesRemoved} · {copy.tasks.patchState[diff.patchState]}
+                    </span>
+                  </span>
+                }
+                block
+              >
+                <CodeBlock size="sm">
+                  <CodeBlockContent wrap>{diff.unifiedDiff}</CodeBlockContent>
+                </CodeBlock>
+              </PrefRow>
+            ))}
+          </ListGroup>
+        )}
+
         {task.runs.length > 0 && (
           <ListGroup id="task-runs" title={copy.tasks.runsGroup} count={task.runs.length}>
             {[...task.runs].reverse().map((run) => {
@@ -462,6 +515,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
         )}
       </DetailPage>
 
+      {delegateOpen && <TaskDelegateDialog task={task} onClose={() => setDelegateOpen(false)} />}
       {handoffOpen && <TaskHandoffDialog task={task} onClose={() => setHandoffOpen(false)} />}
       {verifyOpen && <TaskVerificationDialog task={task} onClose={() => setVerifyOpen(false)} />}
 

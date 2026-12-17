@@ -5,7 +5,7 @@ import type { ActivityItem, ActivityQuery, Operation, OperationQuery, Settings }
 import * as fx from "./fixtures"
 import { setAutoCheck } from "./handlers-update"
 import { secretRule } from "./lint"
-import { aliasOf, assetById, db, fail, logActivity, now, recompile, saveSnapshot, scenario } from "./state"
+import { aliasOf, assetById, db, defaultExecutors, fail, logActivity, now, recompile, saveSnapshot, scenario } from "./state"
 
 function mergeNotes(items: { id: string; text?: string }[]) {
   if (items.length === 0 || items.length > 100 || new Set(items.map((i) => i.id)).size !== items.length) fail("settings-invalid")
@@ -94,10 +94,40 @@ function resetData() {
   if (!autoCheck) setAutoCheck(true)
   db.sshHosts.hosts.forEach((h) => (h.imported = false))
   db.skillConfig = { relationNotes: [], hiddenRelations: [], conventions: [] }
+  db.remoteConfig = {
+    enabled: false,
+    tunnelMode: "quick",
+    namedTunnelTokenConfigured: false,
+    publicPort: 0,
+    allowUnauthenticatedInitialize: false,
+    revision: db.remoteConfig.revision + 1,
+  }
+  db.namedTunnelToken = null
+  db.remoteStatus = {
+    ...db.remoteStatus,
+    running: false,
+    listenAddr: undefined,
+    publicUrl: undefined,
+    tunnelState: "stopped",
+    tunnelErrorId: undefined,
+    reconnectAttempt: 0,
+    nextRetrySec: undefined,
+    revision: db.remoteStatus.revision + 1,
+    checkedAt: now(),
+  }
+  db.remoteClients = []
+  db.executionConfig = {
+    defaultPreference: "ask-as-needed",
+    allowRemoteDelegation: false,
+    revision: db.executionConfig.revision + 1,
+  }
+  db.executors = defaultExecutors(now())
   recompile({ silent: true })
   void emit("guard://changed", { statuses: db.guard })
   void emit("memory://changed", { entryId: "*", revision: ++db.collectionRevision })
   void emit("tasks://changed", { taskId: "*", revision: ++db.collectionRevision })
+  void emit("remote://changed", { revision: db.remoteStatus.revision })
+  void emit("executors://changed", { revision: ++db.collectionRevision })
 }
 
 type Args = Record<string, unknown>

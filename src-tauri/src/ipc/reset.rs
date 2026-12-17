@@ -145,6 +145,7 @@ impl Backend {
                 db.begin_reset()?;
             }
             self.reset_epoch.fetch_add(1, Ordering::SeqCst);
+            self.stop_remote_on_exit();
             self.invalidate_execution_routes_locked()?;
             self.clear_execution_routes_locked()?;
             self.cancel_jobs_for_reset();
@@ -205,6 +206,18 @@ impl Backend {
             );
             self.emit("guard://changed", &serde_json::json!({ "statuses": [] }));
             self.emit_memory_snapshot(true);
+            if let Ok(overview) = self.get_remote_overview() {
+                self.emit(
+                    "remote://changed",
+                    &serde_json::json!({ "overview": overview, "revision": 1 }),
+                );
+            }
+            if let Ok(overview) = self.get_execution_overview() {
+                self.emit(
+                    "executors://changed",
+                    &serde_json::json!({ "overview": overview, "revision": 1 }),
+                );
+            }
             Ok(())
         })();
         match reset_result {

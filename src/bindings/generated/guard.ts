@@ -3,12 +3,13 @@ import type { AgentBrand } from "./delivery";
 import type { EnvId } from "./env";
 import type { ExecutionState } from "./execution";
 import type { Detail } from "./misc";
+import type { RemoteReturnScope } from "./remote";
 
 export type GuardDetailId = "entry-missing" | "self-test-failed" | "hooks-disabled" | "settings-invalid" | "interop-disabled";
 
 export type GuardPlanned = { entry: string, backupPath: string, };
 
-export type GuardReasonId = "read-only" | "credential-read" | "volume-delete" | "data-delete" | "host-reboot" | "firewall" | "ssh-config" | "critical-service" | "file-transfer" | "interactive" | "cli-env-export" | "cli-write" | "cli-destroy" | "cli-account" | "cli-scope" | "unparsed" | "execution-channel" | "execution-entry-mismatch" | "execution-consent-unverified" | "execution-rejected" | "execution-cancelled" | "execution-unavailable" | "runtime-protected" | "cli-identity" | "github-repo-delete" | "github-delete" | "github-default-force" | "github-dangerous" | "opaque-script";
+export type GuardReasonId = "read-only" | "credential-read" | "volume-delete" | "data-delete" | "host-reboot" | "firewall" | "ssh-config" | "critical-service" | "file-transfer" | "interactive" | "cli-env-export" | "cli-write" | "cli-destroy" | "cli-account" | "cli-scope" | "unparsed" | "execution-channel" | "execution-entry-mismatch" | "execution-consent-unverified" | "execution-rejected" | "execution-cancelled" | "execution-unavailable" | "runtime-protected" | "cli-identity" | "github-repo-delete" | "github-delete" | "github-default-force" | "github-dangerous" | "opaque-script" | "remote-unauthorized" | "remote-scope-restricted" | "workspace-credential-blocked" | "workspace-path-violation" | "workspace-conflict" | "delegate-only-blocked" | "delegation-disabled";
 
 export type GuardRuleGroup = { id: GuardReasonId, examples: Array<string>, };
 
@@ -18,17 +19,17 @@ export type GuardState = "active" | "not-installed" | "broken" | "unavailable";
 
 export type GuardStatus = { envId: EnvId, state: GuardState, detail?: Detail<GuardDetailId>, settingsPath: string, planned: GuardPlanned, deniedToday: number, checkedAt: string, };
 
-export type InvocationProvenance = "hook" | "self-reported" | "unknown";
+export type InvocationProvenance = "hook" | "self-reported" | "remote-client" | "delegated-executor" | "unknown";
 
 /**
  * Display metadata, never an authorization input. Missing historical metadata stays unknown.
  */
 export type InvocationSource = { agent?: AgentBrand, provenance: InvocationProvenance, };
 
-export type Operation = { id: string, assetId: string, envId: EnvId, at: string, sessionId: string, cwd: string, command: string, decision: OperationDecision, reasonId?: GuardReasonId, source?: OperationSource, caller?: InvocationSource, checked?: boolean, executionState?: ExecutionState, requestId?: string, epoch?: string, exitCode?: number, durationMs?: number, };
+export type Operation = { id: string, assetId: string, envId: EnvId, at: string, sessionId: string, cwd: string, command: string, decision: OperationDecision, reasonId?: GuardReasonId, source?: OperationSource, caller?: InvocationSource, checked?: boolean, executionState?: ExecutionState, requestId?: string, epoch?: string, exitCode?: number, durationMs?: number, clientId?: string, clientName?: string, taskId?: string, runId?: string, workspaceId?: string, diff?: string, returnScope?: RemoteReturnScope, };
 
 export type OperationDecision = "allowed" | "denied";
 
 export type OperationQuery = { assetId?: string, before?: string, limit: number, };
 
-export type OperationSource = "hook" | "runner";
+export type OperationSource = "hook" | "runner" | "remote-mcp" | "delegated";

@@ -184,6 +184,8 @@ impl Backend {
             revision: existing.as_ref().map(|p| p.revision + 1).unwrap_or(1),
             workspaces,
             links,
+            remote_access: existing.as_ref().map(|p| p.remote_access.clone()).unwrap_or_default(),
+            execution_pref: existing.as_ref().map(|p| p.execution_pref.clone()).unwrap_or_default(),
             created_at: existing
                 .as_ref()
                 .map(|p| p.created_at.clone())

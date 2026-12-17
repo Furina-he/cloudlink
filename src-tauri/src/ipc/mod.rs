@@ -4,6 +4,7 @@ mod assets;
 pub mod backend;
 mod cli_setup;
 pub mod commands;
+mod delegation;
 mod execution;
 mod feedback;
 mod github;
@@ -11,6 +12,7 @@ mod jobs;
 mod memory;
 mod projects;
 mod publication;
+mod remote;
 pub mod requests;
 mod reset;
 mod routes;
@@ -20,6 +22,8 @@ mod update;
 pub use backend::{Backend, EventSink, TauriEvents};
 pub use execution::begin_runtime;
 
+#[cfg(test)]
+mod p12_tests;
 #[cfg(test)]
 mod p4c_tests;
 #[cfg(test)]

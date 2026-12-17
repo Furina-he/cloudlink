@@ -1,0 +1,443 @@
+import { DownloadIcon, PlayIcon, PlusIcon, RotateCcwIcon, SquareIcon } from "lucide-react"
+import { useState } from "react"
+
+import type { RemoteClient, RemoteTunnelMode, RemoteTunnelState } from "@/bindings"
+import { CopyValue, FoldRow, ListGroup, PrefRow } from "@/components/app/SettingsList"
+import { StatusDot, type DotTone } from "@/components/app/StatusDot"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Spinner } from "@/components/ui/spinner"
+import { Switch } from "@/components/ui/switch"
+import { toast } from "@/components/ui/toast"
+import { toastError } from "@/features/servers/actions"
+import { copy } from "@/lib/copy"
+import { formatRelative } from "@/lib/format"
+import { useRemoteStore } from "@/stores/remote"
+import { NewRemoteClientDialog, RemoteClientGrantsDialog } from "./RemoteClientDialogs"
+
+function tunnelTone(state: RemoteTunnelState): DotTone {
+  if (state === "running") return "ok"
+  if (state === "error") return "err"
+  if (state === "starting" || state === "reconnecting") return "warn"
+  return "off"
+}
+
+export function RemoteAccessSection() {
+  const overview = useRemoteStore((s) => s.overview)
+  const busy = useRemoteStore((s) => s.busy)
+
+  const [newClientOpen, setNewClientOpen] = useState(false)
+  const [manageClient, setManageClient] = useState<RemoteClient | null>(null)
+  const [revokeTarget, setRevokeTarget] = useState<RemoteClient | null>(null)
+  const [confirmRotateAll, setConfirmRotateAll] = useState(false)
+  const [testingId, setTestingId] = useState<string | null>(null)
+  const [namedHost, setNamedHost] = useState("")
+  const [namedToken, setNamedToken] = useState("")
+
+  if (!overview) return null
+  const { config, status, clients } = overview
+  const activeClients = clients.filter((c) => !c.revoked)
+  const mcpUrl = status.publicUrl ? `${status.publicUrl.replace(/\/+$/, "")}/mcp` : undefined
+
+  const toggleEnabled = (enabled: boolean) => {
+    void useRemoteStore
+      .getState()
+      .updateConfig({ expectedRevision: config.revision, enabled })
+      .then(() => toast.add({ title: enabled ? copy.remote.enabledToast : copy.remote.disabledToast }))
+      .catch(toastError)
+  }
+
+  const changeMode = (tunnelMode: RemoteTunnelMode) => {
+    void useRemoteStore
+      .getState()
+      .updateConfig({ expectedRevision: config.revision, tunnelMode })
+      .catch(toastError)
+  }
+
+  const saveNamed = () => {
+    void useRemoteStore
+      .getState()
+      .updateConfig({
+        expectedRevision: config.revision,
+        tunnelMode: "named",
+        namedTunnelHostname: namedHost.trim() || config.namedTunnelHostname || "",
+        ...(namedToken.trim() ? { namedTunnelToken: namedToken.trim() } : {}),
+      })
+      .then(() => {
+        setNamedToken("")
+        toast.add({ title: copy.remote.namedSavedToast, type: "success" })
+      })
+      .catch(toastError)
+  }
+
+  const handleDownload = () => {
+    void useRemoteStore
+      .getState()
+      .downloadCloudflared()
+      .then(() => toast.add({ title: copy.remote.cloudflaredDownloadedToast, type: "success" }))
+      .catch(toastError)
+  }
+
+  const handleStartStop = () => {
+    const action = status.running
+      ? useRemoteStore.getState().stopServer()
+      : useRemoteStore.getState().startServer()
+    void action
+      .then(() =>
+        toast.add({ title: status.running ? copy.remote.tunnelStoppedToast : copy.remote.tunnelStartedToast })
+      )
+      .catch(toastError)
+  }
+
+  const handleTestClient = (client: RemoteClient) => {
+    setTestingId(client.id)
+    void useRemoteStore
+      .getState()
+      .testClient(client.id)
+      .then((res) =>
+        toast.add({
+          title: res.ok
+            ? copy.remote.clientTestOk(client.name, res.latencyMs)
+            : copy.remote.clientTestFailed(client.name),
+          type: res.ok ? "success" : "error",
+        })
+      )
+      .catch(toastError)
+      .finally(() => setTestingId(null))
+  }
+
+  const handleRevokeClient = () => {
+    if (!revokeTarget) return
+    const target = revokeTarget
+    void useRemoteStore
+      .getState()
+      .revokeClient(target.id)
+      .then(() => {
+        setRevokeTarget(null)
+        toast.add({ title: copy.remote.clientRevokedToast(target.name) })
+      })
+      .catch(toastError)
+  }
+
+  const handleRotateAll = () => {
+    void useRemoteStore
+      .getState()
+      .revokeAllTokens()
+      .then((res) => {
+        setConfirmRotateAll(false)
+        toast.add({ title: copy.remote.rotatedToast(res.revokedClients, res.revokedTokens) })
+      })
+      .catch(toastError)
+  }
+
+  return (
+    <>
+      <ListGroup
+        id="agents-remote"
+        title={copy.remote.sectionTitle}
+        action={
+          config.enabled ? (
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {copy.remote.clientCount(activeClients.length)}
+            </span>
+          ) : undefined
+        }
+      >
+        <PrefRow
+          label={copy.remote.enableTitle}
+          hint={config.enabled ? copy.remote.enableHintOn : copy.remote.enableHintOff}
+        >
+          <Switch
+            checked={config.enabled}
+            disabled={busy}
+            onCheckedChange={toggleEnabled}
+            aria-label={copy.remote.enableAria}
+          />
+        </PrefRow>
+
+        {config.enabled && (
+          <>
+            <PrefRow
+              label={copy.remote.tunnelModeTitle}
+              hint={
+                config.tunnelMode === "quick" ? copy.remote.tunnelModeHintQuick : copy.remote.tunnelModeHintNamed
+              }
+            >
+              <Select
+                value={config.tunnelMode}
+                disabled={busy}
+                onValueChange={(v) => changeMode(v as RemoteTunnelMode)}
+              >
+                <SelectTrigger size="sm" aria-label={copy.remote.tunnelModeTitle} className="w-56">
+                  <SelectValue>{(v: string) => copy.remote.tunnelMode[v as RemoteTunnelMode]}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="quick">{copy.remote.tunnelMode.quick}</SelectItem>
+                  <SelectItem value="named">{copy.remote.tunnelMode.named}</SelectItem>
+                </SelectContent>
+              </Select>
+            </PrefRow>
+
+            {config.tunnelMode === "named" && (
+              <div className="flex flex-col gap-2.5 bg-card-2 px-3.5 py-3">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                    <span>{copy.remote.namedHostnameLabel}</span>
+                    <Input
+                      value={namedHost || config.namedTunnelHostname || ""}
+                      onChange={(e) => setNamedHost(e.target.value)}
+                      placeholder={copy.remote.namedHostnamePlaceholder}
+                      className="h-8 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                    <span>{copy.remote.namedTokenLabel}</span>
+                    <Input
+                      type="password"
+                      value={namedToken}
+                      onChange={(e) => setNamedToken(e.target.value)}
+                      placeholder={
+                        config.namedTunnelTokenConfigured
+                          ? copy.remote.namedTokenConfigured
+                          : copy.remote.namedTokenPlaceholder
+                      }
+                      className="h-8 font-mono text-xs"
+                    />
+                  </label>
+                </div>
+                <div className="flex justify-end">
+                  <Button type="button" variant="outline" size="xs" disabled={busy} onClick={saveNamed}>
+                    {copy.remote.namedSave}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <PrefRow
+              warn={!status.cloudflared.installed}
+              label={copy.remote.cloudflaredTitle}
+              hint={
+                status.cloudflared.installed
+                  ? copy.remote.cloudflaredInstalled(status.cloudflared.version, status.cloudflared.managed)
+                  : copy.remote.cloudflaredMissing
+              }
+            >
+              {!status.cloudflared.installed && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={busy || status.cloudflared.downloading}
+                  onClick={handleDownload}
+                >
+                  {status.cloudflared.downloading ? (
+                    <Spinner data-icon="inline-start" aria-hidden />
+                  ) : (
+                    <DownloadIcon data-icon="inline-start" />
+                  )}
+                  {status.cloudflared.downloading
+                    ? copy.remote.cloudflaredDownloading
+                    : copy.remote.cloudflaredDownload}
+                </Button>
+              )}
+            </PrefRow>
+
+            <PrefRow
+              warn={status.tunnelState === "error" || status.tunnelState === "reconnecting"}
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <StatusDot tone={tunnelTone(status.tunnelState)} />
+                  <span>
+                    {copy.remote.tunnelStateTitle} · {copy.remote.tunnelState[status.tunnelState]}
+                  </span>
+                </span>
+              }
+              hint={
+                status.tunnelState === "reconnecting"
+                  ? copy.remote.tunnelReconnectHint(status.reconnectAttempt, status.nextRetrySec)
+                  : status.listenAddr
+                    ? `http://${status.listenAddr}`
+                    : copy.remote.publicUrlEmpty
+              }
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={busy || !status.cloudflared.installed}
+                onClick={handleStartStop}
+              >
+                {status.running ? (
+                  <SquareIcon data-icon="inline-start" />
+                ) : (
+                  <PlayIcon data-icon="inline-start" />
+                )}
+                {status.running ? copy.remote.tunnelStop : copy.remote.tunnelStart}
+              </Button>
+            </PrefRow>
+
+            {mcpUrl && (
+              <PrefRow label={copy.remote.publicUrlTitle}>
+                <CopyValue value={mcpUrl} label={copy.remote.publicUrlTitle} className="max-w-80" />
+              </PrefRow>
+            )}
+
+            <FoldRow label={copy.remote.advancedFold} hint={copy.remote.advancedFoldHint}>
+              <PrefRow label={copy.remote.allowUnauthInitTitle} hint={copy.remote.allowUnauthInitHint}>
+                <Switch
+                  checked={config.allowUnauthenticatedInitialize}
+                  disabled={busy}
+                  onCheckedChange={(on) =>
+                    void useRemoteStore
+                      .getState()
+                      .updateConfig({
+                        expectedRevision: config.revision,
+                        allowUnauthenticatedInitialize: on,
+                      })
+                      .catch(toastError)
+                  }
+                  aria-label={copy.remote.allowUnauthInitTitle}
+                />
+              </PrefRow>
+            </FoldRow>
+
+            <PrefRow label={copy.remote.clientsTitle} hint={copy.remote.clientsHint}>
+              <Button type="button" size="xs" onClick={() => setNewClientOpen(true)}>
+                <PlusIcon data-icon="inline-start" />
+                {copy.remote.addClient}
+              </Button>
+              {activeClients.length > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => setConfirmRotateAll(true)}
+                >
+                  <RotateCcwIcon data-icon="inline-start" />
+                  {copy.remote.rotateAll}
+                </Button>
+              )}
+            </PrefRow>
+
+            {clients.length === 0 ? (
+              <p className="px-3.5 py-3 text-xs text-muted-foreground">{copy.remote.noClients}</p>
+            ) : (
+              clients.map((client) => {
+                const capText = client.capabilities.verified
+                  ? copy.remote.clientCapVerified(client.capabilities.supportsElicitation)
+                  : copy.remote.clientCapUnverified
+                const meta = [
+                  copy.remote.preset[client.preset],
+                  copy.remote.authMethodShort[client.authMethod],
+                  client.revoked
+                    ? copy.remote.clientRevoked
+                    : copy.remote.clientGrantSummary(client.assetGrants.length, client.projectGrants.length),
+                ].join(" · ")
+                return (
+                  <PrefRow
+                    key={client.id}
+                    label={
+                      <span className="flex flex-wrap items-baseline gap-x-1.5">
+                        <span className={client.revoked ? "text-muted-foreground line-through" : undefined}>
+                          {client.name}
+                        </span>
+                        <span className="text-xs font-normal text-muted-foreground">· {meta}</span>
+                      </span>
+                    }
+                    hint={
+                      client.lastUsedAt
+                        ? `${formatRelative(client.lastUsedAt)} · ${capText}`
+                        : capText
+                    }
+                  >
+                    {client.revoked ? (
+                      <span className="text-xs text-muted-foreground">{copy.remote.clientRevoked}</span>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={testingId === client.id}
+                          onClick={() => handleTestClient(client)}
+                        >
+                          {testingId === client.id && <Spinner data-icon="inline-start" aria-hidden />}
+                          {testingId === client.id ? copy.remote.clientTesting : copy.remote.clientTest}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => setManageClient(client)}
+                        >
+                          {copy.remote.clientManage}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => setRevokeTarget(client)}
+                        >
+                          {copy.remote.clientRevoke}
+                        </Button>
+                      </>
+                    )}
+                  </PrefRow>
+                )
+              })
+            )}
+          </>
+        )}
+      </ListGroup>
+
+      {newClientOpen && <NewRemoteClientDialog onClose={() => setNewClientOpen(false)} />}
+      {manageClient && (
+        <RemoteClientGrantsDialog client={manageClient} onClose={() => setManageClient(null)} />
+      )}
+
+      <AlertDialog open={!!revokeTarget} onOpenChange={(o) => !o && setRevokeTarget(null)}>
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {revokeTarget ? copy.remote.clientRevokeTitle(revokeTarget.name) : ""}
+            </AlertDialogTitle>
+            <AlertDialogDescription>{copy.remote.clientRevokeDescription}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{copy.common.cancel}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={handleRevokeClient}>
+              {copy.remote.clientRevoke}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmRotateAll} onOpenChange={setConfirmRotateAll}>
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{copy.remote.rotateAllTitle}</AlertDialogTitle>
+            <AlertDialogDescription>{copy.remote.rotateAllDescription}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{copy.common.cancel}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={handleRotateAll}>
+              {copy.remote.rotateAllConfirm}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  )
+}

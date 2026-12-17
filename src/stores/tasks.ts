@@ -1,7 +1,17 @@
 // P11c 可持久化任务与交接 Store（PRD §3.6、F-315、§8.8.3、§8.8.7）
 import { create } from "zustand"
 
-import type { IpcError, Task, TaskDetail, TaskInput, TaskStatus, TaskStatusUpdateRequest } from "@/bindings"
+import type {
+  CancelTaskRunRequest,
+  DelegateTaskRequest,
+  IpcError,
+  SwitchTaskExecutorRequest,
+  Task,
+  TaskDetail,
+  TaskInput,
+  TaskStatus,
+  TaskStatusUpdateRequest,
+} from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import type { LoadStatus } from "./assets"
 
@@ -32,6 +42,9 @@ interface TaskState {
   loadDetail: (id: string) => Promise<TaskDetail>
   save: (input: TaskInput) => Promise<Task>
   updateStatus: (req: TaskStatusUpdateRequest) => Promise<Task>
+  delegate: (req: DelegateTaskRequest) => Promise<Task>
+  switchExecutor: (req: SwitchTaskExecutorRequest) => Promise<Task>
+  cancelRun: (req: CancelTaskRunRequest) => Promise<Task>
   remove: (id: string) => Promise<void>
 }
 
@@ -87,6 +100,24 @@ export const useTaskStore = create<TaskState>()((set, get) => ({
 
   updateStatus: async (req) => {
     const updated = await ipc.updateTaskStatus(req)
+    await get().refresh(updated.id)
+    return updated
+  },
+
+  delegate: async (req) => {
+    const updated = await ipc.delegateTask(req)
+    await get().refresh(updated.id)
+    return updated
+  },
+
+  switchExecutor: async (req) => {
+    const updated = await ipc.switchTaskExecutor(req)
+    await get().refresh(updated.id)
+    return updated
+  },
+
+  cancelRun: async (req) => {
+    const updated = await ipc.cancelTaskRun(req)
     await get().refresh(updated.id)
     return updated
   },

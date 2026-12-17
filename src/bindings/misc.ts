@@ -26,6 +26,10 @@ export type ActivityKind =
   | "memory"
   /** P11c 任务与交接 */
   | "task"
+  /** P12a–b 远程接入与隧道 */
+  | "remote"
+  /** P12c 执行端与任务委派 */
+  | "executor"
 
 export type ActivityMessageId =
   | "test-ok"
@@ -70,6 +74,23 @@ export type ActivityMessageId =
   | "task-saved"
   | "task-status-updated"
   | "task-deleted"
+  | "remote-enabled"
+  | "remote-disabled"
+  | "tunnel-connected"
+  | "tunnel-reconnecting"
+  | "tunnel-error"
+  | "remote-client-created"
+  | "remote-client-updated"
+  | "remote-client-revoked"
+  | "remote-tokens-rotated"
+  | "remote-client-tested"
+  | "executor-detected"
+  | "executor-enabled"
+  | "executor-disabled"
+  | "execution-pref-updated"
+  | "task-delegated"
+  | "task-switched"
+  | "task-cancel-requested"
 
 export interface ActivityItem {
   id: string
@@ -215,6 +236,18 @@ export type IpcErrorId =
   | "task-evidence-required"
   | "task-scope-required"
   | "scope-denied"
+  | "remote-disabled"
+  | "remote-stale"
+  | "remote-port-unavailable"
+  | "tunnel-binary-missing"
+  | "tunnel-download-failed"
+  | "tunnel-config-invalid"
+  | "remote-scope-confirmation-required"
+  | "executor-unavailable"
+  | "delegation-disabled"
+  | "workspace-conflict"
+  | "workspace-path-blocked"
+  | "preference-intent-required"
   | "internal"
 
 export interface Detail<I> {
