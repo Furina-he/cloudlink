@@ -333,40 +333,37 @@ pub fn resolve_execution(
             )
         }
         ExecutionPreference::PreferDelegate => {
-            if delegation_permitted {
-                if let Some(ex) = find_executor(executors, default_exec, default_dev) {
-                    if ex.ready_for_delegation() {
-                        return ExecutionResolution {
-                            kind: ExecutionResolutionKind::Delegate,
-                            effective_preference: eff_pref,
-                            source: pref_source,
-                            selected_mode: Some(ExecutionModeChoice::Delegate),
-                            selected_executor_id: Some(ex.id.clone()),
-                            device_label: Some(ex.device_label.clone()),
-                            read_only_phase: ctx.read_only_phase,
-                            delegate_only,
-                            summary_only,
-                            reason_id: None,
-                            options: Vec::new(),
-                            text_prompt: format!(
-                                "Following preference: delegating to {} on {}.",
-                                ex.label, ex.device_label
-                            ),
-                            can_remember_for_project: can_remember,
-                            preference_saved: false,
-                        };
-                    }
-                    return build_offline_or_unavailable_delegate(
-                        ex,
-                        eff_pref,
-                        pref_source,
-                        direct_allowed,
+            if delegation_permitted
+                && let Some(ex) = find_executor(executors, default_exec, default_dev)
+            {
+                if ex.ready_for_delegation() {
+                    return ExecutionResolution {
+                        kind: ExecutionResolutionKind::Delegate,
+                        effective_preference: eff_pref,
+                        source: pref_source,
+                        selected_mode: Some(ExecutionModeChoice::Delegate),
+                        selected_executor_id: Some(ex.id.clone()),
+                        device_label: Some(ex.device_label.clone()),
+                        read_only_phase: ctx.read_only_phase,
                         delegate_only,
                         summary_only,
-                        ctx.read_only_phase,
-                        &ready_executors,
-                    );
+                        reason_id: None,
+                        options: Vec::new(),
+                        text_prompt: format!("Following preference: delegating to {} on {}.", ex.label, ex.device_label),
+                        can_remember_for_project: can_remember,
+                        preference_saved: false,
+                    };
                 }
+                return build_offline_or_unavailable_delegate(
+                    ex,
+                    eff_pref,
+                    pref_source,
+                    direct_allowed,
+                    delegate_only,
+                    summary_only,
+                    ctx.read_only_phase,
+                    &ready_executors,
+                );
             }
             build_choice_resolution(
                 eff_pref,

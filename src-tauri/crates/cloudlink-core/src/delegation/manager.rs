@@ -294,10 +294,12 @@ impl DelegationDriver for FakeDelegationDriver {
     }
 }
 
+type ActiveRunEntry = (String, Arc<dyn DelegatedRunHandle>);
+
 /// 后台委派运行管理器：管理活跃执行句柄、幂等去重、状态同步、取消核实与双向切换
 pub struct DelegationManager {
     driver: Arc<dyn DelegationDriver>,
-    active: Mutex<HashMap<String, (String, Arc<dyn DelegatedRunHandle>)>>, // task_id -> (run_id, handle)
+    active: Mutex<HashMap<String, ActiveRunEntry>>, // task_id -> (run_id, handle)
 }
 
 impl DelegationManager {
@@ -591,22 +593,22 @@ impl DelegationManager {
         }
 
         // 先停止正在运行的旧委派进程；若停止无法核实，则阻断冲突切换并标为 needs-verification
-        if let Some((prev_run_id, handle)) = self.active.lock().unwrap().remove(&req.task_id) {
-            if !handle.cancel_and_verify() {
-                let mut blocked = existing;
-                blocked.status = TaskStatus::NeedsVerification;
-                blocked.result_unknown = true;
-                blocked.last_real_outcome = Some(
-                    "Previous execution could not be confirmed stopped; verify state before switching executor.".into(),
-                );
-                blocked.revision += 1;
-                blocked.updated_at = crate::time::format_rfc3339(now_secs);
-                if let Some(r) = blocked.runs.iter_mut().find(|r| r.id == prev_run_id) {
-                    r.status = TaskStatus::NeedsVerification;
-                }
-                db.upsert_task(&blocked)?;
-                return Ok(blocked);
+        if let Some((prev_run_id, handle)) = self.active.lock().unwrap().remove(&req.task_id)
+            && !handle.cancel_and_verify()
+        {
+            let mut blocked = existing;
+            blocked.status = TaskStatus::NeedsVerification;
+            blocked.result_unknown = true;
+            blocked.last_real_outcome = Some(
+                "Previous execution could not be confirmed stopped; verify state before switching executor.".into(),
+            );
+            blocked.revision += 1;
+            blocked.updated_at = crate::time::format_rfc3339(now_secs);
+            if let Some(r) = blocked.runs.iter_mut().find(|r| r.id == prev_run_id) {
+                r.status = TaskStatus::NeedsVerification;
             }
+            db.upsert_task(&blocked)?;
+            return Ok(blocked);
         }
 
         // 检查项目 delegate_only 约束：仅允许委派的项目禁止切回直接执行

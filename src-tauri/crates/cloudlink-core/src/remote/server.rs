@@ -7,6 +7,7 @@
 //! - `GET /oauth/authorize`、`POST /oauth/login`（无 CORS，防跨站读取）
 //! - `POST /oauth/token`、`POST /oauth/revoke`
 //! - `POST /mcp`、`GET /mcp`、`DELETE /mcp`（Streamable HTTP MCP）
+//!
 //! 绝不向此端口注册任何桌面管理接口、资产增删、档位切换、凭据管理或隧道配置路由。
 
 use std::collections::HashMap;
@@ -521,7 +522,7 @@ async fn handle_mcp_post(
             true,
         ),
         "tools/list" => {
-            if !validate_optional_session(headers, &ctx, &client.id, now_secs) {
+            if !validate_optional_session(headers, ctx, &client.id, now_secs) {
                 return unauthorized_mcp_response(issuer);
             }
             let tools = {
@@ -536,7 +537,7 @@ async fn handle_mcp_post(
         }
         "tools/call" => {
             let (session_ok, supports_elicitation) =
-                resolve_session_elicitation(headers, &ctx, &client, now_secs);
+                resolve_session_elicitation(headers, ctx, &client, now_secs);
             if !session_ok {
                 return unauthorized_mcp_response(issuer);
             }
