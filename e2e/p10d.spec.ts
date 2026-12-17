@@ -9,7 +9,7 @@ const SHOT_DIR = join(process.cwd(), "test-results", "p10d")
 
 async function saveShot(page: Page, name: string) {
   mkdirSync(SHOT_DIR, { recursive: true })
-  await page.screenshot({ path: join(SHOT_DIR, `${name}.png`) })
+  await page.screenshot({ path: join(SHOT_DIR, `${name}.png`), animations: "disabled" })
 }
 
 test.describe("P10d 验收：Skill 预览降噪、按文件归属告警与一键直达修复", () => {
@@ -72,6 +72,10 @@ test.describe("P10d 验收：Skill 预览降噪、按文件归属告警与一键
     await expect(dialog).not.toContainText(note)
     await dialog.getByRole("button", { name: "去编辑资料" }).click()
     await expect(profile.getByLabel("笔记")).toHaveValue(note)
+    const hint = profile.getByText(/这里的修改仅保存在本机/)
+    await hint.scrollIntoViewIfNeeded()
+    await expect(hint).toBeInViewport({ ratio: 1 })
+    await saveShot(page, "p11-legacy-notes-source")
   })
 
   test("按文件过滤告警 + 一键直达「去编辑资料」「导出设置」「查看资源」与次要「查看位置」", async ({ page }) => {

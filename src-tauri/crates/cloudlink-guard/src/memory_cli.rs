@@ -54,6 +54,7 @@ fn write_error(err: &AppError) {
     let message = match ipc.id {
         IpcErrorId::MemoryHasSecret => "Blocked: secret or credential detected. Remove sensitive values and rewrite.",
         IpcErrorId::MemoryHasInjection => "Blocked: prompt-injection pattern detected. Rewrite as plain factual notes.",
+        IpcErrorId::MemoryExportDisabled => "Remove server fields with export disabled before sharing the note.",
         IpcErrorId::MemoryConventionProtected => {
             "Blocked: user conventions cannot be overwritten automatically. Record a separate note referencing the conflict if needed."
         }

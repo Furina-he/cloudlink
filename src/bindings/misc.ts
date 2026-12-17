@@ -208,6 +208,7 @@ export type IpcErrorId =
   | "workspace-invalid"
   | "memory-has-secret"
   | "memory-has-injection"
+  | "memory-export-disabled"
   | "memory-stale"
   | "memory-convention-protected"
   | "task-stale"

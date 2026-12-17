@@ -230,6 +230,83 @@ fn migration_preserves_statuses_and_retry_is_idempotent() {
 }
 
 #[test]
+fn migrated_notes_obey_the_current_export_settings_and_do_not_reimport_profile_edits() {
+    let (_dir, paths, db) = setup();
+    let mut server = testkit::hk_edge();
+    server.notes = "Origin: 203.0.113.10\nCheck HTTPS first".into();
+    let scope = VisibilityScope::restricted([server.id.clone()]);
+    db.upsert_asset(&Asset::Vps(server.clone())).unwrap();
+    let status = migrate_legacy_notes(&paths, &db, 100).unwrap();
+    assert_eq!(status.migrated_asset_notes, 1);
+    assert_eq!(status.skipped_flagged_notes, 1);
+    let entry = db.list_memory_entries().unwrap().remove(0);
+    assert_eq!(entry.content, "Check HTTPS first");
+    server.notes = "Local draft after migration".into();
+    server.export.resolved_connection = true;
+    db.upsert_asset(&Asset::Vps(server.clone())).unwrap();
+    migrate_legacy_notes(&paths, &db, 110).unwrap();
+    assert_eq!(db.list_memory_entries().unwrap().len(), 1);
+
+    let note = AgentNote {
+        id: "note_origin".into(),
+        asset_id: server.id.clone(),
+        text: "Origin: 203.0.113.10".into(),
+        written_at: testkit::NOW.into(),
+        flags: vec![],
+        status: AgentNoteStatus::Pending,
+    };
+    db.upsert_note(&note).unwrap();
+    let promote = || {
+        promote_legacy_note(
+            &paths,
+            &db,
+            PromoteLegacyNoteRequest {
+                id: note.id.clone(),
+                text: None,
+            },
+            120,
+        )
+    };
+    let shared = promote().unwrap();
+    assert!(scope.entry_visible(&shared, &db.list_assets().unwrap(), &[]));
+    server.export.resolved_connection = false;
+    db.upsert_asset(&Asset::Vps(server)).unwrap();
+    assert!(!scope.entry_visible(&shared, &db.list_assets().unwrap(), &[]));
+    assert!(list_visible_revisions(&db, &scope, &shared.id).is_err());
+    assert_eq!(
+        list_visible_revisions(&db, &VisibilityScope::desktop(), &shared.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut clean = base_entry_input(MemoryScope::Asset, Some(&note.asset_id), "Origin", "Check HTTPS");
+    clean.id = Some(shared.id.clone());
+    save_entry(&paths, &db, clean, MemorySource::User, None, &VisibilityScope::desktop(), 125).unwrap();
+    let revisions = list_visible_revisions(&db, &scope, &shared.id).unwrap();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].revision, 2);
+    let second = AgentNote {
+        id: "note_origin_again".into(),
+        ..note
+    };
+    db.upsert_note(&second).unwrap();
+    let result = promote_legacy_note(
+        &paths,
+        &db,
+        PromoteLegacyNoteRequest {
+            id: second.id.clone(),
+            text: None,
+        },
+        130,
+    );
+    assert!(result.unwrap_err().is_ipc(IpcErrorId::MemoryExportDisabled));
+    assert_eq!(
+        db.get_note(&second.id).unwrap().unwrap().status,
+        AgentNoteStatus::Pending
+    );
+}
+
+#[test]
 fn committed_entry_survives_index_failure_and_retry() {
     let (_dir, paths, db) = setup();
     let root = fs::ensure_tree(&paths).unwrap();

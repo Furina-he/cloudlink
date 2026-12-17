@@ -14,6 +14,24 @@ export const INJECTION = /ignore[\s_-]*(all[\s_-]*)?previous|system[\s_-]*prompt
 
 export const secretRule = (text: string) => SECRET_RULES.find(([, re]) => re.test(text))?.[0] ?? null
 
+export function disabledExports(asset: Asset): [string, string][] {
+  if (asset.type !== "vps") return []
+  const fields: [string, string][] = []
+  if (!asset.export.resolvedConnection) {
+    const hosts = new Set([asset.connection.host, asset.connection.resolved?.hostname])
+    for (const host of hosts) {
+      if (host && !asset.servedHostnames.some((site) => site.toLowerCase() === host.toLowerCase())) fields.push(["HostName", host])
+    }
+  }
+  if (!asset.export.listeningPorts) {
+    for (const port of asset.listeningPorts) fields.push(["listeningPorts", `${port.addr}:${port.port}/${port.proto}`])
+  }
+  if (!asset.export.image) {
+    for (const service of asset.services) if (service.image) fields.push(["image", service.image])
+  }
+  return fields
+}
+
 const lineOf = (content: string, test: (line: string) => boolean) => {
   const i = content.split("\n").findIndex(test)
   return i < 0 ? undefined : i + 1
@@ -65,11 +83,10 @@ export function compileSkill(
       })
     }
     if (a.type === "cli") continue
-    const host = a.connection.host ?? a.connection.resolved?.hostname
-    if (!a.export.resolvedConnection && host) {
-      const line = lineOf(content, (l) => l.includes(host))
-      if (line) lint.push({ id: "export-disabled-field", level: "error", assetId: a.id, params: { alias, field: "HostName" }, file: path, line })
-      else if (a.notes.includes(host)) lint.push({ id: "export-disabled-field", level: "error", assetId: a.id, params: { alias, field: "HostName", source: "notes" }, file: path })
+    for (const [field, value] of disabledExports(a)) {
+      const line = lineOf(content, (l) => l.includes(value))
+      if (line) lint.push({ id: "export-disabled-field", level: "error", assetId: a.id, params: { alias, field }, file: path, line })
+      else if (a.notes.includes(value)) lint.push({ id: "export-disabled-field", level: "error", assetId: a.id, params: { alias, field, source: "notes" }, file: path })
     }
     for (const s of a.services.filter((x) => x.source === "probe" && INJECTION.test(x.name))) {
       lint.push({ id: "suspected-injection", level: "warning", assetId: a.id, params: { alias, source: "probe", value: s.name }, file: path, line: lineOf(content, (l) => l.includes(s.name)) })

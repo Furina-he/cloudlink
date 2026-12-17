@@ -13,7 +13,7 @@ import type {
   MemoryRevision,
   PromoteLegacyNoteRequest,
 } from "@/bindings"
-import { INJECTION, secretRule } from "./lint"
+import { disabledExports, INJECTION, secretRule } from "./lint"
 import { handleOf } from "@/stores/assets"
 import { db, fail, logActivity, newId, now } from "./state"
 
@@ -342,6 +342,7 @@ function promoteLegacyNote(req: PromoteLegacyNoteRequest): MemoryEntry {
   securityCheck(text)
 
   const asset = db.assets.find((a) => a.id === note.assetId) ?? fail("not-found")
+  if (disabledExports(asset).some(([, value]) => text.includes(value))) fail("memory-export-disabled")
   const ts = now()
   const slug = slugOf(handleOf(asset), "asset")
   const id = newId("mem")

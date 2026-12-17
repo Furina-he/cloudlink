@@ -128,6 +128,10 @@ test.describe("动态视图", () => {
 
     const secret = asks.getByRole("listitem").filter({ hasText: "需编辑" })
     await secret.getByRole("button", { name: "编辑" }).click()
+    await secret.getByRole("textbox").fill("源站地址 203.0.113.10")
+    await secret.getByRole("button", { name: "并入共享记忆" }).click()
+    await expect(toastText(page, /已关闭导出的信息/)).toBeVisible()
+    await expect(secret.getByRole("textbox")).toHaveValue("源站地址 203.0.113.10")
     await secret.getByRole("textbox").fill("部署配置位于 /opt/apps/api，更新前先检查服务状态。")
     await secret.getByRole("button", { name: "并入共享记忆" }).click()
     await expect(toastText(page, /已并入 香港边缘节点 的共享记忆/)).toBeVisible()

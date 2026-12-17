@@ -2,7 +2,7 @@
 import { GripVerticalIcon, PlusIcon, XIcon } from "lucide-react"
 import { useFieldArray, useFormContext } from "react-hook-form"
 import { Button } from "@/components/ui/button"
-import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
+import { Field, FieldDescription, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { Item, ItemActions, ItemContent } from "@/components/ui/item"
 import { Textarea } from "@/components/ui/textarea"
 import { copy } from "@/lib/copy"
@@ -69,7 +69,8 @@ export function RulesAndNotesFields() {
         <FieldGroup className="gap-3 px-3 py-3">
           <Field>
             <FieldLabel htmlFor="editor-notes">{copy.detail.rows.notes}</FieldLabel>
-            <Textarea id="editor-notes" rows={4} {...register("notes")} />
+            <Textarea id="editor-notes" aria-describedby="editor-notes-hint" rows={4} {...register("notes")} />
+            <FieldDescription id="editor-notes-hint" className="text-xs">{copy.detail.rows.notesHint}</FieldDescription>
           </Field>
         </FieldGroup>
       </div>

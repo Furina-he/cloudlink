@@ -172,6 +172,33 @@ impl Drop for MemoryFixture {
 }
 
 #[test]
+fn disabled_server_fields_cannot_be_shared_through_untagged_memory() {
+    let fx = MemoryFixture::new();
+    let rejected = fx.json_err(
+        &[
+            "memory",
+            "write",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--scope",
+            "global",
+            "--title",
+            "Connectivity check",
+            "--content",
+            "Check HTTPS first",
+            "--evidence",
+            "Origin: 203.0.113.10",
+        ],
+        b"",
+    );
+    assert_eq!(rejected["reasonId"], "memory-export-disabled");
+    let db = Db::open(&fx.root.join("data.db")).unwrap();
+    assert!(db.list_memory_entries().unwrap().is_empty());
+}
+
+#[test]
 fn handoff_load_reads_linked_offline_audit_and_retries_pending_files() {
     let fx = MemoryFixture::new();
     let args = [

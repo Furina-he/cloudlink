@@ -278,6 +278,7 @@ pub enum IpcErrorId {
     WorkspaceInvalid,
     MemoryHasSecret,
     MemoryHasInjection,
+    MemoryExportDisabled,
     MemoryStale,
     MemoryConventionProtected,
     TaskStale,

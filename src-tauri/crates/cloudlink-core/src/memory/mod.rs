@@ -134,14 +134,15 @@ impl VisibilityScope {
         let Some(allowed) = &self.allowed_asset_ids else {
             return true;
         };
-        if !entry.asset_ids.iter().all(|id| allowed.contains(id)) {
+        if !entry.asset_ids.iter().all(|id| allowed.contains(id))
+            || self
+                .check_memory_text(assets, &entry.title, &entry.content, entry.verification_evidence.as_deref())
+                .is_err()
+        {
             return false;
         }
         match entry.scope {
-            MemoryScope::Asset => {
-                entry.asset_id.as_deref().is_some_and(|id| allowed.contains(id))
-                    && !self.mentions_unauthorized_asset(&entry.content, assets)
-            }
+            MemoryScope::Asset => entry.asset_id.as_deref().is_some_and(|id| allowed.contains(id)),
             MemoryScope::Project => {
                 let Some(project) = entry
                     .project_id
@@ -150,20 +151,31 @@ impl VisibilityScope {
                 else {
                     return false;
                 };
-                if !self.project_visible(project) {
-                    return false;
-                }
-                if entry.asset_ids.is_empty() && !self.project_fully_visible(project) {
-                    return false;
-                }
-                !self.mentions_unauthorized_asset(&entry.title, assets)
-                    && !self.mentions_unauthorized_asset(&entry.content, assets)
+                self.project_visible(project) && (!entry.asset_ids.is_empty() || self.project_fully_visible(project))
             }
-            MemoryScope::Global => {
-                !self.mentions_unauthorized_asset(&entry.title, assets)
-                    && !self.mentions_unauthorized_asset(&entry.content, assets)
+            MemoryScope::Global => true,
+        }
+    }
+
+    fn check_memory_text(&self, assets: &[Asset], title: &str, content: &str, evidence: Option<&str>) -> Result<()> {
+        let Some(allowed) = &self.allowed_asset_ids else {
+            return Ok(());
+        };
+        let text = [title, content, evidence.unwrap_or_default()];
+        if text.iter().any(|value| self.mentions_unauthorized_asset(value, assets)) {
+            return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+        }
+        // Global and project notes may contain a server field even without an explicit asset ID.
+        for asset in assets {
+            if contains_disabled_export(asset, &text) {
+                return Err(AppError::ipc(if allowed.contains(asset.id()) {
+                    IpcErrorId::MemoryExportDisabled
+                } else {
+                    IpcErrorId::ScopeDenied
+                }));
             }
         }
+        Ok(())
     }
 
     /// 判断一条记忆修订是否可见（即使当前版本移除了某资源，含未授权资源的历史修订也不可披露）。
@@ -180,8 +192,17 @@ impl VisibilityScope {
         if !self.allows_all_assets(&rev.asset_ids) {
             return false;
         }
-        !self.mentions_unauthorized_asset(&rev.title, assets) && !self.mentions_unauthorized_asset(&rev.content, assets)
+        self.check_memory_text(assets, &rev.title, &rev.content, rev.verification_evidence.as_deref())
+            .is_ok()
     }
+}
+
+fn contains_disabled_export(asset: &Asset, texts: &[&str]) -> bool {
+    asset.as_server().is_some_and(|server| {
+        lint::disabled_exports(server)
+            .iter()
+            .any(|(_, value)| texts.iter().any(|text| text.contains(value)))
+    })
 }
 
 fn contains_identifier(haystack_lower: &str, needle_lower: &str) -> bool {
@@ -899,11 +920,7 @@ pub fn save_entry_with_activity(
     if !scope_guard.allows_all_assets(&asset_ids) {
         return Err(AppError::ipc(IpcErrorId::ScopeDenied));
     }
-    if scope_guard.mentions_unauthorized_asset(title, &assets)
-        || scope_guard.mentions_unauthorized_asset(content, &assets)
-    {
-        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
-    }
+    scope_guard.check_memory_text(&assets, title, content, evidence.as_deref())?;
 
     let default_topic = match input.scope {
         MemoryScope::Global => "conventions".to_string(),
@@ -1401,8 +1418,10 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
     let now_iso = time::format_rfc3339(now_secs);
     let mut changed = false;
 
-    // 1. 迁移各资产已并入的 `assets.notes`
-    for asset in &assets {
+    // After the first successful import, edits to the profile stay local. Explicitly
+    // merged inbox records below keep their own stable source IDs.
+    let legacy_profiles = if status.completed { &[][..] } else { assets.as_slice() };
+    for asset in legacy_profiles {
         let notes_text = asset.notes().trim();
         if notes_text.is_empty() {
             continue;
@@ -1420,10 +1439,8 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
             if db.memory_imported(&legacy_key)? {
                 continue;
             }
-            if security_check(&body).is_err() {
-                if !status.completed {
-                    status.skipped_flagged_notes = status.skipped_flagged_notes.saturating_add(1);
-                }
+            if security_check(&body).is_err() || contains_disabled_export(asset, &[&body]) {
+                status.skipped_flagged_notes = status.skipped_flagged_notes.saturating_add(1);
                 continue;
             }
             let title = derive_title(&body);
@@ -1495,7 +1512,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
             continue;
         }
         let body = note.text.trim();
-        if body.is_empty() || security_check(body).is_err() {
+        if body.is_empty() || security_check(body).is_err() || contains_disabled_export(asset, &[body]) {
             continue;
         }
         let written_date = normalize_written_date(Some(&note.written_at), now_secs);
@@ -1602,6 +1619,9 @@ pub fn promote_legacy_note(
     security_check(&body)?;
 
     let asset = db.require_asset(&note.asset_id)?;
+    if contains_disabled_export(&asset, &[&body]) {
+        return Err(AppError::ipc(IpcErrorId::MemoryExportDisabled));
+    }
     let legacy_key = format!("inbox-note:{}", note.id);
     if let Some(existing) = db.get_memory_by_legacy_key(&legacy_key)? {
         note.status = AgentNoteStatus::Merged;

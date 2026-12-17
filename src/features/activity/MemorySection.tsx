@@ -23,6 +23,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
 import { formatDay } from "@/lib/format"
+import { toIpcError } from "@/lib/ipc"
 import { useAssetStore } from "@/stores/assets"
 import { useMemoryStore } from "@/stores/memory"
 import { useNotesStore } from "@/stores/notes"
@@ -47,6 +48,7 @@ function LegacyNoteRow({ note }: { note: AgentNote }) {
       await useMemoryStore.getState().promoteLegacyNote({ id: note.id, text })
       toast.add({ title: copy.memory.legacyPromoted(name), type: "success" })
     } catch (e) {
+      if (toIpcError(e).id === "memory-export-disabled") setEditing(text ?? note.text)
       toastError(e)
     } finally {
       setBusy(false)

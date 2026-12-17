@@ -586,6 +586,7 @@ export const copy = {
         ? `检测到疑似密钥或凭据（${v(p, "rule")}），已拦截写入。删去敏感信息后再保存。`
         : "检测到疑似密钥或凭据，已拦截写入。删去敏感信息后再保存。",
     "memory-has-injection": () => "内容像是写给 Agent 的控制指令，已拦截写入。请改写为客观事实或约定。",
+    "memory-export-disabled": () => "笔记包含这项资源已关闭导出的信息，请删去后再并入。",
     "memory-stale": () => "这条共享记忆已在别处更新，请刷新后再保存。",
     "memory-convention-protected": () => "用户约定不能被自动覆盖，如需补充冲突发现请另记一条。",
     "task-scope-required": () => "请选择要交接的项目或资源。",
@@ -1061,7 +1062,7 @@ export const copy = {
       visibility: { public: "公开", private: "私有", internal: "内部" },
       reposEmpty: "还没有开放任何仓库",
       notes: "笔记",
-      notesHint: "你并入的 Agent 笔记会出现在这里，也可以直接编辑",
+      notesHint: "这里的修改仅保存在本机。要更新 Agent 使用的经验，请编辑共享记忆。",
     },
     authMethod: { password: "密码", key: "私钥", agent: "ssh-agent" },
     /** 折叠行（PRD 6.4）：默认收起，副行写摘要 */

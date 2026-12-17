@@ -6,7 +6,7 @@ use regex::Regex;
 
 use super::render::Rendered;
 use super::secrets::Scanner;
-use crate::model::asset::{Asset, FieldSource};
+use crate::model::asset::{Asset, FieldSource, ServerAsset};
 use crate::model::compile::{LintId, LintItem, LintLevel};
 use crate::params;
 use crate::time;
@@ -26,6 +26,49 @@ pub fn injection_regex() -> &'static Regex {
 
 pub fn looks_like_injection(s: &str) -> bool {
     injection_regex().is_match(s)
+}
+
+/// Apply the same exclusions to rendered Skill files and shared notes.
+pub(crate) fn disabled_exports(server: &ServerAsset) -> Vec<(&'static str, String)> {
+    let mut disabled = Vec::new();
+    if !server.export.resolved_connection {
+        for host in [
+            server.connection.host.as_deref(),
+            server.connection.resolved.as_ref().map(|r| r.hostname.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !host.is_empty()
+                && !server
+                    .served_hostnames
+                    .iter()
+                    .any(|site| site.eq_ignore_ascii_case(host))
+            {
+                disabled.push(("HostName", host.to_owned()));
+            }
+        }
+    }
+    if !server.export.listening_ports {
+        disabled.extend(
+            server
+                .listening_ports
+                .iter()
+                .map(|p| ("listeningPorts", format!("{}:{}/{}", p.addr, p.port, p.proto.as_str()))),
+        );
+    }
+    if !server.export.image {
+        disabled.extend(
+            server
+                .services
+                .iter()
+                .filter_map(|s| s.image.as_ref())
+                .filter(|i| !i.is_empty())
+                .map(|i| ("image", i.clone())),
+        );
+    }
+    disabled.dedup();
+    disabled
 }
 
 fn item(id: LintId, level: LintLevel, asset_id: Option<&str>, params: crate::model::Params) -> LintItem {
@@ -164,32 +207,7 @@ pub fn lint(input: &LintInput) -> Vec<LintItem> {
         let Some(s) = a.as_server() else { continue };
 
         // 已关闭导出的字段出现在产物里（错误，阻断发布）
-        let mut disabled: Vec<(&str, String)> = Vec::new();
-        if !s.export.resolved_connection {
-            let sites: Vec<String> = s.served_hostnames.iter().map(|h| h.to_lowercase()).collect();
-            for v in [
-                s.connection.host.clone(),
-                s.connection.resolved.as_ref().map(|x| x.hostname.clone()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !v.is_empty() && !sites.contains(&v.to_lowercase()) {
-                    disabled.push(("HostName", v));
-                }
-            }
-        }
-        if !s.export.listening_ports {
-            disabled.extend(
-                s.listening_ports
-                    .iter()
-                    .map(|p| ("listeningPorts", format!("{}:{}/{}", p.addr, p.port, p.proto.as_str()))),
-            );
-        }
-        if !s.export.image {
-            disabled.extend(s.services.iter().filter_map(|x| x.image.clone()).map(|i| ("image", i)));
-        }
-        'fields: for (field, value) in disabled {
+        'fields: for (field, value) in disabled_exports(s) {
             for f in &r.files {
                 // This exact bundled file has no resource input. Its loopback certificate
                 // check must not be mistaken for exporting a localhost server's address.

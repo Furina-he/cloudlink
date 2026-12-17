@@ -148,7 +148,7 @@ impl Fixture {
     }
 
     /// 和桌面应用一样只打开数据库：启动工作留给测试自己调用 `start`
-    fn unstarted() -> Self {
+    pub(super) fn unstarted() -> Self {
         Self::build(Arc::new(cli::EmptyRunner), false, false)
     }
 

@@ -328,11 +328,12 @@ mod tests {
 
     #[test]
     fn memory_and_task_updates_never_recompile_skill_and_reset_cleans_memory_dir() {
-        let fx = Fixture::new();
+        let fx = Fixture::unstarted();
         let mut hk = testkit::hk_edge();
         hk.notes = "- 2026-10-20: OpenResty config is under /opt/1panel/apps/openresty".into();
         let hk_id = hk.id.clone();
         fx.backend.database().unwrap().upsert_asset(&Asset::Vps(hk)).unwrap();
+        fx.backend.start(crate::ipc::startup::Start::Inline).unwrap();
         fx.backend.set_distribute(&hk_id, "claude-code", true).unwrap();
 
         let before_statuses = fx.backend.get_compile_status().unwrap();
