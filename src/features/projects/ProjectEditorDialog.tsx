@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react"
+import { useState } from "react"
+import { useWatch } from "react-hook-form"
 
 import type { Project, ProjectWorkspace } from "@/bindings"
 import { toast } from "@/components/ui/toast"
@@ -7,7 +8,8 @@ import { DraftDialog } from "@/features/servers/DraftDialog"
 import { copy } from "@/lib/copy"
 import { useProjectStore } from "@/stores/projects"
 import { draftLinkFromProjectLink, draftWorkspaceFromProjectWorkspace } from "./linkHelpers"
-import { ProjectFormFields, type ProjectDraft } from "./ProjectFormFields"
+import { ProjectFormFields } from "./ProjectFormFields"
+import { useProjectForm, type ProjectDraft } from "./projectForm"
 
 function draftOf(project: Project): ProjectDraft {
   return {
@@ -19,15 +21,13 @@ function draftOf(project: Project): ProjectDraft {
 }
 
 export function ProjectEditorDialog({ project, onClose }: { project: Project; onClose: () => void }) {
-  const initial = useMemo(() => draftOf(project), [project])
-  const [draft, setDraft] = useState<ProjectDraft>(initial)
+  const [initial] = useState(() => structuredClone(project))
+  const form = useProjectForm(draftOf(initial))
+  const name = useWatch({ control: form.control, name: "name" })
+  const { isDirty: dirty, isSubmitting: saving } = form.formState
   const [workspaceStates, setWorkspaceStates] = useState<Record<string, ProjectWorkspace>>(() =>
     Object.fromEntries(project.workspaces.map((w) => [`${w.envId}|${w.path.toLowerCase()}`, w]))
   )
-  const [busy, setBusy] = useState(false)
-
-  const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(initial), [draft, initial])
-
   const handleWorkspaceStates = (list: ProjectWorkspace[]) => {
     setWorkspaceStates((prev) => {
       const next = { ...prev }
@@ -36,26 +36,15 @@ export function ProjectEditorDialog({ project, onClose }: { project: Project; on
     })
   }
 
-  const handleSave = () => {
-    if (!draft.name.trim() || busy) return
-    setBusy(true)
-    void useProjectStore
-      .getState()
-      .save({
-        id: project.id,
-        expectedRevision: project.revision,
-        name: draft.name.trim(),
-        summary: draft.summary.trim(),
-        workspaces: draft.workspaces,
-        links: draft.links,
-      })
-      .then((res) => {
-        toast.add({ title: copy.projects.saved(res.project.name) })
-        onClose()
-      })
-      .catch(toastError)
-      .finally(() => setBusy(false))
-  }
+  const handleSubmit = form.handleSubmit(async (draft) => {
+    try {
+      const res = await useProjectStore.getState().save({ ...draft, id: initial.id, expectedRevision: initial.revision })
+      toast.add({ title: copy.projects.saved(res.project.name) })
+      onClose()
+    } catch (error) {
+      toastError(error)
+    }
+  })
 
   return (
     <DraftDialog
@@ -63,16 +52,15 @@ export function ProjectEditorDialog({ project, onClose }: { project: Project; on
       name={project.name}
       hint={copy.projects.form.editHint}
       dirty={dirty}
-      busy={busy}
-      saveEnabled={!!draft.name.trim()}
+      busy={saving}
+      saveEnabled={!!name.trim()}
       saveLabel={copy.projects.form.submitEdit}
       onClose={onClose}
-      onSave={handleSave}
+      onSave={() => void handleSubmit()}
     >
       <ProjectFormFields
         projectId={project.id}
-        draft={draft}
-        onChange={setDraft}
+        form={form}
         workspaceStates={workspaceStates}
         onWorkspaceStates={handleWorkspaceStates}
       />

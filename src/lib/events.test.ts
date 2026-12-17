@@ -114,8 +114,10 @@ describe("后端事件订阅", () => {
     handlers.get("update://changed")!({ payload: { status } })
     const setup = { id: "setup_fixture", provider: "cloudflare", envId: "windows", state: "waiting-login" }
     handlers.get("cli-setup://changed")!({ payload: setup })
-    handlers.get("memory://changed")!({ payload: {} })
-    handlers.get("tasks://changed")!({ payload: { taskId: "tsk_1" } })
+    for (const revision of [3, 2, 3]) {
+      handlers.get("memory://changed")!({ payload: { entryId: "mem_1", revision } })
+      handlers.get("tasks://changed")!({ payload: { taskId: "tsk_1", revision } })
+    }
     expect(fake.connection).toHaveBeenCalledExactlyOnceWith(connection)
     expect(fake.guard).toHaveBeenCalledExactlyOnceWith(statuses)
     expect(fake.update).toHaveBeenCalledExactlyOnceWith(status)

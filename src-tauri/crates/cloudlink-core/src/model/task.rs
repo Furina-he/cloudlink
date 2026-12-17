@@ -188,7 +188,7 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_real_outcome: Option<String>,
-    /// 上一次执行结果是否未知（超时/断线等）；为 true 时接手必须先核实现状，禁止自动重放。
+    // 上一次执行结果是否未知（超时/断线等）；为 true 时接手必须先核实现状，禁止自动重放。
     #[serde(default)]
     pub result_unknown: bool,
     #[serde(default)]

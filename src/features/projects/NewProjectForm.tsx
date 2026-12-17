@@ -1,5 +1,6 @@
 import { FolderGit2Icon } from "lucide-react"
 import { useState } from "react"
+import { useWatch } from "react-hook-form"
 
 import type { ProjectWorkspace } from "@/bindings"
 import { Button } from "@/components/ui/button"
@@ -13,7 +14,8 @@ import { LeaveDialog, useLeaveGuard } from "@/features/servers/LeaveDialog"
 import { copy } from "@/lib/copy"
 import { useProjectStore } from "@/stores/projects"
 import { useUIStore } from "@/stores/ui"
-import { ProjectFormFields, type ProjectDraft } from "./ProjectFormFields"
+import { ProjectFormFields } from "./ProjectFormFields"
+import { useProjectForm, type ProjectDraft } from "./projectForm"
 
 const EMPTY_DRAFT: ProjectDraft = {
   name: "",
@@ -23,17 +25,11 @@ const EMPTY_DRAFT: ProjectDraft = {
 }
 
 export function NewProjectForm() {
-  const [draft, setDraft] = useState<ProjectDraft>(EMPTY_DRAFT)
+  const form = useProjectForm(EMPTY_DRAFT)
+  const name = useWatch({ control: form.control, name: "name" })
+  const { isDirty: dirty, isSubmitting: saving } = form.formState
   const [workspaceStates, setWorkspaceStates] = useState<Record<string, ProjectWorkspace>>({})
-  const [saving, setSaving] = useState(false)
-
-  const dirty =
-    draft.name.trim().length > 0 ||
-    draft.summary.trim().length > 0 ||
-    draft.workspaces.length > 0 ||
-    draft.links.length > 0
-
-  const guard = useLeaveGuard(dirty && !saving, () => setDraft(EMPTY_DRAFT))
+  const guard = useLeaveGuard(dirty && !saving, () => form.reset())
 
   const handleWorkspaceStates = (list: ProjectWorkspace[]) => {
     setWorkspaceStates((prev) => {
@@ -43,25 +39,15 @@ export function NewProjectForm() {
     })
   }
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!draft.name.trim() || saving) return
-    setSaving(true)
+  const handleSubmit = form.handleSubmit(async (draft) => {
     try {
-      const res = await useProjectStore.getState().save({
-        name: draft.name.trim(),
-        summary: draft.summary.trim(),
-        workspaces: draft.workspaces,
-        links: draft.links,
-      })
+      const res = await useProjectStore.getState().save(draft)
       toast.add({ title: copy.projects.saved(res.project.name) })
       useUIStore.getState().selectProject(res.project.id, { force: true })
-    } catch (err) {
-      toastError(err)
-    } finally {
-      setSaving(false)
+    } catch (error) {
+      toastError(error)
     }
-  }
+  })
 
   return (
     <form onSubmit={(e) => void handleSubmit(e)} className="flex h-full min-h-0 flex-col">
@@ -73,8 +59,7 @@ export function NewProjectForm() {
       <ScrollArea layout="flex" className="min-h-0 flex-1">
         <div className="p-4 pb-6">
           <ProjectFormFields
-            draft={draft}
-            onChange={setDraft}
+            form={form}
             autoFocusName
             workspaceStates={workspaceStates}
             onWorkspaceStates={handleWorkspaceStates}
@@ -87,7 +72,7 @@ export function NewProjectForm() {
         <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => useUIStore.getState().closeInspector()}>
           {copy.common.cancel}
         </Button>
-        <Button type="submit" size="sm" disabled={saving || !draft.name.trim()}>
+        <Button type="submit" size="sm" disabled={saving || !name.trim()}>
           {saving && <Spinner data-icon="inline-start" aria-hidden />}
           {saving ? copy.projects.form.saving : copy.projects.form.submitCreate}
         </Button>

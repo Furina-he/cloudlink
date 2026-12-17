@@ -39,7 +39,7 @@ Only touch the owner/account and scope in each details file. Always use its runn
 ## Projects
 Project associations provide context only and never expand authorization or change resource modes.
 {% for p in projects %}
-- **{{ p.name }}**{% if p.summary %}: {{ p.summary }}{% endif %} — {{ p.items }}
+- **{{ p.name }}** (`{{ p.id }}`){% if p.summary %}: {{ p.summary }}{% endif %} — {{ p.items }}
 {% endfor %}
 {% endif %}
 
@@ -53,7 +53,7 @@ Each details file states its resource's mode.
 - Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.
 - Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.
 - No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.
-- If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.
+- For changes requiring approval, use `mcp__cloudlink__change` when connected. See `references/execution.md` for setup. If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.
 
 ## Rules for every resource
 {% for r in rules %}
@@ -71,4 +71,4 @@ Shared memory and task handoffs are read and updated on demand through the Cloud
   - `{{ handoff_list }}`
   - `{{ handoff_load }}`
 - Record durable findings (deployment steps, config paths, pitfalls) with `{{ memory_write }}`. Never write secrets, credentials, IP addresses, or transient state; user conventions take priority and every edit keeps revision history.
-- Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with `{{ handoff_save }}`. If a handoff flags an unknown last outcome, verify live state with `query` first and never auto-replay.
+- Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with `{{ handoff_save }}`. For a project, use `--project '<project-id>'` in place of `--asset`. To continue, use `--task '<task-id>' --expected-revision <revision>` from `handoff load` in place of the new task's asset and title. Link each relevant runner result with `--operation '<operationId>'`. Use a new request ID per save and reuse it for retries. If a handoff flags an unknown last outcome, verify live state with `query` first and never auto-replay.

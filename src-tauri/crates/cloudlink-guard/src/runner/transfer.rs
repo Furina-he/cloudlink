@@ -140,6 +140,7 @@ pub(super) fn run(
     route: &Value,
     input: &Value,
     timeout: Duration,
+    capture: bool,
     before: &mut dyn FnMut() -> Result<()>,
     started: &mut dyn FnMut() -> Result<()>,
 ) -> Result<process::Finished> {
@@ -218,10 +219,11 @@ pub(super) fn run(
             .lock()
             .write_all(b"{\"source\":\"cloudlink\",\"reasonId\":\"sftp-create-race\"}\n");
         let path = quote(&process::for_program(route, &stage)?)?;
-        process::stream(
+        process::drive(
             &spec,
             format!("put {path} {remote}\nquit\n").as_bytes(),
             timeout,
+            capture,
             before,
             started,
         )
@@ -229,10 +231,11 @@ pub(super) fn run(
         drop(placeholder);
         let spec = process::spec(manifest, route, input, None, true)?;
         let path = quote(&process::for_program(route, &stage)?)?;
-        let result = process::stream(
+        let result = process::drive(
             &spec,
             format!("get {remote_pattern} {path}\nquit\n").as_bytes(),
             timeout,
+            capture,
             before,
             started,
         )?;

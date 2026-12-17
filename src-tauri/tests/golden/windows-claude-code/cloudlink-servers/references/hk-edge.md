@@ -45,7 +45,4 @@ PowerShell:
     & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' put --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<localFile>' '<remoteFile>'
     & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' get --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<remoteFile>' '<localFile>'
 
-## Notes
-- 2026-10-31: The API is deployed from /opt/1panel/docker/compose/api with `docker compose up -d --build`.
-
 Live metrics such as free disk or memory are not recorded here; check them on the host when needed (e.g. `df -h`, `free -m`).

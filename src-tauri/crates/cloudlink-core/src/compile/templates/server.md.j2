@@ -79,10 +79,5 @@ PowerShell:
     {{ get_ps }}
 {% endif %}
 {% endif %}
-{% if notes %}
-
-## Notes
-{{ notes }}
-{% endif %}
 
 Live metrics such as free disk or memory are not recorded here; check them on the host when needed (e.g. `df -h`, `free -m`).

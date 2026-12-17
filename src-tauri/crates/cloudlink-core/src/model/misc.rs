@@ -281,6 +281,8 @@ pub enum IpcErrorId {
     MemoryStale,
     MemoryConventionProtected,
     TaskStale,
+    TaskScopeRequired,
+    TaskEvidenceRequired,
     ScopeDenied,
     Internal,
 }

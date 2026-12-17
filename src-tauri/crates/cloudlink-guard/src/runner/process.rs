@@ -457,7 +457,7 @@ fn reader<T: Read + Send + 'static>(mut stream: T, stderr: bool, sender: mpsc::S
     });
 }
 
-fn drive(
+pub(super) fn drive(
     spec: &Spec,
     stdin: &[u8],
     timeout: Duration,
@@ -575,15 +575,6 @@ fn drive(
     Ok(output)
 }
 
-pub(super) fn stream(
-    spec: &Spec,
-    stdin: &[u8],
-    timeout: Duration,
-    before: &mut dyn FnMut() -> Result<()>,
-    started: &mut dyn FnMut() -> Result<()>,
-) -> Result<Finished> {
-    drive(spec, stdin, timeout, false, before, started)
-}
 pub(super) fn capture(spec: &Spec, stdin: &[u8]) -> Result<Finished> {
     drive(spec, stdin, Duration::from_secs(10), true, &mut || Ok(()), &mut || {
         Ok(())

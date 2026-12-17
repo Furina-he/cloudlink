@@ -91,8 +91,12 @@ function detailHeading(a: Asset): string {
   return alias ? `${name} (${alias})` : name
 }
 
+function runnerPath(settings: Settings, envId: EnvId): string {
+  return `${inboxPath(settings.dataDir, envId).slice(0, -"/inbox".length)}/bin/cloudlink-guard.exe`
+}
+
 function runnerCommand(settings: Settings, envId: EnvId, op: string, assetId?: string, tail = "", powershell = false): string {
-  const path = `${inboxPath(settings.dataDir, envId).slice(0, -"/inbox".length)}/bin/cloudlink-guard.exe`
+  const path = runnerPath(settings, envId)
   const quote = (s: string) => powershell ? `'${s.replaceAll("'", "''")}'` : `'${s.replaceAll("'", "'\\''")}'`
   return `${powershell ? "& " : ""}${quote(path)} ${op}${op === "status" ? "" : ` --env ${quote(envId)}`}${assetId ? ` --asset ${quote(assetId)}` : ""}${tail ? ` ${tail}` : ""}`
 }
@@ -291,7 +295,6 @@ function renderCliDetails(a: CliAsset, aliasById: (id: string) => string | undef
             "| --- | --- | --- |",
             ...scope.map((x) => `| ${SCOPE_WORD[x.kind]} | ${code(x.name)} | ${(x.linkedAssetId && aliasById(x.linkedAssetId)) || "-"} |`),
           ]),
-    ...(a.notes.trim() ? ["", "## Notes", a.notes.trim()] : []),
     "",
   ].join("\n")
 }
@@ -345,7 +348,6 @@ export function renderDetails(a: ServerAsset, settings: Settings, envId: EnvId):
     "", "## Single-file transfer", "Only new destination paths, never overwrite, recurse, glob or resume. Upload is a write and binds the source digest; a changed source invalidates approval. Download refuses credential paths and follows no local links. Failure may leave remote partial data; do not delete user directories. The remote existence check is not an exclusive safe-publication guarantee.",
     ...entryLines(settings, envId, "put", a.id, "-- '<localFile>' '<remoteFile>'"),
     ...entryLines(settings, envId, "get", a.id, "-- '<remoteFile>' '<localFile>'"),
-    ...(a.notes.trim() ? ["", "## Notes", a.notes.trim()] : []),
     "",
     "Live metrics such as free disk or memory are not recorded here; check them on the host when needed (e.g. `df -h`, `free -m`).",
     "",
@@ -373,6 +375,13 @@ function renderExecution(settings: Settings, envId: EnvId): string {
     "- If the runner rejects a wrong entry, review `suggestedEntry` and the scope before proceeding. Never switch modes to bypass a check.",
     "",
     "## One-time approval",
+    ...(envId === "windows" ? [
+      "- Windows Claude Code CLI 2.1.332+ (signed interactive build): the user can register the local adapter once in PowerShell, then restart Claude Code:",
+      "",
+      `    claude mcp add --scope user --transport stdio cloudlink -- '${runnerPath(settings, envId).replaceAll("'", "''")}' consent-stdio`,
+      "",
+      "- For `exec`, `danger` or a confirmation-required `put`, call `mcp__cloudlink__change` with `entry`, `envId`, `assetId`, and `args` (one SSH command or separate CLI arguments). Keep the same working directory, use `tool: \"git\"` for Git. Review the target and action, then check Allow once and accept. Plain CLI, headless runs, and clients without this channel pause these changes.",
+    ] : []),
     "- The host must verify the user's choice for this exact action. Permanent permissions, skipped prompts and model-supplied tokens cannot authorize it.",
     "- Approval expires after 5 minutes and permits at most one start. A changed account, target, input or policy invalidates it.",
     "- A `paused` result means the change did not start. Explain why, keep authorized queries available and never resubmit it through another tool.",
@@ -437,7 +446,7 @@ function visibleProjectsForSkill(assets: Asset[], projects: Project[]): { name: 
     const summary = oneLine(p.summary)
     out.push({
       name: title,
-      line: summary ? `**${title}** (${summary}) — ${parts.join("; ")}` : `**${title}** — ${parts.join("; ")}`,
+      line: `**${title}** (${code(p.id)})${summary ? `: ${summary}` : ""} — ${parts.join("; ")}`,
     })
   }
   return out
@@ -471,7 +480,7 @@ export function renderSkill(
     envId,
     "memory write",
     undefined,
-    `${targetArg} --scope asset --asset '<id>' --title '<title>' --content '<note>'`
+    `${targetArg} --scope asset --asset '<id>' --title '<title>' --content '<note>' --idempotency-key '<request-id>'`
   )
   const handoffList = runnerCommand(settings, envId, "handoff list", undefined, targetArg)
   const handoffLoad = runnerCommand(settings, envId, "handoff load", undefined, `${targetArg} [--task '<id>']`)
@@ -480,7 +489,7 @@ export function renderSkill(
     envId,
     "handoff save",
     undefined,
-    `${targetArg} --title '<title>' --next-step '<step>'`
+    `${targetArg} --asset '<asset-id>' --title '<title>' --next-step '<step>' --idempotency-key '<request-id>'`
   )
   const body = [
     `# ${servers.length && clis.length ? "Servers and cloud platforms" : clis.length ? "Cloud platforms" : "Servers"}`,
@@ -527,7 +536,7 @@ export function renderSkill(
     "- Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.",
     "- Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.",
     "- No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.",
-    "- If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.",
+    "- For changes requiring approval, use `mcp__cloudlink__change` when connected. See `references/execution.md` for setup. If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.",
     "",
     "## Rules for every resource",
     ...rules.map((r, i) => `${i + 1}. ${r}`),
@@ -543,7 +552,7 @@ export function renderSkill(
     `  - \`${handoffList}\``,
     `  - \`${handoffLoad}\``,
     `- Record durable findings (deployment steps, config paths, pitfalls) with \`${memoryWrite}\`. Never write secrets, credentials, IP addresses, or transient state; user conventions take priority and every edit keeps revision history.`,
-    `- Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with \`${handoffSave}\`. If a handoff flags an unknown last outcome, verify live state with \`query\` first and never auto-replay.`,
+    `- Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with \`${handoffSave}\`. For a project, use \`--project '<project-id>'\` in place of \`--asset\`. To continue, use \`--task '<task-id>' --expected-revision <revision>\` from \`handoff load\` in place of the new task's asset and title. Link each relevant runner result with \`--operation '<operationId>'\`. Use a new request ID per save and reuse it for retries. If a handoff flags an unknown last outcome, verify live state with \`query\` first and never auto-replay.`,
   ]
   const skill = ["---", "name: cloudlink-servers", `description: ${yamlString(desc.text)}`, "---", "", ...body, ""].join("\n")
   return {

@@ -52,6 +52,8 @@ export type GuardReasonId =
   | "execution-channel"
   | "execution-entry-mismatch"
   | "execution-consent-unverified"
+  | "execution-rejected"
+  | "execution-cancelled"
   | "execution-unavailable"
   | "runtime-protected"
   | "cli-identity"

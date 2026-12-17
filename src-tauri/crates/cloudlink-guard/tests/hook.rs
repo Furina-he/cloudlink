@@ -148,6 +148,17 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn a_shell_cannot_impersonate_the_interactive_consent_host() {
+    let fixture = Fixture::new();
+    let result = fixture.run(
+        br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"claude-code"}}}"#,
+        &["consent-stdio"],
+    );
+    assert_eq!(result.status.code(), Some(125));
+    assert!(fixture.records().is_empty());
+}
+
+#[test]
 fn stopped_hooks_still_check_and_a_damaged_record_never_means_exit() {
     let mut fixture = Fixture::new();
     fixture.runtime.take();

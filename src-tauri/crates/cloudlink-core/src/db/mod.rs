@@ -147,6 +147,8 @@ const MIGRATIONS: &[&str] = &[
     projects::MIGRATION,
     // v11: P11c tiered shared memory, immutable revisions, persistent tasks and handoffs.
     memory::MIGRATION,
+    // v12: write receipts, migration tombstones and pending Markdown projections.
+    memory::RETRY_MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

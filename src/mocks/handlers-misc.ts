@@ -73,6 +73,8 @@ function resetData() {
   db.deliveries = []
   db.notes = []
   db.memoryEntries = []
+  db.memoryRequests.clear()
+  db.taskRequests.clear()
   db.memoryRevisions = {}
   db.memoryOrganizeMeta = { writesSinceOrganize: 0, lastOrganizedAt: undefined }
   db.tasks = []
@@ -94,8 +96,8 @@ function resetData() {
   db.skillConfig = { relationNotes: [], hiddenRelations: [], conventions: [] }
   recompile({ silent: true })
   void emit("guard://changed", { statuses: db.guard })
-  void emit("memory://changed", {})
-  void emit("tasks://changed", {})
+  void emit("memory://changed", { entryId: "*", revision: ++db.collectionRevision })
+  void emit("tasks://changed", { taskId: "*", revision: ++db.collectionRevision })
 }
 
 type Args = Record<string, unknown>

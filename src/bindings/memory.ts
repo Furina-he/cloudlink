@@ -121,12 +121,14 @@ export interface MemoryMigrationStatus {
 }
 
 export interface MemoryOverview {
+  syncPending: boolean
   entries: MemoryEntry[]
   index: MemoryIndex
   migration: MemoryMigrationStatus
 }
 
 export interface MemoryEntryInput {
+  idempotencyKey?: string
   id?: string
   expectedRevision?: number
   scope: MemoryScope

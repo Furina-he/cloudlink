@@ -82,6 +82,8 @@ pub enum GuardReasonId {
     ExecutionChannel,
     ExecutionEntryMismatch,
     ExecutionConsentUnverified,
+    ExecutionRejected,
+    ExecutionCancelled,
     ExecutionUnavailable,
     #[serde(rename = "runtime-protected", alias = "runtime-protection")]
     RuntimeProtection,

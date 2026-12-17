@@ -211,6 +211,8 @@ export type IpcErrorId =
   | "memory-stale"
   | "memory-convention-protected"
   | "task-stale"
+  | "task-evidence-required"
+  | "task-scope-required"
   | "scope-denied"
   | "internal"
 

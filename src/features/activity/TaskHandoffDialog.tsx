@@ -1,21 +1,16 @@
+import { zodResolver } from "@hookform/resolvers/zod"
 import { CircleXIcon } from "lucide-react"
 import { useMemo, useState } from "react"
+import { useForm, useWatch } from "react-hook-form"
+import { z } from "zod"
 
 import type { AgentBrand, IpcError, Task, TaskStatus } from "@/bindings"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
+import { Field, FieldError, FieldLabel } from "@/components/ui/field"
+import { DraftDialog } from "@/features/servers/DraftDialog"
 import { Input } from "@/components/ui/input"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
@@ -54,8 +49,36 @@ const splitLines = (raw: string) =>
     .map((l) => l.trim())
     .filter(Boolean)
 
+const schema = z.object({
+  title: z.string().trim().min(1, copy.tasks.required).max(160, copy.tasks.maxChars(160)),
+  goal: z.string().trim().max(2000, copy.tasks.maxChars(2000)),
+  projectId: z.string(),
+  status: z.enum(TASK_STATUSES),
+  executorBrand: z.string(),
+  lastOutcome: z.string().trim(),
+  resultUnknown: z.boolean(),
+  nextStepsText: z.string(),
+  conventionsText: z.string(),
+  runSummary: z.string().trim(),
+})
+
+function valuesOf(task?: Task, defaultProjectId?: string): z.infer<typeof schema> {
+  return {
+    title: task?.title ?? "",
+    goal: task?.goal ?? "",
+    projectId: task?.projectId ?? defaultProjectId ?? NONE,
+    status: task?.status ?? "in-progress",
+    executorBrand: task?.currentExecutor?.agent ?? NONE,
+    lastOutcome: task?.lastRealOutcome ?? "",
+    resultUnknown: task?.resultUnknown || task?.status === "needs-verification",
+    nextStepsText: task?.nextSteps.join("\n") ?? "",
+    conventionsText: task?.userConventions.join("\n") ?? "",
+    runSummary: "",
+  }
+}
+
 export function TaskHandoffDialog({
-  task,
+  task: latest,
   defaultProjectId,
   onClose,
 }: {
@@ -67,34 +90,40 @@ export function TaskHandoffDialog({
   const projectsById = useProjectStore((s) => s.byId)
   const projects = useMemo(() => projectIds.map((id) => projectsById[id]).filter(Boolean), [projectIds, projectsById])
 
-  const [title, setTitle] = useState(task?.title ?? "")
-  const [goal, setGoal] = useState(task?.goal ?? "")
-  const [projectId, setProjectId] = useState(task?.projectId ?? defaultProjectId ?? NONE)
-  const [status, setStatus] = useState<TaskStatus>(task?.status ?? "in-progress")
-  const [executorBrand, setExecutorBrand] = useState<string>(task?.currentExecutor?.agent ?? NONE)
-  const [lastOutcome, setLastOutcome] = useState(task?.lastRealOutcome ?? "")
-  const [resultUnknown, setResultUnknown] = useState(task?.resultUnknown ?? false)
-  const [nextStepsText, setNextStepsText] = useState(task?.nextSteps.join("\n") ?? "")
-  const [conventionsText, setConventionsText] = useState(task?.userConventions.join("\n") ?? "")
-  const [runSummary, setRunSummary] = useState("")
-  const [busy, setBusy] = useState(false)
+  const [task, setTask] = useState(() => structuredClone(latest))
+  const [requestId] = useState(() => crypto.randomUUID())
+  const [merged, setMerged] = useState(false)
   const [error, setError] = useState<IpcError | null>(null)
-
-  const canSave = !!title.trim() && !busy
-
-  const handleSave = async () => {
-    if (!canSave) return
-    setBusy(true)
+  const form = useForm({ resolver: zodResolver(schema), defaultValues: valuesOf(task, defaultProjectId) })
+  const { register, control, setValue, formState: { dirtyFields, isDirty, isSubmitting, errors } } = form
+  const { title, status, projectId, executorBrand, resultUnknown } = useWatch({ control })
+  const conflict = latest && task && latest.revision > task.revision
+  const locked = task?.resultUnknown || task?.status === "needs-verification"
+  const mergeLatest = () => {
+    if (!latest) return
+    const draft = form.getValues()
+    form.reset(valuesOf(latest))
+    for (const field of Object.keys(dirtyFields) as (keyof typeof draft)[]) {
+      setValue(field, draft[field], { shouldDirty: true })
+    }
+    setTask(structuredClone(latest))
+    setMerged(true)
     setError(null)
+  }
+  const handleSave = form.handleSubmit(async (values) => {
+    if (conflict) return
+    setError(null)
+    const { title, goal, projectId, status, executorBrand, resultUnknown, lastOutcome, nextStepsText, conventionsText, runSummary } = values
     try {
-      const pid = projectId === NONE ? undefined : projectId
+      const pid = projectId === NONE ? "" : projectId
       const project = pid ? projectsById[pid] : undefined
       const defaultAssets =
         task?.assetIds ??
-        (project ? [...new Set(project.links.filter((l) => l.status === "confirmed").map((l) => l.assetId))] : [])
+        (project ? [...new Set(project.links.filter((l) => l.status === "confirmed" && l.verification === "valid").map((l) => l.assetId))] : [])
       await useTaskStore.getState().save({
         id: task?.id,
         expectedRevision: task?.revision,
+        idempotencyKey: requestId,
         title: title.trim(),
         goal: goal.trim() || undefined,
         projectId: pid,
@@ -106,7 +135,7 @@ export function TaskHandoffDialog({
         changesSummary: task?.changesSummary ?? [],
         lastRealOutcome: lastOutcome.trim() || undefined,
         resultUnknown,
-        openQuestions: resultUnknown ? task?.openQuestions ?? [] : [],
+        openQuestions: task?.openQuestions ?? [],
         userConventions: splitLines(conventionsText),
         nextSteps: splitLines(nextStepsText),
         operationIds: task?.operationIds ?? [],
@@ -121,163 +150,159 @@ export function TaskHandoffDialog({
       toast.add({ title: copy.tasks.savedToast, type: "success" })
       onClose()
     } catch (e) {
-      setError(toIpcError(e))
-    } finally {
-      setBusy(false)
+      const failure = toIpcError(e)
+      setError(failure)
+      if (task && failure.id === "task-stale") await useTaskStore.getState().refresh(task.id)
     }
-  }
+  })
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <DialogContent variant="editor" closeLabel={copy.common.close} className="sm:max-w-[540px]">
-        <DialogHeader className="shrink-0 border-b border-line-2 px-5 py-4 pr-12">
-          <DialogTitle className="text-[15px] font-semibold">
-            {task ? copy.tasks.handoffDialogTitle : copy.tasks.handoffDialogCreateTitle}
-          </DialogTitle>
-          <DialogDescription className="text-xs text-muted-foreground">
-            {copy.tasks.handoffDialogDescription}
-          </DialogDescription>
-        </DialogHeader>
-        <ScrollArea layout="flex" className="min-h-0 flex-1">
-          <div className="flex flex-col gap-3.5 px-5 py-4">
-            {error && (
-              <Alert variant="destructive">
-                <CircleXIcon />
-                <AlertDescription>{ipcErrorText(error.id, error.params)}</AlertDescription>
-              </Alert>
-            )}
+    <DraftDialog
+      title={task ? copy.tasks.handoffDialogTitle : copy.tasks.handoffDialogCreateTitle}
+      name={task?.title ?? copy.tasks.handoffDialogDescription}
+      hint={conflict ? copy.tasks.conflict(task.revision, latest.revision) : merged ? copy.tasks.mergeHint : ""}
+      actions={conflict && <Button type="button" size="sm" variant="outline" onClick={mergeLatest}>{copy.tasks.mergeDraft}</Button>}
+      dirty={isDirty}
+      busy={isSubmitting}
+      saveEnabled={!!title?.trim() && !conflict}
+      saveLabel={copy.tasks.saveSubmit}
+      onSave={() => void handleSave()}
+      onClose={onClose}
+    >
+      {error && (
+        <Alert variant="destructive">
+          <CircleXIcon />
+          <AlertDescription>{ipcErrorText(error.id, error.params)}</AlertDescription>
+        </Alert>
+      )}
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldTitle}</span>
-              <Input
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder={copy.tasks.fieldTitlePlaceholder}
-                className="text-[13px]"
-                autoFocus
-              />
-            </label>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor="title" className="text-[13px]">{copy.tasks.fieldTitle}</FieldLabel>
+        <Input
+          id="title" {...register("title")} aria-invalid={!!errors.title}
+          placeholder={copy.tasks.fieldTitlePlaceholder}
+          className="text-[13px]"
+          autoFocus
+        />
+        <FieldError errors={[errors.title]} />
+      </Field>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldGoal}</span>
-              <Input
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-                placeholder={copy.tasks.fieldGoalPlaceholder}
-                className="text-[13px]"
-              />
-            </label>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor="goal" className="text-[13px]">{copy.tasks.fieldGoal}</FieldLabel>
+        <Input
+          id="goal" {...register("goal")} aria-invalid={!!errors.goal}
+          placeholder={copy.tasks.fieldGoalPlaceholder}
+          className="text-[13px]"
+        />
+        <FieldError errors={[errors.goal]} />
+      </Field>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-[13px] font-medium">{copy.tasks.fieldProject}</span>
-                <Select value={projectId} onValueChange={(v) => setProjectId(v as string)}>
-                  <SelectTrigger size="sm" aria-label={copy.tasks.fieldProject} className="w-full">
-                    <SelectValue>{(v: string) => (v === NONE ? copy.tasks.noProject : projectsById[v]?.name ?? copy.tasks.noProject)}</SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={NONE}>{copy.tasks.noProject}</SelectItem>
-                    {projects.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        {p.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </label>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field className="gap-1.5">
+          <FieldLabel className="text-[13px]">{copy.tasks.fieldProject}</FieldLabel>
+          <Select value={projectId} onValueChange={(v) => v && setValue("projectId", v as string, { shouldDirty: true })}>
+            <SelectTrigger size="sm" aria-label={copy.tasks.fieldProject} className="w-full">
+              <SelectValue>{(v: string) => (v === NONE ? copy.tasks.noProject : projectsById[v]?.name ?? copy.tasks.noProject)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={NONE}>{copy.tasks.noProject}</SelectItem>
+              {projects.map((p) => (
+                <SelectItem key={p.id} value={p.id}>
+                  {p.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
 
-              <label className="flex flex-col gap-1.5">
-                <span className="text-[13px] font-medium">{copy.tasks.fieldStatus}</span>
-                <Select value={status} onValueChange={(v) => setStatus(v as TaskStatus)}>
-                  <SelectTrigger size="sm" aria-label={copy.tasks.fieldStatus} className="w-full">
-                    <SelectValue>{(v: string) => copy.tasks.status[v as TaskStatus]}</SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {TASK_STATUSES.map((st) => (
-                      <SelectItem key={st} value={st}>
-                        {copy.tasks.status[st]}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </label>
-            </div>
+        <Field className="gap-1.5">
+          <FieldLabel className="text-[13px]">{copy.tasks.fieldStatus}</FieldLabel>
+          <Select value={status} onValueChange={(v) => {
+            if (!v) return
+            setValue("status", v as TaskStatus, { shouldDirty: true })
+            if (!locked) setValue("resultUnknown", v === "needs-verification", { shouldDirty: true })
+          }}>
+            <SelectTrigger size="sm" aria-label={copy.tasks.fieldStatus} className="w-full">
+              <SelectValue>{(v: string) => copy.tasks.status[v as TaskStatus]}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {TASK_STATUSES.map((st) => (
+                <SelectItem key={st} value={st} disabled={locked && !["needs-verification", "cancelled", "failed"].includes(st)}>
+                  {copy.tasks.status[st]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </div>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldExecutor}</span>
-              <Select value={executorBrand} onValueChange={(v) => setExecutorBrand(v as string)}>
-                <SelectTrigger size="sm" aria-label={copy.tasks.fieldExecutor} className="w-full">
-                  <SelectValue>
-                    {(v: string) => (v === NONE ? copy.tasks.fieldExecutorUnassigned : copy.brand[v as AgentBrand])}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>{copy.tasks.fieldExecutorUnassigned}</SelectItem>
-                  {EXECUTOR_BRANDS.map((brand) => (
-                    <SelectItem key={brand} value={brand}>
-                      {copy.brand[brand]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </label>
+      <Field className="gap-1.5">
+        <FieldLabel className="text-[13px]">{copy.tasks.fieldExecutor}</FieldLabel>
+        <Select value={executorBrand} onValueChange={(v) => v && setValue("executorBrand", v as string, { shouldDirty: true })}>
+          <SelectTrigger size="sm" aria-label={copy.tasks.fieldExecutor} className="w-full">
+            <SelectValue>
+              {(v: string) => (v === NONE ? copy.tasks.fieldExecutorUnassigned : copy.brand[v as AgentBrand])}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NONE}>{copy.tasks.fieldExecutorUnassigned}</SelectItem>
+            {EXECUTOR_BRANDS.map((brand) => (
+              <SelectItem key={brand} value={brand}>
+                {copy.brand[brand]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Field>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldOutcome}</span>
-              <Input
-                value={lastOutcome}
-                onChange={(e) => setLastOutcome(e.target.value)}
-                placeholder={copy.tasks.fieldOutcomePlaceholder}
-                className="text-[13px]"
-              />
-            </label>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor="lastOutcome" className="text-[13px]">{copy.tasks.fieldOutcome}</FieldLabel>
+        <Input
+          id="lastOutcome" {...register("lastOutcome")} aria-invalid={!!errors.lastOutcome}
+          placeholder={copy.tasks.fieldOutcomePlaceholder}
+          className="text-[13px]"
+        />
+        <FieldError errors={[errors.lastOutcome]} />
+      </Field>
 
-            <label className="flex items-center justify-between gap-3 rounded-list border border-line-2 bg-card-2 px-3 py-2.5">
-              <span className="text-xs text-foreground">{copy.tasks.fieldResultUnknown}</span>
-              <Switch size="sm" checked={resultUnknown} onCheckedChange={setResultUnknown} />
-            </label>
+      <Field orientation="horizontal" className="justify-between gap-3 rounded-list border border-line-2 bg-card-2 px-3 py-2.5">
+        <span className="text-xs text-foreground">{locked ? copy.tasks.verificationLocked : copy.tasks.fieldResultUnknown}</span>
+        <Switch size="sm" aria-label={copy.tasks.fieldResultUnknown} disabled={locked} checked={!!resultUnknown}
+          onCheckedChange={(value) => {
+            setValue("resultUnknown", value, { shouldDirty: true })
+            if (value || status === "needs-verification") setValue("status", value ? "needs-verification" : "in-progress", { shouldDirty: true })
+          }} />
+      </Field>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldNextSteps}</span>
-              <Textarea
-                value={nextStepsText}
-                onChange={(e) => setNextStepsText(e.target.value)}
-                rows={3}
-                className="text-[13px]"
-              />
-            </label>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor="nextStepsText" className="text-[13px]">{copy.tasks.fieldNextSteps}</FieldLabel>
+        <Textarea
+          id="nextStepsText" {...register("nextStepsText")} aria-invalid={!!errors.nextStepsText}
+          rows={3}
+          className="text-[13px]"
+        />
+        <FieldError errors={[errors.nextStepsText]} />
+      </Field>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldConventions}</span>
-              <Textarea
-                value={conventionsText}
-                onChange={(e) => setConventionsText(e.target.value)}
-                rows={2}
-                className="text-[13px]"
-              />
-            </label>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor="conventionsText" className="text-[13px]">{copy.tasks.fieldConventions}</FieldLabel>
+        <Textarea
+          id="conventionsText" {...register("conventionsText")} aria-invalid={!!errors.conventionsText}
+          rows={2}
+          className="text-[13px]"
+        />
+        <FieldError errors={[errors.conventionsText]} />
+      </Field>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium">{copy.tasks.fieldRunSummary}</span>
-              <Input
-                value={runSummary}
-                onChange={(e) => setRunSummary(e.target.value)}
-                placeholder={copy.tasks.fieldRunSummaryPlaceholder}
-                className="text-[13px]"
-              />
-            </label>
-          </div>
-        </ScrollArea>
-        <DialogFooter className="shrink-0 border-t border-line-2 px-5 py-3">
-          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>
-            {copy.common.cancel}
-          </Button>
-          <Button type="button" size="sm" disabled={!canSave} onClick={() => void handleSave()}>
-            {busy && <Spinner data-icon="inline-start" aria-hidden />}
-            {busy ? copy.tasks.saving : copy.tasks.saveSubmit}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor="runSummary" className="text-[13px]">{copy.tasks.fieldRunSummary}</FieldLabel>
+        <Input
+          id="runSummary" {...register("runSummary")} aria-invalid={!!errors.runSummary}
+          placeholder={copy.tasks.fieldRunSummaryPlaceholder}
+          className="text-[13px]"
+        />
+        <FieldError errors={[errors.runSummary]} />
+      </Field>
+    </DraftDialog>
   )
 }

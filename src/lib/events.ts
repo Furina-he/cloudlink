@@ -31,6 +31,12 @@ import { useTaskStore } from "@/stores/tasks"
 import { useUpdateStore } from "@/stores/update"
 
 export async function subscribeBackendEvents(): Promise<UnlistenFn> {
+  const revisions = new Map<string, number>()
+  const newer = (key: string, revision: number) => {
+    if (revision <= (revisions.get(key) ?? 0)) return false
+    revisions.set(key, revision)
+    return true
+  }
   const subscriptions = await Promise.allSettled([
     listen<ProbeProgressEvent>("probe://progress", (e) =>
       useProbeStore.getState()._onProgress(e.payload)
@@ -61,11 +67,13 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
     listen<{ assetId: string; count: number }>("notes://new", (e) =>
       useNotesStore.getState()._onNew(e.payload.assetId)
     ),
-    listen("memory://changed", () => {
-      void useMemoryStore.getState().refresh()
+    listen<{ entryId: string; revision: number }>("memory://changed", ({ payload }) => {
+      if (newer(`memory/${payload.entryId}`, payload.revision)) void useMemoryStore.getState().refresh()
     }),
-    listen<{ taskId?: string }>("tasks://changed", (e) => {
-      void useTaskStore.getState().refresh(e.payload?.taskId)
+    listen<{ taskId: string; revision: number }>("tasks://changed", ({ payload }) => {
+      if (newer(`tasks/${payload.taskId}`, payload.revision)) {
+        void useTaskStore.getState().refresh(payload.taskId === "*" ? undefined : payload.taskId)
+      }
     }),
     listen<{ item: ActivityItem }>("activity://new", (e) => {
       useActivityStore.getState()._onNew(e.payload.item)

@@ -29,6 +29,7 @@ fn caller(brand: AgentBrand) -> InvocationSource {
 
 fn base_entry_input(scope: MemoryScope, asset_id: Option<&str>, title: &str, content: &str) -> MemoryEntryInput {
     MemoryEntryInput {
+        idempotency_key: None,
         id: None,
         expected_revision: None,
         scope,
@@ -131,8 +132,8 @@ fn pre_write_security_rejects_secrets_and_prompt_injection() {
 fn migration_preserves_statuses_and_retry_is_idempotent() {
     let (_dir, paths, db) = setup();
     let mut hk = testkit::hk_edge();
-    hk.notes = "- 2026-10-31: API deploys via docker compose up -d --build.\n- 2026-11-01: password=leak-old-value"
-        .into();
+    hk.notes =
+        "- 2026-10-31: API deploys via docker compose up -d --build.\n- 2026-11-01: password=leak-old-value".into();
     db.upsert_asset(&Asset::Vps(hk.clone())).unwrap();
 
     // Seed pending, merged, and dismissed legacy inbox notes.
@@ -221,6 +222,44 @@ fn migration_preserves_statuses_and_retry_is_idempotent() {
     assert_eq!(promoted.source, MemorySource::MigrationInbox);
     assert_eq!(db.list_memory_entries().unwrap().len(), 3);
     assert_eq!(db.list_notes(None, Some(AgentNoteStatus::Pending)).unwrap().len(), 1);
+    for entry in db.list_memory_entries().unwrap() {
+        delete_entry(&paths, &db, &entry.id, Some(entry.revision), now + 180).unwrap();
+    }
+    migrate_legacy_notes(&paths, &db, now + 240).unwrap();
+    assert!(db.list_memory_entries().unwrap().is_empty());
+}
+
+#[test]
+fn committed_entry_survives_index_failure_and_retry() {
+    let (_dir, paths, db) = setup();
+    let root = fs::ensure_tree(&paths).unwrap();
+    let index = root.join("MEMORY.md");
+    stdfs::create_dir(&index).unwrap();
+    let input: MemoryEntryInput = serde_json::from_value(serde_json::json!({
+        "scope":"global", "title":"Deployment", "content":"Check the build first.",
+        "kind":"experience", "idempotencyKey":"attempt-1"
+    }))
+    .unwrap();
+    let write = || {
+        save_entry(
+            &paths,
+            &db,
+            input.clone(),
+            MemorySource::User,
+            None,
+            &VisibilityScope::desktop(),
+            100,
+        )
+    };
+    let saved = write().unwrap();
+    assert!(db.memory_sync_pending().unwrap());
+    assert_eq!(db.list_memory_entries().unwrap().len(), 1);
+    stdfs::remove_dir(&index).unwrap();
+    assert_eq!(write().unwrap().id, saved.id);
+    assert!(!db.memory_sync_pending().unwrap());
+    assert_eq!(db.list_memory_entries().unwrap().len(), 1);
+    assert_eq!(db.list_memory_revisions(&saved.id).unwrap().len(), 1);
+    assert!(stdfs::read_to_string(&index).unwrap().contains("Deployment"));
 }
 
 #[test]
@@ -233,7 +272,12 @@ fn immutable_revisions_and_revert_creates_new_version() {
     let v1 = save_entry(
         &paths,
         &db,
-        base_entry_input(MemoryScope::Asset, Some(hk.id()), "Nginx config", "Located in /etc/nginx/conf.d"),
+        base_entry_input(
+            MemoryScope::Asset,
+            Some(hk.id()),
+            "Nginx config",
+            "Located in /etc/nginx/conf.d",
+        ),
         MemorySource::User,
         None,
         &VisibilityScope::desktop(),
@@ -311,7 +355,12 @@ fn user_convention_protected_and_conflicts_preserved() {
     .unwrap();
 
     // Agent cannot overwrite a UserConvention directly.
-    let mut overwrite = base_entry_input(MemoryScope::Global, None, "Container deploys", "Edit container directly.");
+    let mut overwrite = base_entry_input(
+        MemoryScope::Global,
+        None,
+        "Container deploys",
+        "Edit container directly.",
+    );
     overwrite.id = Some(conv.id.clone());
     let err = save_entry(
         &paths,
@@ -329,7 +378,12 @@ fn user_convention_protected_and_conflicts_preserved() {
     let conflict_entry = save_entry(
         &paths,
         &db,
-        base_entry_input(MemoryScope::Global, None, "Container deploys", "Use docker run directly."),
+        base_entry_input(
+            MemoryScope::Global,
+            None,
+            "Container deploys",
+            "Use docker run directly.",
+        ),
         MemorySource::Agent,
         Some(caller(AgentBrand::Codex)),
         &VisibilityScope::desktop(),
@@ -345,7 +399,12 @@ fn user_convention_protected_and_conflicts_preserved() {
 
     let index = build_index(&db, &VisibilityScope::desktop(), None, &[], &[], now + 60).unwrap();
     assert!(index.l2_advice.needed);
-    assert!(index.l2_advice.reasons.contains(&MemoryOrganizeReasonId::ConflictsPresent));
+    assert!(
+        index
+            .l2_advice
+            .reasons
+            .contains(&MemoryOrganizeReasonId::ConflictsPresent)
+    );
 }
 
 #[test]
@@ -549,7 +608,12 @@ fn strict_scope_isolation_hides_other_assets_and_multi_asset_items() {
     let hk_mem = save_entry(
         &paths,
         &db,
-        base_entry_input(MemoryScope::Asset, Some(&hk.id), "HK proxy note", "OpenResty config path"),
+        base_entry_input(
+            MemoryScope::Asset,
+            Some(&hk.id),
+            "HK proxy note",
+            "OpenResty config path",
+        ),
         MemorySource::User,
         None,
         &VisibilityScope::desktop(),
@@ -559,7 +623,12 @@ fn strict_scope_isolation_hides_other_assets_and_multi_asset_items() {
     let sg_mem = save_entry(
         &paths,
         &db,
-        base_entry_input(MemoryScope::Asset, Some(&sg.id), "SG database secret-free note", "Postgres tuning"),
+        base_entry_input(
+            MemoryScope::Asset,
+            Some(&sg.id),
+            "SG database secret-free note",
+            "Postgres tuning",
+        ),
         MemorySource::User,
         None,
         &VisibilityScope::desktop(),
@@ -871,12 +940,36 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
     )
     .unwrap();
     assert_eq!(t2.id, t1.id);
-    assert_eq!(t2.initiator.as_ref().and_then(|c| c.agent), Some(AgentBrand::ClaudeCode));
-    assert_eq!(t2.current_executor.as_ref().and_then(|c| c.agent), Some(AgentBrand::Codex));
+    assert_eq!(
+        t2.initiator.as_ref().and_then(|c| c.agent),
+        Some(AgentBrand::ClaudeCode)
+    );
+    assert_eq!(
+        t2.current_executor.as_ref().and_then(|c| c.agent),
+        Some(AgentBrand::Codex)
+    );
     assert_eq!(t2.runs.len(), 2);
     assert_ne!(t2.runs[0].id, t2.runs[1].id);
     assert_eq!(t2.user_conventions, vec!["Verify with dry-run before deploy"]);
     assert_eq!(h2.revision, 2);
+
+    let mut unrelated = db
+        .list_operations(&crate::model::guard::OperationQuery {
+            asset_id: None,
+            before: None,
+            limit: 1,
+        })
+        .unwrap()
+        .remove(0);
+    unrelated.session_id = "different-task".into();
+    unrelated.at = time::format_rfc3339(now + 310);
+    for n in 0..25 {
+        unrelated.id = format!("op_other_{n}");
+        db.add_operation(&unrelated).unwrap();
+    }
+    let detail = tasks::get_task_detail(&db, &scope, &t1.id).unwrap();
+    assert_eq!(detail.operations.len(), 1);
+    assert_eq!(detail.operations[0].id, "op_check_1");
 
     // Loading that task reports verificationRequired = true + recent audited operation.
     let loaded = tasks::load_handoff(&db, &scope, Some(&t1.id), None, None, true).unwrap();
@@ -885,6 +978,15 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
     assert!(loaded.warning.is_some());
     assert_eq!(loaded.recent_operations.len(), 1);
     assert_eq!(loaded.revisions.len(), 2);
+
+    let no_evidence = serde_json::from_value(serde_json::json!({
+        "id": t1.id, "status":"in-progress", "expectedRevision":2, "resultUnknown":false,
+        "runSummary":"Verified"
+    }))
+    .unwrap();
+    let err = tasks::update_task_status(&paths, &db, no_evidence, now + 350).unwrap_err();
+    assert!(err.is_ipc(IpcErrorId::TaskEvidenceRequired));
+    assert_eq!(db.require_task(&t1.id).unwrap().revision, 2);
 
     // Create a second unfinished task on the same project: loading without --task MUST return ambiguous!
     let (_t_other, _) = tasks::save_task(
@@ -925,6 +1027,18 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
     assert_eq!(amb.status, "ambiguous");
     assert!(amb.selection_required);
     assert_eq!(amb.candidates.len(), 2);
+
+    db.delete_project(&prj.id).unwrap();
+    db.delete_asset(hk.id()).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "id": t1.id, "status": "cancelled", "expectedRevision": 2
+    }))
+    .unwrap();
+    let closed = tasks::update_task_status(&paths, &db, req, now + 500).unwrap();
+    assert_eq!(closed.status, TaskStatus::Cancelled);
+    assert!(closed.project_id.is_none());
+    assert!(closed.result_unknown);
+    assert!(!tasks::task_visible(&closed, &VisibilityScope::restricted([]), &[]));
 }
 
 #[test]

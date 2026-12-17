@@ -517,6 +517,8 @@ mod tests {
             .map(|f| f.content.as_str())
             .unwrap_or("");
         assert!(skill_md.contains("## Projects"));
+        assert!(skill_md.contains(&saved.project.id));
+        assert!(skill_md.contains(&second.project.id));
         assert!(skill_md.contains("cloudlink-web"));
         assert!(skill_md.contains("cloudlink.blessc.com"));
         assert!(!skill_md.contains(&ws_path));

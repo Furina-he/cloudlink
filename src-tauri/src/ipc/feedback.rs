@@ -219,7 +219,7 @@ impl Backend {
         let statuses = self.publish_locked()?;
         let _ = crate::memory::migrate_legacy_notes(&self.paths, &*self.database()?, crate::time::now_secs());
         self.emit("notes://new", &serde_json::json!({ "assetId": asset.id(), "count": 0 }));
-        self.emit("memory://changed", &serde_json::json!({}));
+        self.emit_memory_snapshot(false);
         self.save_result(asset, statuses)
     }
 

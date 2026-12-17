@@ -46,6 +46,7 @@ import { useProjectStore } from "@/stores/projects"
 import { isTaskEnded, useTaskStore } from "@/stores/tasks"
 import { useUIStore } from "@/stores/ui"
 import { TaskHandoffDialog } from "./TaskHandoffDialog"
+import { TaskVerificationDialog } from "./TaskVerificationDialog"
 import { taskStatusTone } from "./TasksSection"
 
 const DELIVERY_KEYS: (keyof TaskDeliveryChecks)[] = [
@@ -87,6 +88,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const loading = !detail && loadedTaskId !== taskId
   const [busy, setBusy] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
+  const [verifyOpen, setVerifyOpen] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
@@ -153,8 +155,8 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const latestHandoff = detail?.handoffRevisions[0]
 
   const runUpdate = async (
-    nextStatus: "in-progress" | "completed" | "cancelled",
-    opts: { resultUnknown?: boolean; runSummary: string; toastText: string; closeAfter?: boolean }
+    nextStatus: "completed" | "cancelled",
+    opts: { runSummary: string; toastText: string }
   ) => {
     setBusy(true)
     try {
@@ -162,11 +164,9 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
         id: task.id,
         expectedRevision: task.revision,
         status: nextStatus,
-        resultUnknown: opts.resultUnknown,
         runSummary: opts.runSummary,
       })
       toast.add({ title: opts.toastText, type: "success" })
-      if (opts.closeAfter) useUIStore.getState().closeTask()
     } catch (e) {
       toastError(e)
     } finally {
@@ -231,11 +231,10 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
                   <Button
                     variant={needsVerify ? "outline" : "default"}
                     size="sm"
-                    disabled={busy}
+                    disabled={busy || needsVerify}
                     onClick={() =>
                       void runUpdate("completed", {
-                        resultUnknown: false,
-                        runSummary: "用户确认任务完成",
+                        runSummary: copy.tasks.completeSummary,
                         toastText: copy.tasks.completedToast,
                       })
                     }
@@ -303,13 +302,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
               <Button
                 size="sm"
                 disabled={busy}
-                onClick={() =>
-                  void runUpdate("in-progress", {
-                    resultUnknown: false,
-                    runSummary: "已通过只读查询核实实际状态",
-                    toastText: copy.tasks.verifiedToast,
-                  })
-                }
+                onClick={() => setVerifyOpen(true)}
               >
                 {busy ? <Spinner data-icon="inline-start" aria-hidden /> : <CheckCircle2Icon data-icon="inline-start" />}
                 {copy.tasks.actionVerify}
@@ -466,6 +459,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
       </DetailPage>
 
       {handoffOpen && <TaskHandoffDialog task={task} onClose={() => setHandoffOpen(false)} />}
+      {verifyOpen && <TaskVerificationDialog task={task} onClose={() => setVerifyOpen(false)} />}
 
       <AlertDialog open={confirmCancel} onOpenChange={(o) => !busy && setConfirmCancel(o)}>
         <AlertDialogContent size="sm">
@@ -480,7 +474,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
               onClick={() => {
                 setConfirmCancel(false)
                 void runUpdate("cancelled", {
-                  runSummary: "用户取消任务",
+                  runSummary: copy.tasks.cancelSummary,
                   toastText: copy.tasks.cancelledToast,
                 })
               }}

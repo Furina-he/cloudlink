@@ -38,7 +38,16 @@ test.describe("P11c 自动记忆与任务交接", () => {
 
     // 核实结果，未知警示清除
     await page.getByRole("button", { name: "核实结果" }).first().click()
-    await expect(toastText(page, "已标记为结果已核实")).toBeVisible()
+    const verify = page.getByRole("dialog", { name: "记录核实结果" })
+    await expect(verify.getByRole("button", { name: "保存核实结果" })).toBeDisabled()
+    await verify.getByLabel("核实来源与依据").fill("发布控制台显示版本 v3 已激活")
+    await verify.getByLabel("实际结果").fill("已部署版本 v3")
+    await verify.getByRole("button", { name: "已通过" }).click()
+    await p11Shot(page, "p11c-verify-result")
+    await verify.getByRole("button", { name: "保存核实结果" }).click()
+    await expect(toastText(page, "已保存手动核实结果")).toBeVisible()
+    await expect(page.getByText("用户手动核实 · 发布控制台显示版本 v3 已激活")).toBeVisible()
+    await expect(page.getByText("待核实与未决问题", { exact: true })).toHaveCount(0)
     await expect(page.getByText("上次执行结果未知", { exact: true })).toHaveCount(0)
 
     // 通过「继续 / 交接」更新并切换执行者（保留同一任务 ID 与用户约定）
@@ -59,6 +68,33 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await expect(page.getByRole("heading", { name: "进行中" })).toHaveCount(0)
     await expect(page.getByRole("heading", { name: "已结束任务" })).toBeVisible()
     expect(errors).toEqual([])
+  })
+
+  test("交接弹窗保留草稿，合并另一位执行者的最新核实结果", async ({ page }) => {
+    await openActivityP11c(page)
+    await page.getByRole("button", { name: /排查官网 Windows 安装包下载失败/ }).click()
+    await page.getByRole("button", { name: "继续 / 交接" }).click()
+    const dialog = page.getByRole("dialog", { name: "更新进度或切换执行者" })
+    await dialog.getByLabel("本次交接说明").fill("保留我的草稿")
+    const revision = await page.evaluate(async () => {
+      const modulePath = "/src/stores/tasks.ts"
+      const { useTaskStore } = await import(modulePath)
+      const store = useTaskStore.getState()
+      const task = store.items[0]
+      const updated = await store.save({ ...task, idempotencyKey: "agent-update-3", expectedRevision: task.revision, goal: "新的已核实目标", nextSteps: ["检查下载链接"],
+        resultUnknown: false, status: "in-progress", lastRealOutcome: "确认线上版本已生效", openQuestions: [],
+        runSummary: "控制台版本记录", delivery: { ...task.delivery, deploy: { status: "passed", evidence: "控制台版本记录" } } })
+      return updated.revision
+    })
+    expect(revision).toBe(3)
+    await expect(dialog.getByRole("button", { name: "保存交接" })).toBeDisabled()
+    await p11Shot(page, "p11c-handoff-conflict")
+    await dialog.getByRole("button", { name: "合并最新进度" }).click()
+    await expect(dialog.getByLabel("任务目标")).toHaveValue("新的已核实目标")
+    await expect(dialog.getByLabel("本次交接说明")).toHaveValue("保留我的草稿")
+    await dialog.getByRole("button", { name: "保存交接" }).click()
+    await expect(page.getByText("新的已核实目标", { exact: true })).toBeVisible()
+    await expect(page.getByText("上次执行结果未知", { exact: true })).toHaveCount(0)
   })
 
   test("共享记忆：范围筛选、写前密钥与注入拦截、新建与历史修订回退（生成新版本保留原历史）", async ({ page }) => {
@@ -82,6 +118,7 @@ test.describe("P11c 自动记忆与任务交接", () => {
     const editor = page.getByRole("dialog", { name: "记录共享记忆" })
     await expect(editor).toBeVisible()
     await editor.getByLabel("标题").fill("发布流程检查项")
+    await p11Shot(page, "p11c-memory-editor")
     await editor.getByLabel("内容").fill(`Token is ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`)
     await editor.getByRole("button", { name: "保存记忆" }).click()
     await expect(editor.getByText(/检测到疑似密钥或凭据/)).toBeVisible()

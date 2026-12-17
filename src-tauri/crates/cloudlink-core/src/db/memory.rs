@@ -1,6 +1,6 @@
 //! P11c 共享记忆、修订、持久化任务与交接表持久化（SQLite v11）。
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, from_json, to_json};
@@ -59,6 +59,22 @@ CREATE TABLE IF NOT EXISTS handoff_revisions (
 CREATE INDEX IF NOT EXISTS handoff_revisions_task ON handoff_revisions (task_id, revision DESC);
 "#;
 
+pub const RETRY_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS memory_imports (source_key TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO memory_imports SELECT legacy_source_key FROM memory_entries WHERE legacy_source_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS memory_requests (
+    request_key TEXT PRIMARY KEY, entry_id TEXT NOT NULL REFERENCES memory_entries(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS task_requests (
+    request_key TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE
+);
+INSERT OR IGNORE INTO task_requests SELECT idempotency_key, id FROM tasks WHERE idempotency_key IS NOT NULL;
+INSERT OR IGNORE INTO task_requests
+    SELECT json_extract(run.value, '$.idempotencyKey'), tasks.id FROM tasks, json_each(tasks.json, '$.runs') run
+    WHERE json_extract(run.value, '$.idempotencyKey') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS memory_files (path TEXT PRIMARY KEY, markdown TEXT);
+"#;
+
 const KEY_MIGRATION: &str = "memory_migration_v1";
 const KEY_ORGANIZE_META: &str = "memory_organize_meta";
 
@@ -71,6 +87,70 @@ pub struct MemoryOrganizeMeta {
 }
 
 impl Db {
+    // Serialize read/validate/write across the desktop and independent CLI processes.
+    pub(crate) fn memory_transaction(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
+    }
+
+    pub(crate) fn queue_memory_file(&self, path: &str, markdown: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO memory_files VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET markdown = excluded.markdown",
+            params![path, markdown],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_files(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, markdown FROM memory_files ORDER BY markdown IS NULL")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn memory_sync_pending(&self) -> Result<bool> {
+        Ok(self.get_kv("memory_sync_pending")?.unwrap_or(false))
+    }
+
+    pub(crate) fn set_memory_sync_pending(&self, pending: bool) -> Result<()> {
+        if !pending {
+            self.conn.execute("DELETE FROM memory_files", [])?;
+        }
+        self.put_kv("memory_sync_pending", &pending)
+    }
+
+    pub(crate) fn memory_imported(&self, key: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory_imports WHERE source_key=?1)",
+            [key],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn record_memory_request(&self, key: &str, id: &str) -> Result<()> {
+        self.conn
+            .execute("INSERT INTO memory_requests VALUES (?1, ?2)", [key, id])?;
+        Ok(())
+    }
+
+    pub(crate) fn memory_request(&self, key: &str) -> Result<Option<MemoryEntry>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT entry_id FROM memory_requests WHERE request_key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map(|id| self.require_memory_entry(&id)).transpose()
+    }
+
+    pub(crate) fn record_task_request(&self, key: &str, id: &str) -> Result<()> {
+        self.conn
+            .execute("INSERT INTO task_requests VALUES (?1, ?2)", [key, id])?;
+        Ok(())
+    }
+
     // ---- 记忆元数据（迁移与 L2 计数）----
 
     pub fn get_memory_migration(&self) -> Result<MemoryMigrationStatus> {
@@ -124,9 +204,12 @@ impl Db {
         json.map(|j| from_json(&j)).transpose()
     }
 
-    pub fn upsert_memory_entry_with_revision(&self, entry: &MemoryEntry, rev: &MemoryRevision) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
+    pub(crate) fn upsert_memory_entry_with_revision(&self, entry: &MemoryEntry, rev: &MemoryRevision) -> Result<()> {
+        if let Some(key) = &entry.legacy_source_key {
+            self.conn
+                .execute("INSERT OR IGNORE INTO memory_imports VALUES (?1)", [key])?;
+        }
+        self.conn.execute(
             "INSERT INTO memory_entries (id, scope, asset_id, project_id, status, legacy_source_key, updated_at, json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (id) DO UPDATE SET
@@ -148,12 +231,11 @@ impl Db {
                 to_json(entry)?,
             ],
         )?;
-        tx.execute(
+        self.conn.execute(
             "INSERT INTO memory_revisions (id, entry_id, revision, created_at, json)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![rev.id, rev.entry_id, rev.revision as i64, rev.created_at, to_json(rev)?],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -211,7 +293,11 @@ impl Db {
     pub fn get_task_by_idempotency_key(&self, key: &str) -> Result<Option<Task>> {
         let json: Option<String> = self
             .conn
-            .query_row("SELECT json FROM tasks WHERE idempotency_key = ?1", [key], |r| r.get(0))
+            .query_row(
+                "SELECT json FROM tasks JOIN task_requests ON tasks.id = task_requests.task_id WHERE request_key = ?1",
+                [key],
+                |r| r.get(0),
+            )
             .optional()?;
         json.map(|j| from_json(&j)).transpose()
     }
@@ -221,9 +307,8 @@ impl Db {
             .ok_or_else(|| AppError::ipc_with(IpcErrorId::NotFound, p! {"id" => id}))
     }
 
-    pub fn upsert_task_with_handoff(&self, task: &Task, rev: Option<&HandoffRevision>) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
+    pub(crate) fn upsert_task_with_handoff(&self, task: &Task, rev: Option<&HandoffRevision>) -> Result<()> {
+        self.conn.execute(
             "INSERT INTO tasks (id, task_key, project_id, status, idempotency_key, updated_at, json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (id) DO UPDATE SET
@@ -244,13 +329,12 @@ impl Db {
             ],
         )?;
         if let Some(rev) = rev {
-            tx.execute(
+            self.conn.execute(
                 "INSERT INTO handoff_revisions (id, task_id, revision, created_at, json)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![rev.id, rev.task_id, rev.revision as i64, rev.created_at, to_json(rev)?],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -266,26 +350,17 @@ impl Db {
         rows.map(|r| from_json(&r?)).collect()
     }
 
-    /// 读取指定资源集合的近期操作记录（用于任务详情与断线恢复）
-    pub fn list_recent_operations_for_assets(&self, asset_ids: &[String], limit: u32) -> Result<Vec<Operation>> {
-        if asset_ids.is_empty() {
+    pub(crate) fn task_operations(&self, task: &Task) -> Result<Vec<Operation>> {
+        if task.operation_ids.is_empty() || task.asset_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT asset_id, json FROM operations ORDER BY at DESC, id DESC LIMIT ?1")?;
-        let scan = (limit as i64).saturating_mul(10).max(200);
-        let rows = stmt.query_map([scan], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (asset_id, json) = row?;
-            if asset_ids.contains(&asset_id) {
-                out.push(from_json(&json)?);
-                if out.len() >= limit as usize {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM operations WHERE id IN (SELECT value FROM json_each(?1))
+             AND asset_id IN (SELECT value FROM json_each(?2)) ORDER BY at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([to_json(&task.operation_ids)?, to_json(&task.asset_ids)?], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|row| from_json(&row?)).collect()
     }
 }

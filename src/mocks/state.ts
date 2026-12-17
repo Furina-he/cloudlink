@@ -46,6 +46,9 @@ export const db = {
   operations: structuredClone(fx.operations),
   notes: structuredClone(fx.notes),
   memoryEntries: [] as MemoryEntry[],
+  memoryRequests: new Map<string, string>(),
+  taskRequests: new Map<string, string>(),
+  collectionRevision: 0,
   memoryRevisions: {} as Record<string, MemoryRevision[]>,
   memoryOrganizeMeta: { writesSinceOrganize: 0, lastOrganizedAt: undefined as string | undefined },
   memoryMigration: { completed: true, migratedAssetNotes: 0, migratedInboxNotes: 0, skippedFlaggedNotes: 0 } as MemoryMigrationStatus,
@@ -85,6 +88,8 @@ if (scenario === "empty") {
   db.operations = []
   db.notes = []
   db.memoryEntries = []
+  db.memoryRequests.clear()
+  db.taskRequests.clear()
   db.memoryRevisions = {}
   db.tasks = []
   db.handoffRevisions = {}

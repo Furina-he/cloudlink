@@ -46,7 +46,8 @@ export function compileSkill(
     const alias = handleOf(a)
     const path = r.detailPath.get(a.id)!
     const content = r.files.find((f) => f.path === path)?.content ?? ""
-    content.split("\n").forEach((line, i) => {
+    const checkedContent = `${content}\n${a.notes}`
+    checkedContent.split("\n").forEach((line, i) => {
       const rule = secretRule(line)
       if (rule) lint.push({ id: "secret-detected", level: "error", assetId: a.id, params: { alias, line: i + 1, rule }, file: path, line: i + 1 })
     })
@@ -64,7 +65,7 @@ export function compileSkill(
     if (a.type === "cli") continue
     const host = a.connection.host ?? a.connection.resolved?.hostname
     if (!a.export.resolvedConnection && host) {
-      const line = lineOf(content, (l) => l.includes(host))
+      const line = lineOf(checkedContent, (l) => l.includes(host))
       if (line) lint.push({ id: "export-disabled-field", level: "error", assetId: a.id, params: { alias, field: "HostName" }, file: path, line })
     }
     for (const s of a.services.filter((x) => x.source === "probe" && INJECTION.test(x.name))) {

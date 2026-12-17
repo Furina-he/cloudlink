@@ -99,6 +99,9 @@ fn read_policy(root: &Path) -> std::io::Result<Value> {
 
 fn run() -> i32 {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments == ["consent-stdio"] {
+        return runner::consent::serve(root_dir().as_deref());
+    }
     if matches!(arguments.first().map(String::as_str), Some("memory" | "handoff")) {
         return memory_cli::run(&arguments, root_dir().as_deref());
     }

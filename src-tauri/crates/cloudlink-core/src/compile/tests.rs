@@ -146,6 +146,9 @@ fn skill_md_structure_matches_prd() {
     assert!(!skill.contains("; production"));
     assert!(skill.contains("5. Deploy with docker compose in /opt/apps/<name>; never edit containers by hand\n6. Tell the user before restarting anything on a production server\n"));
     assert!(skill.contains("## Shared memory and handoff"));
+    assert!(skill.contains("handoff save --env 'windows' --target 'claude-code' --asset '<asset-id>'"));
+    assert!(skill.contains("--task '<task-id>' --expected-revision <revision>"));
+    assert!(!p.files.iter().any(|f| f.content.contains("## Notes")));
     assert!(skill.contains("memory index --env 'windows' --target 'claude-code'"));
     assert!(skill.contains("handoff load --env 'windows' --target 'claude-code'"));
     assert!(!skill.contains("30 minutes"), "v3.1 removed the 30-minute unlock");

@@ -50,7 +50,7 @@ pub fn regular_file(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn marker_matches(dir: &Path, kind: &str) -> Result<bool> {
+pub(crate) fn marker_matches(dir: &Path, kind: &str) -> Result<bool> {
     let marker = dir.join(".cloudlink.json");
     let Some(meta) = regular_file(&marker)? else {
         return Ok(false);

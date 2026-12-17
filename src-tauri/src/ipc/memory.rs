@@ -11,6 +11,24 @@ use crate::model::task::*;
 use crate::params;
 
 impl Backend {
+    // A collection refresh (migration, maintenance or reset) has its own sequence,
+    // independent of each entry's optimistic revision.
+    pub(super) fn emit_memory_snapshot(&self, include_tasks: bool) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+        let revision = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({"entryId":"*", "revision":revision}),
+        );
+        if include_tasks {
+            self.emit(
+                "tasks://changed",
+                &serde_json::json!({"taskId":"*", "revision":revision}),
+            );
+        }
+    }
+
     /// 读取桌面端共享记忆全量总览（含控预算后的 `MEMORY.md` 索引与 L2 整理建议）。
     pub fn get_memory_overview(&self) -> Result<MemoryOverview> {
         let now = crate::time::now_secs();
@@ -21,6 +39,7 @@ impl Backend {
         let index = memory::build_index(&db, &VisibilityScope::desktop(), None, &assets, &projects, now)?;
         let migration = db.get_memory_migration()?;
         Ok(MemoryOverview {
+            sync_pending: db.memory_sync_pending()?,
             entries,
             index,
             migration,
@@ -48,7 +67,7 @@ impl Backend {
                 now,
             )?
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemorySaved,
             entry.asset_id.as_deref(),
@@ -58,8 +77,11 @@ impl Backend {
                 "revision" => entry.revision as i64
             },
             true,
-        )?;
-        self.emit("memory://changed", &serde_json::json!({ "entryId": entry.id }));
+        );
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({ "entryId": entry.id, "revision":entry.revision }),
+        );
         Ok(entry)
     }
 
@@ -72,7 +94,7 @@ impl Backend {
             let db = self.database()?;
             memory::revert_entry(&self.paths, &db, req, now)?
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemoryReverted,
             entry.asset_id.as_deref(),
@@ -82,8 +104,11 @@ impl Backend {
                 "revision" => entry.revision as i64
             },
             true,
-        )?;
-        self.emit("memory://changed", &serde_json::json!({ "entryId": entry.id }));
+        );
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({ "entryId": entry.id, "revision":entry.revision }),
+        );
         Ok(entry)
     }
 
@@ -91,20 +116,23 @@ impl Backend {
     pub fn delete_memory_entry(&self, id: &str, expected_revision: Option<u64>) -> Result<()> {
         let _edit = self.edit()?;
         let now = crate::time::now_secs();
-        let (title, asset_id) = {
+        let (title, asset_id, revision) = {
             let db = self.database()?;
             let existing = db.require_memory_entry(id)?;
             memory::delete_entry(&self.paths, &db, id, expected_revision, now)?;
-            (existing.title, existing.asset_id)
+            (existing.title, existing.asset_id, existing.revision + 1)
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemoryDeleted,
             asset_id.as_deref(),
             params! { "title" => title },
             true,
-        )?;
-        self.emit("memory://changed", &serde_json::json!({ "entryId": id }));
+        );
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({ "entryId": id, "revision":revision }),
+        );
         Ok(())
     }
 
@@ -119,12 +147,13 @@ impl Backend {
             let entries = db.list_memory_entries()?;
             let migration = db.get_memory_migration()?;
             MemoryOverview {
+                sync_pending: db.memory_sync_pending()?,
                 entries,
                 index,
                 migration,
             }
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemoryMaintained,
             None,
@@ -133,9 +162,8 @@ impl Backend {
                 "organized" => if mark_organized { "yes" } else { "no" }
             },
             true,
-        )?;
-        self.emit("memory://changed", &serde_json::json!({}));
-        self.emit("tasks://changed", &serde_json::json!({}));
+        );
+        self.emit_memory_snapshot(true);
         Ok(overview)
     }
 
@@ -147,7 +175,7 @@ impl Backend {
             let db = self.database()?;
             memory::promote_legacy_note(&self.paths, &db, req, now)?
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemorySaved,
             entry.asset_id.as_deref(),
@@ -157,11 +185,14 @@ impl Backend {
                 "revision" => entry.revision as i64
             },
             true,
-        )?;
+        );
         if let Some(asset_id) = &entry.asset_id {
             self.emit("notes://new", &serde_json::json!({ "assetId": asset_id, "count": 0 }));
         }
-        self.emit("memory://changed", &serde_json::json!({ "entryId": entry.id }));
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({ "entryId": entry.id, "revision":entry.revision }),
+        );
         Ok(entry)
     }
 
@@ -188,7 +219,7 @@ impl Backend {
             let (task, _) = tasks::save_task(&self.paths, &db, input, &VisibilityScope::desktop(), now)?;
             task
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Task,
             ActivityMessageId::TaskSaved,
             task.asset_ids.first().map(String::as_str),
@@ -198,9 +229,12 @@ impl Backend {
                 "revision" => task.revision as i64
             },
             true,
-        )?;
-        self.emit("tasks://changed", &serde_json::json!({ "taskId": task.id }));
-        self.emit("memory://changed", &serde_json::json!({}));
+        );
+        self.emit(
+            "tasks://changed",
+            &serde_json::json!({ "taskId": task.id, "revision":task.revision }),
+        );
+        self.emit_memory_snapshot(false);
         Ok(task)
     }
 
@@ -212,7 +246,7 @@ impl Backend {
             let db = self.database()?;
             tasks::update_task_status(&self.paths, &db, req, now)?
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Task,
             ActivityMessageId::TaskStatusUpdated,
             task.asset_ids.first().map(String::as_str),
@@ -222,9 +256,12 @@ impl Backend {
                 "revision" => task.revision as i64
             },
             true,
-        )?;
-        self.emit("tasks://changed", &serde_json::json!({ "taskId": task.id }));
-        self.emit("memory://changed", &serde_json::json!({}));
+        );
+        self.emit(
+            "tasks://changed",
+            &serde_json::json!({ "taskId": task.id, "revision":task.revision }),
+        );
+        self.emit_memory_snapshot(false);
         Ok(task)
     }
 
@@ -232,21 +269,28 @@ impl Backend {
     pub fn delete_task(&self, id: &str) -> Result<()> {
         let _edit = self.edit()?;
         let now = crate::time::now_secs();
-        let (title, asset_id) = {
+        let (title, asset_id, revision) = {
             let db = self.database()?;
             let existing = db.require_task(id)?;
             tasks::delete_task(&self.paths, &db, id, now)?;
-            (existing.title, existing.asset_ids.first().cloned())
+            (
+                existing.title,
+                existing.asset_ids.first().cloned(),
+                existing.revision + 1,
+            )
         };
-        self.activity(
+        let _ = self.activity(
             ActivityKind::Task,
             ActivityMessageId::TaskDeleted,
             asset_id.as_deref(),
             params! { "title" => title },
             true,
-        )?;
-        self.emit("tasks://changed", &serde_json::json!({ "taskId": id }));
-        self.emit("memory://changed", &serde_json::json!({}));
+        );
+        self.emit(
+            "tasks://changed",
+            &serde_json::json!({ "taskId": id, "revision":revision }),
+        );
+        self.emit_memory_snapshot(false);
         Ok(())
     }
 
@@ -264,7 +308,7 @@ impl Backend {
             (delta, status)
         };
         if migrated_total > 0 {
-            self.activity(
+            let _ = self.activity(
                 ActivityKind::Memory,
                 ActivityMessageId::MemoryMigrated,
                 None,
@@ -273,10 +317,9 @@ impl Backend {
                     "skipped" => status.skipped_flagged_notes
                 },
                 true,
-            )?;
+            );
         }
-        self.emit("memory://changed", &serde_json::json!({}));
-        self.emit("tasks://changed", &serde_json::json!({}));
+        self.emit_memory_snapshot(true);
         Ok(())
     }
 
@@ -290,8 +333,7 @@ impl Backend {
         })();
         match result {
             Ok(()) => {
-                self.emit("memory://changed", &serde_json::json!({}));
-                self.emit("tasks://changed", &serde_json::json!({}));
+                self.emit_memory_snapshot(true);
             }
             Err(err) => {
                 log::warn!("CloudLink L1 memory maintenance skipped: {err}");
@@ -335,6 +377,7 @@ mod tests {
         let saved = fx
             .backend
             .save_memory_entry(MemoryEntryInput {
+                idempotency_key: None,
                 id: None,
                 expected_revision: None,
                 scope: MemoryScope::Asset,
@@ -358,6 +401,7 @@ mod tests {
         let edited = fx
             .backend
             .save_memory_entry(MemoryEntryInput {
+                idempotency_key: None,
                 id: Some(saved.id.clone()),
                 expected_revision: Some(1),
                 scope: MemoryScope::Asset,
@@ -483,6 +527,7 @@ mod tests {
         let err = fx
             .backend
             .save_memory_entry(MemoryEntryInput {
+                idempotency_key: None,
                 id: None,
                 expected_revision: None,
                 scope: MemoryScope::Global,

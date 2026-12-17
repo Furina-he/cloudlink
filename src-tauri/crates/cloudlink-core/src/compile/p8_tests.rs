@@ -167,7 +167,7 @@ fn graded_entries_and_pauses_replace_legacy_tickets() {
     }
     assert!(p.lint.is_empty(), "{:#?}", p.lint);
     assert!(p.budget.body_lines <= 60, "{}", p.budget.body_lines);
-    assert_eq!(render::TEMPLATE_VERSION, 9);
+    assert_eq!(render::TEMPLATE_VERSION, 10);
     assert!(render::HEALTH_CHECK.contains("Do not replace that entry with direct SSH"));
     let wsl = EnvId::parse("wsl:Ubuntu-24.04").unwrap();
     let p = preview(

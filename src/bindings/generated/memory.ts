@@ -5,20 +5,12 @@ import type { Detail } from "./misc";
 /**
  * 一条分层共享记忆
  */
-export type MemoryEntry = { id: string, scope: MemoryScope, topic: string, filePath: string, assetId?: string, 
-/**
- * 该条目提及或依赖的全部资源稳定 ID；用于严格按可见范围过滤与多资源整条隐藏。
- */
-assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, status: MemoryStatus, staleReason?: Detail<MemoryStaleReasonId>, conflictIds: Array<string>, source: MemorySource, caller?: InvocationSource, taskId?: string, operationId?: string, verificationEvidence?: string, verifiedAt?: string, 
-/**
- * L1 规范化后的绝对日期（YYYY-MM-DD）
- */
-writtenDate: string, revision: number, legacySourceKey?: string, createdAt: string, updatedAt: string, };
+export type MemoryEntry = { id: string, scope: MemoryScope, topic: string, filePath: string, assetId?: string, assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, status: MemoryStatus, staleReason?: Detail<MemoryStaleReasonId>, conflictIds: Array<string>, source: MemorySource, caller?: InvocationSource, taskId?: string, operationId?: string, verificationEvidence?: string, verifiedAt?: string, writtenDate: string, revision: number, legacySourceKey?: string, createdAt: string, updatedAt: string, };
 
 /**
  * 新建或编辑记忆输入
  */
-export type MemoryEntryInput = { id?: string, expectedRevision?: number, scope: MemoryScope, topic?: string, assetId?: string, assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, verificationEvidence?: string, verified?: boolean, taskId?: string, operationId?: string, conflictsWith?: string, resolveConflicts?: boolean, };
+export type MemoryEntryInput = { idempotencyKey?: string, id?: string, expectedRevision?: number, scope: MemoryScope, topic?: string, assetId?: string, assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, verificationEvidence?: string, verified?: boolean, taskId?: string, operationId?: string, conflictsWith?: string, resolveConflicts?: boolean, };
 
 /**
  * 过滤并控预算后的 `MEMORY.md` 索引快照（≤ 200 行、约 20KB）
@@ -58,7 +50,7 @@ export type MemoryOrganizeReasonId = "index-near-line-limit" | "index-near-byte-
 /**
  * 桌面端共享记忆总览快照
  */
-export type MemoryOverview = { entries: Array<MemoryEntry>, index: MemoryIndex, migration: MemoryMigrationStatus, };
+export type MemoryOverview = { syncPending: boolean, entries: Array<MemoryEntry>, index: MemoryIndex, migration: MemoryMigrationStatus, };
 
 /**
  * 回退记忆修订请求

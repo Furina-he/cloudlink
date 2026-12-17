@@ -138,11 +138,10 @@ impl VisibilityScope {
             return false;
         }
         match entry.scope {
-            MemoryScope::Asset => entry
-                .asset_id
-                .as_deref()
-                .is_some_and(|id| allowed.contains(id))
-                && !self.mentions_unauthorized_asset(&entry.content, assets),
+            MemoryScope::Asset => {
+                entry.asset_id.as_deref().is_some_and(|id| allowed.contains(id))
+                    && !self.mentions_unauthorized_asset(&entry.content, assets)
+            }
             MemoryScope::Project => {
                 let Some(project) = entry
                     .project_id
@@ -181,8 +180,7 @@ impl VisibilityScope {
         if !self.allows_all_assets(&rev.asset_ids) {
             return false;
         }
-        !self.mentions_unauthorized_asset(&rev.title, assets)
-            && !self.mentions_unauthorized_asset(&rev.content, assets)
+        !self.mentions_unauthorized_asset(&rev.title, assets) && !self.mentions_unauthorized_asset(&rev.content, assets)
     }
 }
 
@@ -460,14 +458,20 @@ fn render_topic_markdown(file_path: &str, entries: &[&MemoryEntry]) -> String {
 }
 
 /// 写回全部受管主题 Markdown 文件与 `MEMORY.md`（不触发 Skill 重编译）。
-pub fn sync_materialized_files(paths: &Paths, db: &Db, now_secs: i64) -> Result<MemoryIndex> {
+fn sync_materialized_files(paths: &Paths, db: &Db, now_secs: i64) -> Result<()> {
+    // Lock the writer before reading the queue so an older process can never publish a stale view last.
+    let tx = db.memory_transaction()?;
+    for (path, markdown) in db.pending_files()? {
+        if let Some(text) = markdown {
+            fs::write_managed(paths, &path, text.as_bytes())?;
+        } else {
+            fs::remove_managed_file(paths, &path)?;
+        }
+    }
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
     let entries = db.list_memory_entries()?;
-    let active_entries: Vec<&MemoryEntry> = entries
-        .iter()
-        .filter(|e| e.status != MemoryStatus::Archived)
-        .collect();
+    let active_entries: Vec<&MemoryEntry> = entries.iter().filter(|e| e.status != MemoryStatus::Archived).collect();
 
     let mut by_file: BTreeMap<String, Vec<&MemoryEntry>> = BTreeMap::new();
     for entry in &active_entries {
@@ -495,7 +499,35 @@ pub fn sync_materialized_files(paths: &Paths, db: &Db, now_secs: i64) -> Result<
 
     let index = build_index(db, &VisibilityScope::desktop(), None, &assets, &projects, now_secs)?;
     fs::write_managed(paths, "MEMORY.md", index.markdown.as_bytes())?;
-    Ok(index)
+    db.set_memory_sync_pending(false)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn retry_pending_sync(paths: &Paths, db: &Db, now_secs: i64) {
+    if db.memory_sync_pending().unwrap_or(true)
+        && let Err(err) = sync_materialized_files(paths, db, now_secs)
+    {
+        log::warn!("Saved to SQLite; Markdown synchronization pending: {err}");
+    }
+}
+
+fn commit_changes(paths: &Paths, db: &Db, tx: rusqlite::Transaction<'_>, now_secs: i64) -> Result<()> {
+    db.set_memory_sync_pending(true)?;
+    tx.commit()?;
+    retry_pending_sync(paths, db, now_secs);
+    Ok(())
+}
+
+fn request_key(raw: Option<&str>) -> Result<Option<&str>> {
+    let key = raw.map(str::trim).filter(|key| !key.is_empty());
+    if let Some(value) = key {
+        if value.len() > 256 || value.chars().any(char::is_control) {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        security_check(value)?;
+    }
+    Ok(key)
 }
 
 /// 生成按调用方可见范围过滤并控预算（≤ 200 行、≤ 20KB）的 `MEMORY.md` 索引与 L2 整理建议。
@@ -778,8 +810,21 @@ pub fn save_entry(
         security_check(ev)?;
     }
 
+    let tx = db.memory_transaction()?;
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
+    let key = request_key(input.idempotency_key.as_deref())?;
+    if let Some(key) = key
+        && let Some(entry) = db.memory_request(key)?
+    {
+        if !scope_guard.entry_visible(&entry, &assets, &projects) || input.id.as_ref().is_some_and(|id| id != &entry.id)
+        {
+            return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+        }
+        tx.commit()?;
+        retry_pending_sync(paths, db, now_secs);
+        return Ok(entry);
+    }
 
     // 校验范围归属与调用方授权边界
     let mut asset_ids_set: BTreeSet<String> = input
@@ -860,22 +905,12 @@ pub fn save_entry(
         .as_deref()
         .map(|t| sanitize_slug(t, &default_topic))
         .unwrap_or(default_topic);
-    let file_path = entry_file_path(
-        input.scope,
-        &topic,
-        asset_id.as_deref(),
-        project_id.as_deref(),
-        &assets,
-    );
+    let file_path = entry_file_path(input.scope, &topic, asset_id.as_deref(), project_id.as_deref(), &assets);
 
     let now_iso = time::format_rfc3339(now_secs);
     let today = time::format_date(now_secs);
 
-    let existing = input
-        .id
-        .as_deref()
-        .map(|id| db.require_memory_entry(id))
-        .transpose()?;
+    let existing = input.id.as_deref().map(|id| db.require_memory_entry(id)).transpose()?;
 
     if let Some(old) = &existing {
         if !scope_guard.entry_visible(old, &assets, &projects) {
@@ -1020,8 +1055,12 @@ pub fn save_entry(
     };
 
     let snapshot_md = render_revision_snapshot(&entry, &revision);
-    fs::write_managed(paths, &snapshot_path, snapshot_md.as_bytes())?;
+    db.queue_memory_file(&snapshot_path, Some(&snapshot_md))?;
     db.upsert_memory_entry_with_revision(&entry, &revision)?;
+
+    if let Some(key) = key {
+        db.record_memory_request(key, &entry.id)?;
+    }
 
     // 将冲突反向引用记录在原用户约定上（不改变用户约定的 Active 权威状态与正文）
     for mut other in conflict_targets_to_link {
@@ -1052,17 +1091,13 @@ pub fn save_entry(
     meta.writes_since_organize = meta.writes_since_organize.saturating_add(1);
     db.put_memory_organize_meta(&meta)?;
 
-    sync_materialized_files(paths, db, now_secs)?;
+    commit_changes(paths, db, tx, now_secs)?;
     Ok(entry)
 }
 
 /// 回退记忆到历史修订：生成一个新的不可变修订（`revision + 1`），保留原修订与完整历史（PRD §3.6、§8.8.3）。
-pub fn revert_entry(
-    paths: &Paths,
-    db: &Db,
-    req: MemoryRevertRequest,
-    now_secs: i64,
-) -> Result<MemoryEntry> {
+pub fn revert_entry(paths: &Paths, db: &Db, req: MemoryRevertRequest, now_secs: i64) -> Result<MemoryEntry> {
+    let tx = db.memory_transaction()?;
     let mut entry = db.require_memory_entry(&req.entry_id)?;
     if let Some(expected) = req.expected_revision
         && entry.revision != expected
@@ -1113,14 +1148,15 @@ pub fn revert_entry(
     };
 
     let snapshot_md = render_revision_snapshot(&entry, &revision);
-    fs::write_managed(paths, &snapshot_path, snapshot_md.as_bytes())?;
+    db.queue_memory_file(&snapshot_path, Some(&snapshot_md))?;
     db.upsert_memory_entry_with_revision(&entry, &revision)?;
-    sync_materialized_files(paths, db, now_secs)?;
+    commit_changes(paths, db, tx, now_secs)?;
     Ok(entry)
 }
 
 /// 删除一条记忆条目并更新受管 Markdown 与 `MEMORY.md`（不触发 Skill 重编译）。
 pub fn delete_entry(paths: &Paths, db: &Db, id: &str, expected_revision: Option<u64>, now_secs: i64) -> Result<()> {
+    let tx = db.memory_transaction()?;
     let entry = db.require_memory_entry(id)?;
     if let Some(expected) = expected_revision
         && entry.revision != expected
@@ -1138,7 +1174,7 @@ pub fn delete_entry(paths: &Paths, db: &Db, id: &str, expected_revision: Option<
         }
     }
     db.delete_memory_entry(id)?;
-    sync_materialized_files(paths, db, now_secs)?;
+    commit_changes(paths, db, tx, now_secs)?;
     Ok(())
 }
 
@@ -1179,11 +1215,7 @@ pub fn read_entries(
 }
 
 /// 按调用方范围读取某记忆条目的修订历史（绝不披露含未授权资源的历史快照）。
-pub fn list_visible_revisions(
-    db: &Db,
-    scope_guard: &VisibilityScope,
-    entry_id: &str,
-) -> Result<Vec<MemoryRevision>> {
+pub fn list_visible_revisions(db: &Db, scope_guard: &VisibilityScope, entry_id: &str) -> Result<Vec<MemoryRevision>> {
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
     let entry = db.require_memory_entry(entry_id)?;
@@ -1203,12 +1235,8 @@ pub fn list_visible_revisions(
 /// 2. 探测中已消失的服务或已删除的资源标注为 `possibly-stale`（保留用户约定）；
 /// 3. 仅归档已结束且超过 14 天未更新的交接；
 /// 4. 刷新 `MEMORY.md` 预算与 L2 整理建议。
-pub fn run_l1_maintenance(
-    paths: &Paths,
-    db: &Db,
-    mark_organized: bool,
-    now_secs: i64,
-) -> Result<MemoryIndex> {
+pub fn run_l1_maintenance(paths: &Paths, db: &Db, mark_organized: bool, now_secs: i64) -> Result<MemoryIndex> {
+    let tx = db.memory_transaction()?;
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
     let entries = db.list_memory_entries()?;
@@ -1253,7 +1281,7 @@ pub fn run_l1_maintenance(
     }
 
     // 仅归档已结束且超过 14 天未更新的交接（绝不归档进行中任务）
-    tasks::archive_expired_ended_handoffs(paths, db, now_secs)?;
+    tasks::archive_expired_ended_handoffs(db, now_secs)?;
 
     if mark_organized {
         let meta = MemoryOrganizeMeta {
@@ -1263,7 +1291,9 @@ pub fn run_l1_maintenance(
         db.put_memory_organize_meta(&meta)?;
     }
 
-    sync_materialized_files(paths, db, now_secs)
+    let index = build_index(db, &VisibilityScope::desktop(), None, &assets, &projects, now_secs)?;
+    commit_changes(paths, db, tx, now_secs)?;
+    Ok(index)
 }
 
 fn detect_stale_reason(
@@ -1281,11 +1311,7 @@ fn detect_stale_reason(
             return Some(Detail::new(MemoryStaleReasonId::AssetMissing));
         };
         if let Asset::Vps(server) = asset {
-            let probe_secs = server
-                .probe
-                .last_success_at
-                .as_deref()
-                .and_then(time::parse_rfc3339);
+            let probe_secs = server.probe.last_success_at.as_deref().and_then(time::parse_rfc3339);
             let verified_secs = entry.verified_at.as_deref().and_then(time::parse_rfc3339);
             let verified_after_probe = matches!((verified_secs, probe_secs), (Some(v), Some(p)) if v >= p);
             if verified_after_probe {
@@ -1293,9 +1319,7 @@ fn detect_stale_reason(
             }
             let combined = format!("{}\n{}", entry.title, entry.content).to_ascii_lowercase();
             for svc in &server.services {
-                if svc.missing
-                    && svc.name.len() >= 2
-                    && contains_identifier(&combined, &svc.name.to_ascii_lowercase())
+                if svc.missing && svc.name.len() >= 2 && contains_identifier(&combined, &svc.name.to_ascii_lowercase())
                 {
                     return Some(Detail::with(
                         MemoryStaleReasonId::ServiceMissing,
@@ -1330,11 +1354,7 @@ fn parse_legacy_note_line(raw: &str, fallback_secs: i64) -> Option<(String, Stri
 }
 
 fn derive_title(body: &str) -> String {
-    let first = body
-        .split(['。', '.', '；', ';', '\n'])
-        .next()
-        .unwrap_or(body)
-        .trim();
+    let first = body.split(['。', '.', '；', ';', '\n']).next().unwrap_or(body).trim();
     compact_one_line(if first.is_empty() { body } else { first }, 72)
 }
 
@@ -1343,9 +1363,10 @@ fn derive_title(body: &str) -> String {
 /// - 中断后重试按稳定 `legacy_source_key` 去重，零重复条目；
 /// - 命中密钥或指令注入的旧行绝不自动共享，记入 `skipped_flagged_notes` 并留待用户处理。
 pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<MemoryMigrationStatus> {
-    let mut status = db.get_memory_migration()?;
     // 先把残留 inbox/ 文件安全读入 notes 表（不丢失用户待处理条目，失败不阻断已并入迁移）
     let _ = crate::notes::ingest(paths, db, now_secs);
+    let tx = db.memory_transaction()?;
+    let mut status = db.get_memory_migration()?;
 
     let assets = db.list_assets()?;
     let now_iso = time::format_rfc3339(now_secs);
@@ -1367,7 +1388,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
                 continue;
             };
             let legacy_key = format!("asset-notes:{}:{}", asset.id(), sha256_short(&body));
-            if db.get_memory_by_legacy_key(&legacy_key)?.is_some() {
+            if db.memory_imported(&legacy_key)? {
                 continue;
             }
             if security_check(&body).is_err() {
@@ -1425,7 +1446,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
                 created_at: now_iso.clone(),
             };
             let snapshot_md = render_revision_snapshot(&entry, &revision);
-            fs::write_managed(paths, &snapshot_path, snapshot_md.as_bytes())?;
+            db.queue_memory_file(&snapshot_path, Some(&snapshot_md))?;
             db.upsert_memory_entry_with_revision(&entry, &revision)?;
             status.migrated_asset_notes = status.migrated_asset_notes.saturating_add(1);
             changed = true;
@@ -1441,9 +1462,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
         };
         let asset_key = format!("asset-notes:{}:{}", note.asset_id, sha256_short(note.text.trim()));
         let inbox_key = format!("inbox-note:{}", note.id);
-        if db.get_memory_by_legacy_key(&asset_key)?.is_some()
-            || db.get_memory_by_legacy_key(&inbox_key)?.is_some()
-        {
+        if db.memory_imported(&asset_key)? || db.memory_imported(&inbox_key)? {
             continue;
         }
         let body = note.text.trim();
@@ -1500,7 +1519,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
             created_at: now_iso.clone(),
         };
         let snapshot_md = render_revision_snapshot(&entry, &revision);
-        fs::write_managed(paths, &snapshot_path, snapshot_md.as_bytes())?;
+        db.queue_memory_file(&snapshot_path, Some(&snapshot_md))?;
         db.upsert_memory_entry_with_revision(&entry, &revision)?;
         status.migrated_inbox_notes = status.migrated_inbox_notes.saturating_add(1);
         changed = true;
@@ -1510,8 +1529,10 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
     status.last_run_at = Some(now_iso);
     db.put_memory_migration(&status)?;
     if changed || !paths.memory_dir().join("MEMORY.md").exists() {
-        sync_materialized_files(paths, db, now_secs)?;
+        db.set_memory_sync_pending(true)?;
     }
+    tx.commit()?;
+    retry_pending_sync(paths, db, now_secs);
     Ok(status)
 }
 
@@ -1522,6 +1543,7 @@ pub fn promote_legacy_note(
     req: PromoteLegacyNoteRequest,
     now_secs: i64,
 ) -> Result<MemoryEntry> {
+    let tx = db.memory_transaction()?;
     let mut note = db
         .get_note(&req.id)?
         .ok_or_else(|| AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => req.id.clone()}))?;
@@ -1555,6 +1577,7 @@ pub fn promote_legacy_note(
     if let Some(existing) = db.get_memory_by_legacy_key(&legacy_key)? {
         note.status = AgentNoteStatus::Merged;
         db.upsert_note(&note)?;
+        tx.commit()?;
         return Ok(existing);
     }
 
@@ -1610,7 +1633,7 @@ pub fn promote_legacy_note(
         created_at: now_iso,
     };
     let snapshot_md = render_revision_snapshot(&entry, &revision);
-    fs::write_managed(paths, &snapshot_path, snapshot_md.as_bytes())?;
+    db.queue_memory_file(&snapshot_path, Some(&snapshot_md))?;
     db.upsert_memory_entry_with_revision(&entry, &revision)?;
 
     note.text = entry.content.clone();
@@ -1618,6 +1641,6 @@ pub fn promote_legacy_note(
     note.status = AgentNoteStatus::Merged;
     db.upsert_note(&note)?;
 
-    sync_materialized_files(paths, db, now_secs)?;
+    commit_changes(paths, db, tx, now_secs)?;
     Ok(entry)
 }

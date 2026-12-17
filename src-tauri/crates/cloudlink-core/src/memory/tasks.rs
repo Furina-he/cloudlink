@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use super::{VisibilityScope, fs, sanitize_slug, security_check, sync_materialized_files};
+use super::{VisibilityScope, commit_changes, request_key, retry_pending_sync, sanitize_slug, security_check};
 use crate::db::Db;
 use crate::error::{AppError, Result};
 use crate::model::asset::Asset;
@@ -124,6 +124,26 @@ fn check_delivery(checks: &TaskDeliveryChecks) -> Result<()> {
     Ok(())
 }
 
+fn delivery_resolved(old: &TaskDeliveryChecks, new: &TaskDeliveryChecks) -> bool {
+    [
+        (&old.code_change, &new.code_change),
+        (&old.test_build, &new.test_build),
+        (&old.commit_push, &new.commit_push),
+        (&old.deploy, &new.deploy),
+        (&old.online_verify, &new.online_verify),
+    ]
+    .iter()
+    .all(|(before, after)| {
+        after.status != DeliveryStepStatus::Unknown
+            && (before.status != DeliveryStepStatus::Unknown
+                || matches!(after.status, DeliveryStepStatus::Passed | DeliveryStepStatus::Failed)
+                    && [after.evidence.as_deref(), after.summary.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|value| !value.trim().is_empty()))
+    })
+}
+
 fn delivery_word(s: DeliveryStepStatus) -> &'static str {
     match s {
         DeliveryStepStatus::NotStarted => "not-started",
@@ -164,7 +184,12 @@ pub fn render_handoff_markdown(
         .current_executor
         .as_ref()
         .and_then(|c| c.agent)
-        .map(|a| serde_json::to_value(a).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "unknown".into()))
+        .map(|a| {
+            serde_json::to_value(a)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_else(|| "unknown".into())
+        })
         .unwrap_or_else(|| "unknown".into());
 
     let render_with_limits = |list_limit: usize, item_chars: usize| -> String {
@@ -321,7 +346,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 fn unique_task_key(db: &Db, title: &str, id: &str) -> Result<String> {
     let base = sanitize_slug(title, "task");
-    let short = id.chars().rev().take(6).collect::<String>().chars().rev().collect::<String>().to_ascii_lowercase();
+    let short = id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>()
+        .to_ascii_lowercase();
     let candidate = format!("{base}-{short}");
     let existing = db.list_tasks()?;
     if !existing.iter().any(|t| t.task_key == candidate) {
@@ -338,13 +371,14 @@ pub fn save_task(
     scope_guard: &VisibilityScope,
     now_secs: i64,
 ) -> Result<(Task, HandoffRevision)> {
-    // 幂等提交保护（PRD §8.8.7 第 1 条：网络或 CLI 重试返回已有任务，不重复建）
-    if input.id.is_none()
-        && let Some(idem) = input.idempotency_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    let tx = db.memory_transaction()?;
+    let key = request_key(input.idempotency_key.as_deref())?;
+    // Look up all successful requests before checking the now stale revision of a retry.
+    if let Some(idem) = key
         && let Some(existing) = db.get_task_by_idempotency_key(idem)?
     {
         let projects = db.list_projects()?;
-        if !task_visible(&existing, scope_guard, &projects) {
+        if !task_visible(&existing, scope_guard, &projects) || input.id.as_ref().is_some_and(|id| id != &existing.id) {
             return Err(AppError::ipc(IpcErrorId::ScopeDenied));
         }
         let latest = db
@@ -352,7 +386,27 @@ pub fn save_task(
             .into_iter()
             .next()
             .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+        tx.commit()?;
+        retry_pending_sync(paths, db, now_secs);
         return Ok((existing, latest));
+    }
+
+    let assets = db.list_assets()?;
+    let projects = db.list_projects()?;
+
+    let existing = input.id.as_deref().map(|id| db.require_task(id)).transpose()?;
+    if let Some(old) = &existing {
+        if !task_visible(old, scope_guard, &projects) {
+            return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+        }
+        if let Some(expected) = input.expected_revision
+            && old.revision != expected
+        {
+            return Err(AppError::ipc_with(
+                IpcErrorId::TaskStale,
+                params! {"revision" => old.revision as i64},
+            ));
+        }
     }
 
     let title = input.title.trim();
@@ -364,6 +418,7 @@ pub fn save_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| existing.as_ref().map(|task| task.goal.as_str()))
         .unwrap_or(title);
     if goal.chars().count() > 2000 || goal.contains('\0') {
         return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
@@ -389,28 +444,15 @@ pub fn save_task(
     let user_conventions = clean_list(input.user_conventions, 40, 500)?;
     let next_steps = clean_list(input.next_steps, 40, 500)?;
 
-    let assets = db.list_assets()?;
-    let projects = db.list_projects()?;
-
-    let existing = input
-        .id
-        .as_deref()
-        .map(|id| db.require_task(id))
-        .transpose()?;
-    if let Some(old) = &existing {
-        if !task_visible(old, scope_guard, &projects) {
-            return Err(AppError::ipc(IpcErrorId::ScopeDenied));
-        }
-        if let Some(expected) = input.expected_revision
-            && old.revision != expected
-        {
-            return Err(AppError::ipc(IpcErrorId::TaskStale));
-        }
-    }
-
+    let old_project = existing.as_ref().and_then(|task| task.project_id.as_deref());
+    // Explicit empty selection detaches. A removed project must not strand an earlier task.
     let project_id = input
         .project_id
-        .or_else(|| existing.as_ref().and_then(|t| t.project_id.clone()));
+        .as_deref()
+        .or(old_project)
+        .filter(|id| !id.is_empty())
+        .filter(|id| Some(*id) != old_project || projects.iter().any(|project| project.id == *id))
+        .map(str::to_owned);
     if let Some(pid) = &project_id {
         let project = projects
             .iter()
@@ -446,34 +488,60 @@ pub fn save_task(
     };
     // 校验所有引用的资源均在当前范围授权内
     for aid in &asset_ids_set {
-        if !assets.iter().any(|a| a.id() == aid) {
+        // Keep historical resource IDs as visibility constraints even after deletion.
+        if !assets.iter().any(|a| a.id() == aid) && !existing.as_ref().is_some_and(|task| task.asset_ids.contains(aid))
+        {
             return Err(AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => aid.clone()}));
         }
         if !scope_guard.allows_asset(aid) {
             return Err(AppError::ipc(IpcErrorId::ScopeDenied));
         }
     }
-    if asset_ids_set.is_empty() && scope_guard.allowed_asset_ids.is_some() {
-        // 受限调用方新建任务时，如未指定资源且只有一项已授权资源则自动绑定，避免落入不可见孤立任务。
-        if let Some(allowed) = &scope_guard.allowed_asset_ids
-            && allowed.len() == 1
-        {
-            asset_ids_set.extend(allowed.iter().cloned());
+    if asset_ids_set.is_empty()
+        && let Some(allowed) = &scope_guard.allowed_asset_ids
+    {
+        if allowed.len() != 1 || project_id.is_some() {
+            return Err(AppError::ipc(IpcErrorId::TaskScopeRequired));
         }
+        asset_ids_set.extend(allowed.iter().cloned());
+    }
+    if let Some(old) = &existing {
+        // A narrower update must not expose earlier results for other resources.
+        asset_ids_set.extend(old.asset_ids.iter().cloned());
     }
     let asset_ids: Vec<String> = asset_ids_set.into_iter().collect();
 
     let now_iso = time::format_rfc3339(now_secs);
-    let result_unknown = input
-        .result_unknown
-        .unwrap_or_else(|| existing.as_ref().is_some_and(|t| t.result_unknown));
-    let status = input.status.unwrap_or_else(|| {
-        if result_unknown {
-            TaskStatus::NeedsVerification
-        } else {
-            existing.as_ref().map(|t| t.status).unwrap_or(TaskStatus::InProgress)
+    let was_unknown = existing
+        .as_ref()
+        .is_some_and(|task| task.result_unknown || task.status == TaskStatus::NeedsVerification);
+    let verifying = was_unknown && input.result_unknown == Some(false);
+    let result_unknown =
+        input.status == Some(TaskStatus::NeedsVerification) || input.result_unknown.unwrap_or(was_unknown);
+    if verifying {
+        let old = existing.as_ref().expect("previous unknown result");
+        let outcome = input.last_real_outcome.as_deref().unwrap_or_default().trim();
+        if outcome.is_empty()
+            || Some(outcome) == old.last_real_outcome.as_deref()
+            || input.run_summary.as_deref().is_none_or(|text| text.trim().is_empty())
+            || !delivery_resolved(&old.delivery, input.delivery.as_ref().unwrap_or(&old.delivery))
+        {
+            return Err(AppError::ipc(IpcErrorId::TaskEvidenceRequired));
         }
-    });
+    }
+    if result_unknown && input.status == Some(TaskStatus::Completed) {
+        return Err(AppError::ipc(IpcErrorId::TaskEvidenceRequired));
+    }
+    let status = match input.status {
+        Some(status @ (TaskStatus::Cancelled | TaskStatus::Failed)) => status,
+        _ if result_unknown => TaskStatus::NeedsVerification,
+        Some(status) => status,
+        None if verifying => TaskStatus::InProgress,
+        None => existing
+            .as_ref()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::InProgress),
+    };
 
     let id = existing
         .as_ref()
@@ -496,10 +564,7 @@ pub fn save_task(
         .env_id
         .or_else(|| existing.as_ref().and_then(|t| t.env_id.clone()));
 
-    let initiator = existing
-        .as_ref()
-        .and_then(|t| t.initiator)
-        .or(input.executor);
+    let initiator = existing.as_ref().and_then(|t| t.initiator).or(input.executor);
     let current_executor = input
         .executor
         .or_else(|| existing.as_ref().and_then(|t| t.current_executor));
@@ -515,10 +580,7 @@ pub fn save_task(
         }
     }
 
-    let mut merged_ops: Vec<String> = existing
-        .as_ref()
-        .map(|t| t.operation_ids.clone())
-        .unwrap_or_default();
+    let mut merged_ops: Vec<String> = existing.as_ref().map(|t| t.operation_ids.clone()).unwrap_or_default();
     for op_id in input.operation_ids {
         if !op_id.trim().is_empty() && !merged_ops.contains(&op_id) {
             merged_ops.push(op_id);
@@ -540,14 +602,17 @@ pub fn save_task(
         runs.push(TaskRun {
             id: crate::new_id("run"),
             task_id: id.clone(),
-            idempotency_key: input.idempotency_key.clone(),
+            idempotency_key: key.map(str::to_owned),
             initiator,
             executor: current_executor,
             device_label: device_label.clone(),
             env_id: env_id.clone(),
             channel: input.channel.unwrap_or(TaskChannel::LocalCli),
             status,
-            summary: input.run_summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            summary: input
+                .run_summary
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             operation_ids: merged_ops.clone(),
             started_at: now_iso.clone(),
             finished_at: status.is_ended().then(|| now_iso.clone()),
@@ -566,7 +631,7 @@ pub fn save_task(
 
     // 若之前已归档而如今被重新激活，先清理旧归档文件
     if existing.as_ref().is_some_and(|t| t.handoff_archived) {
-        let _ = fs::remove_managed_file(paths, &format!("handoffs/archive/{task_key}.md"));
+        db.queue_memory_file(&format!("handoffs/archive/{task_key}.md"), None)?;
     }
 
     let ended_at = if status.is_ended() {
@@ -591,11 +656,14 @@ pub fn save_task(
         device_label,
         env_id: env_id.clone(),
         revision: next_rev,
-        idempotency_key: input
-            .idempotency_key
-            .or_else(|| existing.as_ref().and_then(|t| t.idempotency_key.clone())),
+        idempotency_key: existing
+            .as_ref()
+            .map_or_else(|| key.map(str::to_owned), |task| task.idempotency_key.clone()),
         verified_results: if verified_results.is_empty() {
-            existing.as_ref().map(|t| t.verified_results.clone()).unwrap_or_default()
+            existing
+                .as_ref()
+                .map(|t| t.verified_results.clone())
+                .unwrap_or_default()
         } else {
             verified_results
         },
@@ -620,7 +688,7 @@ pub fn save_task(
             .filter(|s| !s.is_empty())
             .or_else(|| existing.as_ref().and_then(|t| t.last_real_outcome.clone())),
         result_unknown,
-        open_questions: if open_questions.is_empty() {
+        open_questions: if open_questions.is_empty() && !verifying {
             existing.as_ref().map(|t| t.open_questions.clone()).unwrap_or_default()
         } else {
             open_questions
@@ -665,24 +733,22 @@ pub fn save_task(
         created_at: now_iso,
     };
 
-    fs::write_managed(paths, &handoff_path, markdown.as_bytes())?;
-    fs::write_managed(paths, &snapshot_path, markdown.as_bytes())?;
     db.upsert_task_with_handoff(&task, Some(&handoff_rev))?;
-    sync_materialized_files(paths, db, now_secs)?;
+    if let Some(key) = key {
+        db.record_task_request(key, &task.id)?;
+    }
+    db.queue_memory_file(&handoff_path, Some(&markdown))?;
+    db.queue_memory_file(&snapshot_path, Some(&markdown))?;
+    commit_changes(paths, db, tx, now_secs)?;
     Ok((task, handoff_rev))
 }
 
 /// 桌面端快捷更新任务状态（核实结果、切换执行者、标记完成、取消等），生成新交接修订。
-pub fn update_task_status(
-    paths: &Paths,
-    db: &Db,
-    req: TaskStatusUpdateRequest,
-    now_secs: i64,
-) -> Result<Task> {
+pub fn update_task_status(paths: &Paths, db: &Db, req: TaskStatusUpdateRequest, now_secs: i64) -> Result<Task> {
     let existing = db.require_task(&req.id)?;
     let input = TaskInput {
         id: Some(existing.id.clone()),
-        expected_revision: req.expected_revision,
+        expected_revision: Some(req.expected_revision.unwrap_or(existing.revision)),
         idempotency_key: None,
         title: existing.title.clone(),
         goal: Some(existing.goal.clone()),
@@ -696,13 +762,7 @@ pub fn update_task_status(
         decisions: existing.decisions.clone(),
         changes_summary: existing.changes_summary.clone(),
         last_real_outcome: req.last_real_outcome.or(existing.last_real_outcome.clone()),
-        result_unknown: req.result_unknown.or(Some(if req.status == TaskStatus::NeedsVerification {
-            true
-        } else if matches!(req.status, TaskStatus::Completed | TaskStatus::InProgress) {
-            false
-        } else {
-            existing.result_unknown
-        })),
+        result_unknown: req.result_unknown,
         open_questions: if req.result_unknown == Some(false) {
             Vec::new()
         } else {
@@ -722,21 +782,18 @@ pub fn update_task_status(
 
 /// 删除任务及其当前交接文件。
 pub fn delete_task(paths: &Paths, db: &Db, id: &str, now_secs: i64) -> Result<()> {
+    let tx = db.memory_transaction()?;
     let task = db.require_task(id)?;
     if let Some(rel) = &task.handoff_path {
-        let _ = fs::remove_managed_file(paths, rel);
+        db.queue_memory_file(rel, None)?;
     }
     db.delete_task(id)?;
-    sync_materialized_files(paths, db, now_secs)?;
+    commit_changes(paths, db, tx, now_secs)?;
     Ok(())
 }
 
 /// 按项目、资源和未完成状态查询可见任务列表（未完成任务优先，再按更新时间倒序）。
-pub fn list_tasks(
-    db: &Db,
-    scope: &VisibilityScope,
-    query: &TaskQuery,
-) -> Result<Vec<Task>> {
+pub fn list_tasks(db: &Db, scope: &VisibilityScope, query: &TaskQuery) -> Result<Vec<Task>> {
     let projects = db.list_projects()?;
     let include_ended = query.include_ended.unwrap_or(false);
     let include_archived = query.include_archived.unwrap_or(false);
@@ -746,8 +803,18 @@ pub fn list_tasks(
         .filter(|t| task_visible(t, scope, &projects))
         .filter(|t| include_ended || !t.status.is_ended())
         .filter(|t| include_archived || !t.handoff_archived)
-        .filter(|t| query.project_id.as_deref().is_none_or(|pid| t.project_id.as_deref() == Some(pid)))
-        .filter(|t| query.asset_id.as_deref().is_none_or(|aid| t.asset_ids.iter().any(|x| x == aid)))
+        .filter(|t| {
+            query
+                .project_id
+                .as_deref()
+                .is_none_or(|pid| t.project_id.as_deref() == Some(pid))
+        })
+        .filter(|t| {
+            query
+                .asset_id
+                .as_deref()
+                .is_none_or(|aid| t.asset_ids.iter().any(|x| x == aid))
+        })
         .collect();
     list.sort_by(|a, b| {
         a.status
@@ -772,19 +839,7 @@ pub fn get_task_detail(db: &Db, scope: &VisibilityScope, id: &str) -> Result<Tas
         .into_iter()
         .filter(|rev| handoff_revision_visible(&task, rev, scope, &projects))
         .collect();
-    let visible_asset_ids: Vec<String> = task
-        .asset_ids
-        .iter()
-        .filter(|aid| scope.allows_asset(aid))
-        .cloned()
-        .collect();
-    let operations = db
-        .list_recent_operations_for_assets(&visible_asset_ids, 20)?
-        .into_iter()
-        .filter(|op| {
-            task.operation_ids.contains(&op.id) || op.at.as_str() >= task.created_at.as_str()
-        })
-        .collect();
+    let operations = db.task_operations(&task)?;
     let related_memory = db
         .list_memory_entries()?
         .into_iter()
@@ -887,18 +942,7 @@ pub fn load_handoff(
         .filter(|rev| handoff_revision_visible(&target, rev, scope, &projects))
         .collect();
     let latest_handoff = all_revs.first().cloned();
-    let visible_asset_ids: Vec<String> = target
-        .asset_ids
-        .iter()
-        .filter(|aid| scope.allows_asset(aid))
-        .cloned()
-        .collect();
-    let recent_operations = db
-        .list_recent_operations_for_assets(&visible_asset_ids, 15)?
-        .into_iter()
-        .filter(|op| target.operation_ids.contains(&op.id) || op.at.as_str() >= target.created_at.as_str())
-        .collect();
-
+    let recent_operations = db.task_operations(&target)?;
     let verification_required = target.result_unknown || target.status == TaskStatus::NeedsVerification;
     let warning = verification_required.then(|| {
         "Previous execution outcome is unknown. Verify actual state with read-only queries before modifying resources or replaying actions."
@@ -920,7 +964,7 @@ pub fn load_handoff(
 
 /// 仅归档已结束且超过 14 天未更新的交接（PRD §8.8.3、P11c 第 1 条）。
 /// 未结束的任务哪怕超过 14 天也绝不归档。
-pub fn archive_expired_ended_handoffs(paths: &Paths, db: &Db, now_secs: i64) -> Result<u32> {
+pub(super) fn archive_expired_ended_handoffs(db: &Db, now_secs: i64) -> Result<u32> {
     let mut archived_count = 0u32;
     let tasks = db.list_tasks()?;
     for mut task in tasks {
@@ -936,9 +980,10 @@ pub fn archive_expired_ended_handoffs(paths: &Paths, db: &Db, now_secs: i64) -> 
         let active_rel = format!("handoffs/{}.md", task.task_key);
         let archive_rel = format!("handoffs/archive/{}.md", task.task_key);
         if let Some(latest) = db.list_handoff_revisions(&task.id)?.into_iter().next() {
-            fs::write_managed(paths, &archive_rel, latest.markdown.as_bytes())?;
+            db.queue_memory_file(&archive_rel, Some(&latest.markdown))?;
         }
-        let _ = fs::remove_managed_file(paths, &active_rel);
+        db.queue_memory_file(&active_rel, None)?;
+        task.revision += 1;
         task.handoff_archived = true;
         task.handoff_path = Some(archive_rel);
         db.upsert_task_with_handoff(&task, None)?;

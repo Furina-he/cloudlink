@@ -204,8 +204,7 @@ impl Backend {
                 &serde_json::json!({ "deliveries": [], "inclusions": [] }),
             );
             self.emit("guard://changed", &serde_json::json!({ "statuses": [] }));
-            self.emit("memory://changed", &serde_json::json!({}));
-            self.emit("tasks://changed", &serde_json::json!({}));
+            self.emit_memory_snapshot(true);
             Ok(())
         })();
         match reset_result {

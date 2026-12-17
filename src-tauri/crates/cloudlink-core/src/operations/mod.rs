@@ -206,6 +206,73 @@ fn parse_operation(raw: &[u8], assets: &[Asset], envs: &[EnvId], now: i64) -> Op
     Some((op, activity))
 }
 
+/// Read through to recent runner logs without consuming the desktop's import cursor or events.
+pub fn with_pending_logs(
+    paths: &Paths,
+    db: &Db,
+    task: &crate::model::task::Task,
+    stored: Vec<Operation>,
+    now: i64,
+) -> Result<Vec<Operation>> {
+    use crate::model::execution::ExecutionState;
+    let dir = log_dir(paths);
+    io::check_root(paths)?;
+    if !dir.exists() || !io::marker_matches(&dir, "operation-log")? {
+        return Ok(stored);
+    }
+    let assets = db.list_assets()?;
+    let envs: Vec<_> = db.list_targets()?.into_iter().map(|t| t.env_id).collect();
+    let mut linked: BTreeMap<_, _> = stored.into_iter().map(|op| (op.id.clone(), op)).collect();
+    let mut files: Vec<_> = source_names(paths)?
+        .into_iter()
+        .rev()
+        .map(|name| dir.join(name))
+        .collect();
+    for claim in db.ingest_claims("operation")? {
+        files.push(io::claim_path(&dir, &claim)?);
+    }
+    let mut remaining = io::MAX_SCAN_BYTES;
+    for path in files.into_iter().take(io::MAX_CLAIMS) {
+        if remaining == 0 || io::regular_file(&path)?.is_none() {
+            continue;
+        }
+        let file = match fs::File::open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        let mut reader = BufReader::new(file);
+        while remaining > 0 {
+            let line = io::bounded_line(&mut reader)?;
+            if line.len == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(line.len);
+            if line.oversized || !line.newline {
+                continue;
+            }
+            let Some((op, _)) = parse_operation(&line.bytes, &assets, &envs, now) else {
+                continue;
+            };
+            if !task.operation_ids.contains(&op.id) || !task.asset_ids.contains(&op.asset_id) {
+                continue;
+            }
+            if let Some(old) = linked.get(&op.id)
+                && (old.execution_state != Some(ExecutionState::Unknown)
+                    || old.asset_id != op.asset_id
+                    || old.epoch != op.epoch
+                    || old.env_id != op.env_id
+                    || old.request_id != op.request_id)
+            {
+                continue;
+            }
+            linked.insert(op.id.clone(), op);
+        }
+    }
+    let mut results: Vec<_> = linked.into_values().collect();
+    results.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+    Ok(results)
+}
+
 pub fn ingest(paths: &Paths, db: &Db, env_ids: &[EnvId], now_secs: i64) -> Result<Vec<ImportCount>> {
     io::check_root(paths)?;
     db.prune_before(&time::format_rfc3339(now_secs - RETENTION_SECS))?;

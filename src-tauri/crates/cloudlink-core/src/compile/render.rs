@@ -13,7 +13,7 @@ use crate::model::env::EnvId;
 use crate::model::github::GithubScopeMode;
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 
-pub const TEMPLATE_VERSION: u32 = 9;
+pub const TEMPLATE_VERSION: u32 = 10;
 pub const DESCRIPTION_LIMIT: usize = 1024;
 pub const HEALTH_CHECK: &str = include_str!("templates/health-check.md");
 /// 等待审批、超时和结果不明时怎么办；正文只留一句指向它
@@ -481,6 +481,7 @@ struct Row {
 
 #[derive(Serialize)]
 struct ProjectRow {
+    id: String,
     name: String,
     summary: String,
     items: String,
@@ -547,6 +548,7 @@ fn visible_projects(included: &[&Asset], projects: &[Project]) -> Vec<ProjectRow
         }
         if !items.is_empty() {
             out.push(ProjectRow {
+                id: project.id.clone(),
                 name: one_line(&project.name),
                 summary: one_line(&project.summary),
                 items: items.join(", "),
@@ -692,7 +694,7 @@ pub fn render_skill(input: &RenderInput) -> Rendered {
     let memory_write = entry.call(
         "memory write",
         None,
-        &format!("{target_arg} --scope asset --asset '<id>' --title '<title>' --content '<note>'"),
+        &format!("{target_arg} --scope asset --asset '<id>' --title '<title>' --content '<note>' --idempotency-key '<request-id>'"),
         false,
     );
     let handoff_list = entry.call("handoff list", None, &target_arg, false);
@@ -700,7 +702,9 @@ pub fn render_skill(input: &RenderInput) -> Rendered {
     let handoff_save = entry.call(
         "handoff save",
         None,
-        &format!("{target_arg} --title '<title>' --next-step '<step>'"),
+        &format!(
+            "{target_arg} --asset '<asset-id>' --title '<title>' --next-step '<step>' --idempotency-key '<request-id>'"
+        ),
         false,
     );
     let skill = render(
@@ -726,6 +730,7 @@ pub fn render_skill(input: &RenderInput) -> Rendered {
     let execution = render(
         "execution",
         serde_json::json!({
+            "runner_ps": (input.env_id == &EnvId::windows()).then(|| entry.quote(input.runner, true)),
             "status": entry.call("status", None, "", false),
             "status_ps": entry.powershell("status", None, ""),}),
     );
@@ -910,7 +915,7 @@ fn render_server(a: &ServerAsset, snapshot_enabled: Option<&str>, entry: &Execut
             "services": services,
             "sites": a.served_hostnames.iter().map(|h| code(h)).collect::<Vec<_>>().join(", "),
             "ports": ports,
-            "notes": a.notes.trim(),}),
+        }),
     )
 }
 
@@ -1045,6 +1050,6 @@ fn render_cli(a: &CliAsset, all: &[Asset], entry: &ExecutionEntry) -> String {
             "github": a.cli_provider == CliProvider::Github,
             "scope": scope,
             "repos": repos,
-            "notes": a.notes.trim(),}),
+        }),
     )
 }

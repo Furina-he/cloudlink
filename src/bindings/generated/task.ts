@@ -16,11 +16,7 @@ export type HandoffRevision = { id: string, taskId: string, revision: number, st
 /**
  * 可持久化任务
  */
-export type Task = { id: string, taskKey: string, title: string, goal: string, projectId?: string, assetIds: Array<string>, status: TaskStatus, initiator?: InvocationSource, currentExecutor?: InvocationSource, deviceLabel: string, envId?: EnvId, revision: number, idempotencyKey?: string, verifiedResults: Array<string>, excludedItems: Array<string>, decisions: Array<string>, changesSummary: Array<string>, lastRealOutcome?: string, 
-/**
- * 上一次执行结果是否未知（超时/断线等）；为 true 时接手必须先核实现状，禁止自动重放。
- */
-resultUnknown: boolean, openQuestions: Array<string>, userConventions: Array<string>, nextSteps: Array<string>, operationIds: Array<string>, delivery: TaskDeliveryChecks, runs: Array<TaskRun>, latestHandoffRevision: number, handoffArchived: boolean, handoffPath?: string, createdAt: string, updatedAt: string, endedAt?: string, };
+export type Task = { id: string, taskKey: string, title: string, goal: string, projectId?: string, assetIds: Array<string>, status: TaskStatus, initiator?: InvocationSource, currentExecutor?: InvocationSource, deviceLabel: string, envId?: EnvId, revision: number, idempotencyKey?: string, verifiedResults: Array<string>, excludedItems: Array<string>, decisions: Array<string>, changesSummary: Array<string>, lastRealOutcome?: string, resultUnknown: boolean, openQuestions: Array<string>, userConventions: Array<string>, nextSteps: Array<string>, operationIds: Array<string>, delivery: TaskDeliveryChecks, runs: Array<TaskRun>, latestHandoffRevision: number, handoffArchived: boolean, handoffPath?: string, createdAt: string, updatedAt: string, endedAt?: string, };
 
 /**
  * 任务执行通道

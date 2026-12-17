@@ -171,6 +171,137 @@ impl Drop for MemoryFixture {
 }
 
 #[test]
+fn handoff_load_reads_linked_offline_audit_and_retries_pending_files() {
+    let fx = MemoryFixture::new();
+    let args = [
+        "handoff",
+        "save",
+        "--env",
+        "windows",
+        "--target",
+        "claude-code",
+        "--asset",
+        &fx.hk_id,
+        "--title",
+        "Check version",
+        "--operation",
+        "exec_offline",
+        "--idempotency-key",
+        "offline-task",
+    ];
+    let first = fx.json_ok(&args, b"");
+    let id = first["task"]["id"].as_str().unwrap();
+    let path = fx
+        .root
+        .join("memory")
+        .join(first["task"]["handoffPath"].as_str().unwrap());
+    let log = fx.root.join("guard/log");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(
+        log.join(".cloudlink.json"),
+        br#"{"managedBy":"cloudlink","kind":"operation-log"}"#,
+    )
+    .unwrap();
+    let now = cloudlink_core::time::now_rfc3339();
+    let audit_path = log.join(format!("{}.jsonl", &now[..10]));
+    let op = json!({"id":"exec_offline","assetId":fx.hk_id,"envId":"windows","sessionId":"offline","at":now,
+        "cwd":".","command":"uptime","decision":"allowed","source":"runner","checked":true,
+        "requestId":"offline","epoch":"session","executionState":"succeeded","exitCode":0});
+    fs::write(&audit_path, format!("{op}\n")).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let update = [
+            "handoff",
+            "save",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--task",
+            id,
+            "--idempotency-key",
+            "locked-file",
+            "--next-step",
+            "Recheck endpoint",
+        ];
+        let result = fx.json_ok(&update, b"");
+        assert_eq!(result["syncPending"], true);
+        assert_eq!(result["task"]["revision"], 2);
+        drop(lock);
+        assert_eq!(fx.json_ok(&update, b"")["task"]["revision"], 2);
+        assert!(fs::read_to_string(&path).unwrap().contains("Recheck endpoint"));
+    }
+    let loaded = fx.json_ok(
+        &[
+            "handoff",
+            "load",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--task",
+            id,
+        ],
+        b"",
+    );
+    assert_eq!(loaded["syncPending"], false);
+    assert_eq!(loaded["recentOperations"][0]["id"], "exec_offline");
+    assert!(audit_path.is_file());
+    assert!(path.is_file());
+}
+
+#[test]
+fn multi_asset_handoffs_need_a_target_and_updates_are_retryable() {
+    let fx = MemoryFixture::new();
+    let base = ["handoff", "save", "--env", "windows", "--target", "claude-code"];
+    let save = |args: &[&str]| fx.json_ok(&[base.as_slice(), args].concat(), b"");
+    let error = fx.json_err(&[base.as_slice(), &["--title", "Unscoped"]].concat(), b"");
+    assert_eq!(error["reasonId"], "task-scope-required");
+    let first = save(&[
+        "--asset",
+        &fx.hk_id,
+        "--title",
+        "Deploy",
+        "--goal",
+        "Check live version",
+        "--idempotency-key",
+        "create",
+    ]);
+    let id = first["task"]["id"].as_str().unwrap();
+    let update = [
+        "--task",
+        id,
+        "--expected-revision",
+        "1",
+        "--run-summary",
+        "Inspected",
+        "--idempotency-key",
+        "update",
+    ];
+    for _ in 0..2 {
+        let result = save(&update);
+        assert_eq!(result["task"]["goal"], "Check live version");
+        assert_eq!(result["task"]["revision"], 2);
+        assert_eq!(result["task"]["runs"].as_array().unwrap().len(), 2);
+    }
+    save(&[
+        "--task",
+        id,
+        "--next-step",
+        "Compare versions",
+        "--idempotency-key",
+        "later",
+    ]);
+    assert_eq!(save(&update)["task"]["revision"], 3);
+    assert_eq!(
+        save(&["--asset", &fx.hk_id, "--title", "Deploy", "--idempotency-key", "create"])["task"]["id"],
+        id
+    );
+}
+
+#[test]
 fn two_local_agents_continue_same_task_with_unknown_result_warning() {
     let fx = MemoryFixture::new();
 
@@ -397,10 +528,7 @@ fn strict_single_asset_scope_isolation_and_security_blocking() {
     let sg_task_id = sg_task["task"]["id"].as_str().unwrap().to_string();
 
     // codex (ONLY hk_edge) must see hk_edge memory and ZERO trace of sg_db anywhere
-    let codex_index = fx.json_ok(
-        &["memory", "index", "--env", "windows", "--target", "universal"],
-        b"",
-    );
+    let codex_index = fx.json_ok(&["memory", "index", "--env", "windows", "--target", "universal"], b"");
     let index_md = codex_index["markdown"].as_str().unwrap();
     assert!(index_md.contains("OpenResty compose dir"));
     assert!(!index_md.contains("Postgres backup window"));
@@ -456,10 +584,7 @@ fn strict_single_asset_scope_isolation_and_security_blocking() {
     );
     assert_eq!(denied_task["reasonId"], "scope-denied");
 
-    let codex_tasks = fx.json_ok(
-        &["handoff", "list", "--env", "windows", "--target", "universal"],
-        b"",
-    );
+    let codex_tasks = fx.json_ok(&["handoff", "list", "--env", "windows", "--target", "universal"], b"");
     assert!(codex_tasks["tasks"].as_array().unwrap().is_empty());
 
     // Single-asset scoped write mentioning unauthorized asset is also denied
@@ -551,10 +676,7 @@ fn ambiguous_handoff_load_returns_candidates_without_guessing() {
         );
     }
 
-    let loaded = fx.json_ok(
-        &["handoff", "load", "--env", "windows", "--target", "universal"],
-        b"",
-    );
+    let loaded = fx.json_ok(&["handoff", "load", "--env", "windows", "--target", "universal"], b"");
     assert_eq!(loaded["status"], "ambiguous");
     assert_eq!(loaded["selectionRequired"], true);
     assert_eq!(loaded["candidates"].as_array().unwrap().len(), 2);

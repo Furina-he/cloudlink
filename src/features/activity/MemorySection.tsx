@@ -247,6 +247,7 @@ export function MemorySection() {
         count={shown.length}
         action={controls}
       >
+        {overview?.syncPending && <PrefRow warn label={copy.memory.syncPending} />}
         {advice?.needed && (
           <PrefRow
             warn

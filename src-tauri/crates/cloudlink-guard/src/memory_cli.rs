@@ -52,20 +52,22 @@ fn write_error(err: &AppError) {
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_else(|| "internal".into());
     let message = match ipc.id {
-        IpcErrorId::MemoryHasSecret => {
-            "Blocked: secret or credential detected. Remove sensitive values and rewrite."
-        }
-        IpcErrorId::MemoryHasInjection => {
-            "Blocked: prompt-injection pattern detected. Rewrite as plain factual notes."
-        }
+        IpcErrorId::MemoryHasSecret => "Blocked: secret or credential detected. Remove sensitive values and rewrite.",
+        IpcErrorId::MemoryHasInjection => "Blocked: prompt-injection pattern detected. Rewrite as plain factual notes.",
         IpcErrorId::MemoryConventionProtected => {
             "Blocked: user conventions cannot be overwritten automatically. Record a separate note referencing the conflict if needed."
         }
         IpcErrorId::MemoryStale => "Conflict: memory revision is stale. Re-read the entry and retry.",
+        IpcErrorId::TaskScopeRequired => "Select --asset <id> or --project <id> before creating a handoff.",
+        IpcErrorId::TaskEvidenceRequired => {
+            "Provide --last-outcome, --run-summary and verified delivery results before clearing an unknown outcome."
+        }
         IpcErrorId::TaskStale => "Conflict: task revision is stale. Reload the handoff and retry.",
         IpcErrorId::ScopeDenied => "Denied: requested resource, memory, or task is outside the authorized scope.",
         IpcErrorId::NotFound => "Not found: requested memory entry, task, project, or resource does not exist.",
-        IpcErrorId::SettingsInvalid => "Invalid input: check required flags (--env, --target/--asset) and field limits.",
+        IpcErrorId::SettingsInvalid => {
+            "Invalid input: check required flags (--env, --target/--asset) and field limits."
+        }
         _ => "Unavailable: local CloudLink storage could not be accessed.",
     };
     let mut payload = json!({
@@ -101,9 +103,7 @@ fn isolated_paths(root: &Path) -> Result<Paths, AppError> {
 
 fn read_bounded_stdin() -> Result<String, AppError> {
     let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(MAX_MEMORY_STDIN + 1)
-        .read_to_end(&mut bytes)?;
+    std::io::stdin().take(MAX_MEMORY_STDIN + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MEMORY_STDIN {
         return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
     }
@@ -219,15 +219,20 @@ fn run_inner(args: &[String], root: &Path) -> Result<Value, AppError> {
     let db = Db::open(&paths.db_file())?;
     let now_secs = time::now_secs();
 
-    match (domain, sub) {
+    if !matches!(sub, "save" | "write") {
+        memory::retry_pending_sync(&paths, &db, now_secs);
+    }
+    let mut response = match (domain, sub) {
         ("memory", "index") => run_memory_index(&db, rest, now_secs),
         ("memory", "read") => run_memory_read(&db, rest),
         ("memory", "write") => run_memory_write(&paths, &db, rest, now_secs),
         ("handoff", "list") => run_handoff_list(&db, rest),
-        ("handoff", "load") => run_handoff_load(&db, rest),
+        ("handoff", "load") => run_handoff_load(&paths, &db, rest),
         ("handoff", "save") => run_handoff_save(&paths, &db, rest, now_secs),
         _ => Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
-    }
+    }?;
+    response["syncPending"] = db.memory_sync_pending().unwrap_or(true).into();
+    Ok(response)
 }
 
 fn run_memory_index(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
@@ -319,10 +324,7 @@ fn run_memory_read(db: &Db, args: &[String]) -> Result<Value, AppError> {
     if include_revisions {
         let mut revisions = BTreeMap::new();
         for entry in &entries {
-            revisions.insert(
-                entry.id.clone(),
-                memory::list_visible_revisions(db, &scope, &entry.id)?,
-            );
+            revisions.insert(entry.id.clone(), memory::list_visible_revisions(db, &scope, &entry.id)?);
         }
         out["revisions"] = serde_json::to_value(revisions)?;
     }
@@ -334,6 +336,7 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     let mut target = None;
     let mut scope_asset = None;
     let mut entry_id = None;
+    let mut idempotency_key = None;
     let mut expected_revision = None;
     let mut mem_scope = None;
     let mut topic = None;
@@ -368,6 +371,9 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             }
             "--linked-asset" => extra_assets.push(next_val(args, &mut i)?.to_string()),
             "--id" if entry_id.is_none() => entry_id = Some(next_val(args, &mut i)?.to_string()),
+            "--idempotency-key" if idempotency_key.is_none() => {
+                idempotency_key = Some(next_val(args, &mut i)?.to_string())
+            }
             "--expected-revision" if expected_revision.is_none() => {
                 expected_revision = Some(
                     next_val(args, &mut i)?
@@ -411,6 +417,9 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         let raw = read_bounded_stdin()?;
         let mut parsed: MemoryEntryInput =
             serde_json::from_str(&raw).map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?;
+        if let Some(key) = idempotency_key {
+            parsed.idempotency_key = Some(key);
+        }
         if let Some(id) = entry_id {
             parsed.id = Some(id);
         }
@@ -476,6 +485,7 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         });
         let resolved_title = title.ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))?;
         MemoryEntryInput {
+            idempotency_key,
             id: entry_id,
             expected_revision,
             scope: resolved_scope,
@@ -507,15 +517,7 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         }
     };
 
-    let saved = memory::save_entry(
-        paths,
-        db,
-        input,
-        MemorySource::Agent,
-        caller,
-        &scope_guard,
-        now_secs,
-    )?;
+    let saved = memory::save_entry(paths, db, input, MemorySource::Agent, caller, &scope_guard, now_secs)?;
 
     let _ = db.add_activity(&ActivityItem {
         id: new_id("act"),
@@ -593,7 +595,7 @@ fn run_handoff_list(db: &Db, args: &[String]) -> Result<Value, AppError> {
     }))
 }
 
-fn run_handoff_load(db: &Db, args: &[String]) -> Result<Value, AppError> {
+fn run_handoff_load(paths: &Paths, db: &Db, args: &[String]) -> Result<Value, AppError> {
     let mut env = None;
     let mut target = None;
     let mut asset = None;
@@ -624,7 +626,7 @@ fn run_handoff_load(db: &Db, args: &[String]) -> Result<Value, AppError> {
     validate_session(session.as_deref())?;
 
     let scope = memory::resolve_cli_scope(db, &env_id, target.as_deref(), asset.as_deref())?;
-    let outcome = tasks::load_handoff(
+    let mut outcome = tasks::load_handoff(
         db,
         &scope,
         task_id.as_deref(),
@@ -632,6 +634,17 @@ fn run_handoff_load(db: &Db, args: &[String]) -> Result<Value, AppError> {
         asset.as_deref(),
         include_revisions,
     )?;
+    if let Some(task) = &outcome.task
+        && !task.operation_ids.is_empty()
+    {
+        outcome.recent_operations = cloudlink_core::operations::with_pending_logs(
+            paths,
+            db,
+            task,
+            outcome.recent_operations,
+            time::now_secs(),
+        )?;
+    }
     let mut out = serde_json::to_value(outcome)?;
     out["source"] = "cloudlink".into();
     Ok(out)
@@ -698,6 +711,7 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             "--idempotency-key" if idempotency_key.is_none() => {
                 idempotency_key = Some(next_val(args, &mut i)?.to_string())
             }
+            "--detach-project" if project.is_none() => project = Some(String::new()),
             "--project" if project.is_none() => project = Some(next_val(args, &mut i)?.to_string()),
             "--title" if title.is_none() => title = Some(next_val(args, &mut i)?.to_string()),
             "--goal" if goal.is_none() => goal = Some(next_val(args, &mut i)?.to_string()),
@@ -856,6 +870,7 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         if !tasks::task_visible(&existing, &scope_guard, &projects) {
             return Err(AppError::ipc(IpcErrorId::ScopeDenied));
         }
+        input.expected_revision.get_or_insert(existing.revision);
         if input.title.trim().is_empty() {
             input.title = existing.title.clone();
         }

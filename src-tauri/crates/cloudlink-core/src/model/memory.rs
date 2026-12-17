@@ -129,7 +129,7 @@ pub struct MemoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub asset_id: Option<String>,
-    /// 该条目提及或依赖的全部资源稳定 ID；用于严格按可见范围过滤与多资源整条隐藏。
+    // 该条目提及或依赖的全部资源稳定 ID；用于严格按可见范围过滤与多资源整条隐藏。
     #[serde(default)]
     pub asset_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,7 +160,7 @@ pub struct MemoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verified_at: Option<String>,
-    /// L1 规范化后的绝对日期（YYYY-MM-DD）
+    // L1 规范化后的绝对日期（YYYY-MM-DD）
     pub written_date: String,
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +275,7 @@ pub struct MemoryMigrationStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "memory.ts")]
 pub struct MemoryOverview {
+    pub sync_pending: bool,
     pub entries: Vec<MemoryEntry>,
     pub index: MemoryIndex,
     pub migration: MemoryMigrationStatus,
@@ -285,6 +286,9 @@ pub struct MemoryOverview {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "memory.ts")]
 pub struct MemoryEntryInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub id: Option<String>,

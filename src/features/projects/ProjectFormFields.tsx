@@ -1,5 +1,6 @@
 import { FolderOpenIcon, InfoIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react"
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
+import { useFieldArray, useForm, useWatch, type UseFormReturn } from "react-hook-form"
 import { useShallow } from "zustand/react/shallow"
 
 import type {
@@ -7,10 +8,10 @@ import type {
   ProjectLinkInput,
   ProjectLinkRole,
   ProjectWorkspace,
-  ProjectWorkspaceInput,
 } from "@/bindings"
 import { ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
 import { Button } from "@/components/ui/button"
+import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
@@ -24,31 +25,25 @@ import {
   authorizedScopeItems,
   defaultRoleForSelection,
   draftLinkFromProjectLink,
+  draftWorkspaceFromProjectWorkspace,
   evidenceText,
   linkDedupKey,
   PROJECT_LINK_ROLES,
 } from "./linkHelpers"
 
-export interface ProjectDraft {
-  name: string
-  summary: string
-  workspaces: ProjectWorkspaceInput[]
-  links: ProjectLinkInput[]
-}
+import type { ProjectDraft } from "./projectForm"
 
 const ALL_SCOPE = "__all__"
 
 export function ProjectFormFields({
   projectId,
-  draft,
-  onChange,
+  form,
   autoFocusName = false,
   workspaceStates,
   onWorkspaceStates,
 }: {
   projectId?: string
-  draft: ProjectDraft
-  onChange: (next: ProjectDraft) => void
+  form: UseFormReturn<ProjectDraft>
   autoFocusName?: boolean
   workspaceStates: Record<string, ProjectWorkspace>
   onWorkspaceStates: (list: ProjectWorkspace[]) => void
@@ -58,72 +53,66 @@ export function ProjectFormFields({
   const environments = useTargetStore((s) => s.environments)
   const availableEnvs = useMemo(() => environments.filter((e) => e.available), [environments])
 
-  const [wsEnv, setWsEnv] = useState<EnvId>("windows")
-  const [wsPath, setWsPath] = useState("")
+  const { control, getValues, register, setValue, formState: { errors } } = form
+  const workspaces = useFieldArray({ control, name: "workspaces", keyName: "key" })
+  const links = useFieldArray({ control, name: "links", keyName: "key" })
+  const draft = { links: links.fields, workspaces: workspaces.fields }
+  const scanId = useRef(0)
   const [discovering, setDiscovering] = useState(false)
   const [discoverNotice, setDiscoverNotice] = useState<string | null>(null)
-
-  const [manualAssetId, setManualAssetId] = useState<string>("")
-  const [manualScopeId, setManualScopeId] = useState<string>(ALL_SCOPE)
-  const [manualRole, setManualRole] = useState<ProjectLinkRole>("runtime")
-  const [manualDomain, setManualDomain] = useState("")
-  const [manualSubpath, setManualSubpath] = useState("")
-
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
-  const [editRole, setEditRole] = useState<ProjectLinkRole>("deployment")
-  const [editDomain, setEditDomain] = useState("")
-  const [editSubpath, setEditSubpath] = useState("")
-  const [editNote, setEditNote] = useState("")
+  const controls = useForm({ defaultValues: {
+    wsEnv: "windows" as EnvId, wsPath: "", manualAssetId: "", manualScopeId: ALL_SCOPE,
+    manualRole: "runtime" as ProjectLinkRole, manualDomain: "", manualSubpath: "",
+    editRole: "deployment" as ProjectLinkRole, editDomain: "", editSubpath: "", editNote: "",
+  } })
+  const [wsEnv, wsPath, manualAssetId, manualScopeId, manualRole, manualDomain, manualSubpath,
+    editRole, editDomain, editSubpath, editNote] = useWatch({ control: controls.control,
+    name: ["wsEnv", "wsPath", "manualAssetId", "manualScopeId", "manualRole", "manualDomain", "manualSubpath",
+      "editRole", "editDomain", "editSubpath", "editNote"],
+  })
 
   const selectedAsset = manualAssetId ? assetsById[manualAssetId] : undefined
   const scopeItems = useMemo(() => (selectedAsset ? authorizedScopeItems(selectedAsset) : []), [selectedAsset])
 
-  const runDiscover = async (nextDraft: ProjectDraft) => {
+  const runDiscover = async () => {
+    const requestId = ++scanId.current
+    const snapshot = structuredClone(getValues())
     setDiscovering(true)
     setDiscoverNotice(null)
     try {
       const res = await useProjectStore.getState().discover({
-        projectId,
-        workspaces: nextDraft.workspaces,
-        links: nextDraft.links,
+        projectId, workspaces: snapshot.workspaces, links: snapshot.links,
       })
+      if (requestId !== scanId.current) return
+      const current = getValues()
+      // The candidates belong to the scanned directories and links. Discard superseded scans.
+      if (JSON.stringify(current.workspaces) !== JSON.stringify(snapshot.workspaces) ||
+          JSON.stringify(current.links) !== JSON.stringify(snapshot.links)) return
       onWorkspaceStates(res.workspaces)
-      const mergedWorkspaces = res.workspaces.map((w) => ({
-        id: w.id,
-        envId: w.envId,
-        path: w.path,
-        label: w.label,
-      }))
-      const existingKeys = new Set(nextDraft.links.map(linkDedupKey))
-      const added = res.candidates
-        .map(draftLinkFromProjectLink)
-        .filter((c) => !existingKeys.has(linkDedupKey(c)))
-      const suggested = !nextDraft.name.trim() && res.suggestedName ? res.suggestedName : nextDraft.name
-      onChange({
-        ...nextDraft,
-        name: suggested,
-        workspaces: mergedWorkspaces.length ? mergedWorkspaces : nextDraft.workspaces,
-        links: [...nextDraft.links, ...added],
-      })
+      if (res.workspaces.length) workspaces.replace(res.workspaces.map(draftWorkspaceFromProjectWorkspace))
+      const existingKeys = new Set(current.links.map(linkDedupKey))
+      const added = res.candidates.map(draftLinkFromProjectLink).filter((link) => !existingKeys.has(linkDedupKey(link)))
+      if (added.length) links.append(added, { shouldFocus: false })
+      if (!current.name.trim() && !snapshot.name.trim() && res.suggestedName) {
+        setValue("name", res.suggestedName, { shouldDirty: true })
+      }
       setDiscoverNotice(added.length > 0 ? copy.projects.form.discoverCount(added.length) : copy.projects.form.discoverEmpty)
-    } catch (e) {
-      toastError(e)
+    } catch (error) {
+      if (requestId === scanId.current) toastError(error)
     } finally {
-      setDiscovering(false)
+      if (requestId === scanId.current) setDiscovering(false)
     }
   }
 
   const addWorkspace = (rawPath: string) => {
-    const trimmed = rawPath.trim()
-    if (!trimmed) return
-    const already = draft.workspaces.some(
-      (w) => w.envId === wsEnv && w.path.toLowerCase() === trimmed.toLowerCase()
-    )
-    const nextWorkspaces = already ? draft.workspaces : [...draft.workspaces, { envId: wsEnv, path: trimmed }]
-    const nextDraft: ProjectDraft = { ...draft, workspaces: nextWorkspaces }
-    setWsPath("")
-    onChange(nextDraft)
-    void runDiscover(nextDraft)
+    const path = rawPath.trim()
+    if (!path) return
+    const envId = controls.getValues("wsEnv")
+    const already = getValues("workspaces").some((w) => w.envId === envId && w.path.toLowerCase() === path.toLowerCase())
+    if (!already) workspaces.append({ envId, path }, { shouldFocus: false })
+    controls.setValue("wsPath", "")
+    void runDiscover()
   }
 
   const pickDirectory = async () => {
@@ -137,67 +126,53 @@ export function ProjectFormFields({
     }
   }
 
-  const removeWorkspace = (idx: number) => {
-    onChange({ ...draft, workspaces: draft.workspaces.filter((_, i) => i !== idx) })
-  }
-
   const setLinkStatus = (idx: number, status: ProjectLinkInput["status"]) => {
-    onChange({
-      ...draft,
-      links: draft.links.map((l, i) => (i === idx ? { ...l, status } : l)),
-    })
+    links.update(idx, { ...getValues(`links.${idx}`), status })
   }
 
   const removeLink = (idx: number) => {
-    if (editingIndex === idx) setEditingIndex(null)
-    onChange({ ...draft, links: draft.links.filter((_, i) => i !== idx) })
+    setEditingIndex(null)
+    links.remove(idx)
   }
 
   const startAdjust = (idx: number) => {
     const link = draft.links[idx]
     if (!link) return
     setEditingIndex(idx)
-    setEditRole(link.role)
-    setEditDomain(link.domain ?? "")
-    setEditSubpath(link.subpath ?? "")
-    setEditNote(link.note ?? "")
+    controls.setValue("editRole", link.role)
+    controls.setValue("editDomain", link.domain ?? "")
+    controls.setValue("editSubpath", link.subpath ?? "")
+    controls.setValue("editNote", link.note ?? "")
   }
 
   const saveAdjust = (idx: number) => {
-    onChange({
-      ...draft,
-      links: draft.links.map((l, i) =>
-        i === idx
-          ? {
-              ...l,
-              role: editRole,
-              domain: editDomain.trim() || undefined,
-              subpath: editSubpath.trim() || undefined,
-              note: editNote.trim() || undefined,
-            }
-          : l
-      ),
+    links.update(idx, {
+      ...getValues(`links.${idx}`),
+      role: editRole,
+      domain: editDomain.trim() || undefined,
+      subpath: editSubpath.trim() || undefined,
+      note: editNote.trim() || undefined,
     })
     setEditingIndex(null)
   }
 
   const handleSelectAsset = (assetId: string) => {
-    setManualAssetId(assetId)
+    controls.setValue("manualAssetId", assetId)
     const asset = assetsById[assetId]
     const items = asset ? authorizedScopeItems(asset) : []
     const first = items[0]
-    setManualScopeId(first ? first.id : ALL_SCOPE)
-    setManualRole(asset ? defaultRoleForSelection(asset, first) : "runtime")
-    setManualDomain(first?.kind === "zone" ? first.name : "")
-    setManualSubpath("")
+    controls.setValue("manualScopeId", first ? first.id : ALL_SCOPE)
+    controls.setValue("manualRole", asset ? defaultRoleForSelection(asset, first) : "runtime")
+    controls.setValue("manualDomain", first?.kind === "zone" ? first.name : "")
+    controls.setValue("manualSubpath", "")
   }
 
   const handleSelectScope = (scopeId: string) => {
-    setManualScopeId(scopeId)
+    controls.setValue("manualScopeId", scopeId)
     if (!selectedAsset) return
     const item = scopeItems.find((s) => s.id === scopeId)
-    setManualRole(defaultRoleForSelection(selectedAsset, item))
-    if (item?.kind === "zone") setManualDomain(item.name)
+    controls.setValue("manualRole", defaultRoleForSelection(selectedAsset, item))
+    if (item?.kind === "zone") controls.setValue("manualDomain", item.name)
   }
 
   const addManualLink = () => {
@@ -217,15 +192,11 @@ export function ProjectFormFields({
     }
     const key = linkDedupKey(nextLink)
     const existingIdx = draft.links.findIndex((l) => linkDedupKey(l) === key)
-    const nextLinks =
-      existingIdx >= 0
-        ? draft.links.map((l, i) => (i === existingIdx ? { ...l, status: "confirmed" as const } : l))
-        : [...draft.links, nextLink]
-    const nextDraft: ProjectDraft = { ...draft, links: nextLinks }
-    onChange(nextDraft)
-    setManualDomain("")
-    setManualSubpath("")
-    void runDiscover(nextDraft)
+    if (existingIdx >= 0) setLinkStatus(existingIdx, "confirmed")
+    else links.append(nextLink, { shouldFocus: false })
+    controls.setValue("manualDomain", "")
+    controls.setValue("manualSubpath", "")
+    void runDiscover()
   }
 
   const candidates = draft.links
@@ -242,7 +213,7 @@ export function ProjectFormFields({
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-xs text-muted-foreground">
             <span>{copy.projects.form.roleLabel}</span>
-            <Select value={editRole} onValueChange={(v) => setEditRole(v as ProjectLinkRole)}>
+            <Select value={editRole} onValueChange={(v) => controls.setValue("editRole", v as ProjectLinkRole)}>
               <SelectTrigger size="sm" aria-label={copy.projects.form.roleLabel} className="w-full">
                 <SelectValue>{(v: string) => copy.projects.role[v as ProjectLinkRole]}</SelectValue>
               </SelectTrigger>
@@ -260,7 +231,7 @@ export function ProjectFormFields({
               <span>{copy.projects.form.manualDomain}</span>
               <Input
                 value={editDomain}
-                onChange={(e) => setEditDomain(e.target.value)}
+                onChange={(e) => controls.setValue("editDomain", e.target.value)}
                 placeholder={copy.projects.form.manualDomainPlaceholder}
                 className="h-8 font-mono text-xs"
               />
@@ -271,7 +242,7 @@ export function ProjectFormFields({
               <span>{copy.projects.form.subpathLabel}</span>
               <Input
                 value={editSubpath}
-                onChange={(e) => setEditSubpath(e.target.value)}
+                onChange={(e) => controls.setValue("editSubpath", e.target.value)}
                 placeholder={copy.projects.form.manualSubpathPlaceholder}
                 className="h-8 font-mono text-xs"
               />
@@ -281,7 +252,7 @@ export function ProjectFormFields({
             <span>{copy.projects.form.noteLabel}</span>
             <Input
               value={editNote}
-              onChange={(e) => setEditNote(e.target.value)}
+              onChange={(e) => controls.setValue("editNote", e.target.value)}
               className="h-8 text-xs"
             />
           </label>
@@ -301,32 +272,32 @@ export function ProjectFormFields({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-3">
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="project-name-input" className="text-[13px] font-medium">
+        <Field className="gap-1.5">
+          <FieldLabel htmlFor="project-name-input" className="text-[13px] font-medium">
             {copy.projects.form.name}
-          </label>
+          </FieldLabel>
           <Input
             id="project-name-input"
             data-autofocus={autoFocusName || undefined}
-            value={draft.name}
-            onChange={(e) => onChange({ ...draft, name: e.target.value })}
+            {...register("name")} aria-invalid={!!errors.name}
             placeholder={copy.projects.form.namePlaceholder}
             autoComplete="off"
           />
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="project-summary-input" className="flex items-center gap-1.5 text-[13px] font-medium">
+          <FieldError errors={[errors.name]} />
+        </Field>
+        <Field className="gap-1.5">
+          <FieldLabel htmlFor="project-summary-input" className="flex items-center gap-1.5 text-[13px] font-medium">
             <span>{copy.projects.form.summary}</span>
             <span className="text-xs font-normal text-muted-foreground">{copy.common.optional}</span>
-          </label>
+          </FieldLabel>
           <Input
             id="project-summary-input"
-            value={draft.summary}
-            onChange={(e) => onChange({ ...draft, summary: e.target.value })}
+            {...register("summary")} aria-invalid={!!errors.summary}
             placeholder={copy.projects.form.summaryPlaceholder}
             autoComplete="off"
           />
-        </div>
+          <FieldError errors={[errors.summary]} />
+        </Field>
       </div>
 
       <ListGroup
@@ -335,7 +306,7 @@ export function ProjectFormFields({
         count={draft.workspaces.length}
         action={
           (draft.workspaces.length > 0 || draft.links.length > 0) && (
-            <Button type="button" variant="ghost" size="xs" disabled={discovering} onClick={() => void runDiscover(draft)}>
+            <Button type="button" variant="ghost" size="xs" disabled={discovering} onClick={() => void runDiscover()}>
               {discovering ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
               {discovering ? copy.projects.form.discovering : copy.projects.form.discoverNow}
             </Button>
@@ -347,7 +318,7 @@ export function ProjectFormFields({
           const warn = inspected && inspected.status !== "ok"
           return (
             <PrefRow
-              key={`${ws.envId}:${ws.path}:${idx}`}
+              key={ws.key}
               warn={warn}
               label={ws.label || ws.path}
               hint={
@@ -369,7 +340,7 @@ export function ProjectFormFields({
                 variant="ghost"
                 size="icon-xs"
                 aria-label={copy.common.remove(ws.label || ws.path)}
-                onClick={() => removeWorkspace(idx)}
+                onClick={() => workspaces.remove(idx)}
               >
                 <Trash2Icon className="size-3.5" />
               </Button>
@@ -379,7 +350,7 @@ export function ProjectFormFields({
         <div className="flex flex-col gap-2 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
             {availableEnvs.length > 1 && (
-              <Select value={wsEnv} onValueChange={(v) => setWsEnv(v as EnvId)}>
+              <Select value={wsEnv} onValueChange={(v) => controls.setValue("wsEnv", v as EnvId)}>
                 <SelectTrigger size="sm" aria-label={copy.projects.form.workspaceEnv} className="w-28 shrink-0">
                   <SelectValue>{(v: string) => copy.env.short(v as EnvId)}</SelectValue>
                 </SelectTrigger>
@@ -395,7 +366,7 @@ export function ProjectFormFields({
             <Input
               aria-label={copy.projects.form.workspaces}
               value={wsPath}
-              onChange={(e) => setWsPath(e.target.value)}
+              onChange={(e) => controls.setValue("wsPath", e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
@@ -428,7 +399,7 @@ export function ProjectFormFields({
             )
             const assetName = assetsById[link.assetId]?.name
             return (
-              <div key={`${linkDedupKey(link)}:${index}`}>
+              <div key={link.key}>
                 <PrefRow
                   warn
                   label={target}
@@ -461,7 +432,7 @@ export function ProjectFormFields({
             )
             const assetName = assetsById[link.assetId]?.name
             return (
-              <div key={`${linkDedupKey(link)}:${index}`}>
+              <div key={link.key}>
                 <PrefRow
                   label={target}
                   hint={`${copy.projects.role[link.role]}${assetName ? ` · ${assetName}` : ""} · ${evidenceText(link)}${link.note ? ` · ${link.note}` : ""}`}
@@ -501,7 +472,7 @@ export function ProjectFormFields({
                 </SelectContent>
               </Select>
 
-              <Select value={manualRole} onValueChange={(v) => setManualRole(v as ProjectLinkRole)}>
+              <Select value={manualRole} onValueChange={(v) => controls.setValue("manualRole", v as ProjectLinkRole)}>
                 <SelectTrigger size="sm" aria-label={copy.projects.form.manualRole} className="w-full">
                   <SelectValue>{(v: string) => copy.projects.role[v as ProjectLinkRole]}</SelectValue>
                 </SelectTrigger>
@@ -540,7 +511,7 @@ export function ProjectFormFields({
                 <Input
                   aria-label={copy.projects.form.manualDomain}
                   value={manualDomain}
-                  onChange={(e) => setManualDomain(e.target.value)}
+                  onChange={(e) => controls.setValue("manualDomain", e.target.value)}
                   placeholder={copy.projects.form.manualDomainPlaceholder}
                   className="h-8 font-mono text-xs"
                 />
@@ -550,7 +521,7 @@ export function ProjectFormFields({
                 <Input
                   aria-label={copy.projects.form.manualSubpath}
                   value={manualSubpath}
-                  onChange={(e) => setManualSubpath(e.target.value)}
+                  onChange={(e) => controls.setValue("manualSubpath", e.target.value)}
                   placeholder={copy.projects.form.manualSubpathPlaceholder}
                   className="h-8 font-mono text-xs"
                 />

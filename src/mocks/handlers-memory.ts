@@ -133,10 +133,19 @@ export function getMemoryOverview(): MemoryOverview {
     entries: [...db.memoryEntries].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     index: buildMemoryIndex(),
     migration: db.memoryMigration,
+    syncPending: false,
   }
 }
 
 function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
+  const key = input.idempotencyKey?.trim()
+  if (key) {
+    const saved = db.memoryEntries.find((entry) => entry.id === db.memoryRequests.get(key))
+    if (saved) {
+      if (input.id && input.id !== saved.id) fail("scope-denied")
+      return saved
+    }
+  }
   const title = input.title.trim()
   const content = input.content.trim()
   if (!title || !content) fail("settings-invalid")
@@ -211,6 +220,7 @@ function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
     db.memoryEntries.unshift(entry)
   }
   db.memoryRevisions[id] = [rev, ...(db.memoryRevisions[id] ?? [])]
+  if (key) db.memoryRequests.set(key, id)
   db.memoryOrganizeMeta.writesSinceOrganize += 1
 
   logActivity({
@@ -220,7 +230,7 @@ function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
     params: { title: entry.title, scope: entry.scope, revision: entry.revision },
     ok: true,
   })
-  void emit("memory://changed", { entryId: entry.id })
+  void emit("memory://changed", { entryId: entry.id, revision: entry.revision })
   return entry
 }
 
@@ -273,7 +283,7 @@ function revertMemoryEntry(req: MemoryRevertRequest): MemoryEntry {
     params: { title: entry.title, from: req.targetRevision, revision: nextRev },
     ok: true,
   })
-  void emit("memory://changed", { entryId: entry.id })
+  void emit("memory://changed", { entryId: entry.id, revision: entry.revision })
   return entry
 }
 
@@ -291,7 +301,7 @@ function deleteMemoryEntry(id: string, expectedRevision?: number) {
     params: { title: entry.title },
     ok: true,
   })
-  void emit("memory://changed", { entryId: id })
+  void emit("memory://changed", { entryId: id, revision: entry.revision + 1 })
 }
 
 function runMemoryMaintenance(req?: MemoryMaintenanceRequest): MemoryOverview {
@@ -317,7 +327,7 @@ function runMemoryMaintenance(req?: MemoryMaintenanceRequest): MemoryOverview {
     params: { entries: db.memoryEntries.length, organized: req?.markOrganized ? "yes" : "no" },
     ok: true,
   })
-  void emit("memory://changed", {})
+  void emit("memory://changed", { entryId: "*", revision: ++db.collectionRevision })
   return getMemoryOverview()
 }
 
@@ -387,7 +397,7 @@ function promoteLegacyNote(req: PromoteLegacyNoteRequest): MemoryEntry {
     ok: true,
   })
   void emit("notes://new", { assetId: asset.id, count: 0 })
-  void emit("memory://changed", { entryId: id })
+  void emit("memory://changed", { entryId: id, revision: entry.revision })
   return entry
 }
 

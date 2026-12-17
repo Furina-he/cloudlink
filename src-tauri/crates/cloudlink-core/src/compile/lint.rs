@@ -135,6 +135,19 @@ pub fn lint(input: &LintInput) -> Vec<LintItem> {
             .unwrap_or("");
         let alias = a.handle();
 
+        // Keep legacy input safeguards while the Skill reads the migrated text on demand.
+        for (line, rule) in scanner.scan(a.notes()) {
+            out.push(at(
+                item(
+                    LintId::SecretDetected,
+                    LintLevel::Error,
+                    Some(a.id()),
+                    params! {"line" => line, "rule" => rule, "alias" => alias},
+                ),
+                path,
+                None,
+            ));
+        }
         if looks_like_injection(a.notes()) {
             let line = a.notes().lines().find(|l| looks_like_injection(l)).unwrap_or("");
             out.push(at(
@@ -177,6 +190,19 @@ pub fn lint(input: &LintInput) -> Vec<LintItem> {
             disabled.extend(s.services.iter().filter_map(|x| x.image.clone()).map(|i| ("image", i)));
         }
         'fields: for (field, value) in disabled {
+            if a.notes().contains(&value) {
+                out.push(at(
+                    item(
+                        LintId::ExportDisabledField,
+                        LintLevel::Error,
+                        Some(a.id()),
+                        params! {"alias" => alias, "field" => field},
+                    ),
+                    path,
+                    None,
+                ));
+                continue;
+            }
             for f in &r.files {
                 // This exact bundled file has no resource input. Its loopback certificate
                 // check must not be mistaken for exporting a localhost server's address.

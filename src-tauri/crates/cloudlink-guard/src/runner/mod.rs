@@ -1,5 +1,6 @@
 //! A checked local execution entry, independent of the desktop lifetime.
 
+pub(super) mod consent;
 mod process;
 mod transfer;
 
@@ -264,7 +265,10 @@ fn audit(
     }
     if let Some(reason) = detail {
         value["reasonId"] = match reason {
-            "execution-entry-mismatch" | "execution-consent-unverified" => reason,
+            "execution-entry-mismatch"
+            | "execution-consent-unverified"
+            | "execution-rejected"
+            | "execution-cancelled" => reason,
             reason if guard_rules::reason_priority(Some(reason)) == 3 && reason != "execution-input-invalid" => reason,
             _ => "execution-unavailable",
         }
@@ -308,7 +312,7 @@ impl Request<'_> {
         launch.consume(id, &session, &latest, input).map_err(Error::new)
     }
 
-    fn perform(&self, launch: Launch) -> process::Finished {
+    fn perform(&self, launch: Launch, host: Option<&consent::Host<'_>>) -> process::Finished {
         let Self {
             root,
             session,
@@ -320,7 +324,13 @@ impl Request<'_> {
         let now = Instant::now();
         let result = (|| {
             let mut pending = Some(launch);
-            let mut before = || self.check_start(pending.take().ok_or_else(|| Error::new("execution-permit-invalid"))?);
+            let mut before = || {
+                self.check_start(pending.take().ok_or_else(|| Error::new("execution-permit-invalid"))?)?;
+                if host.is_some_and(|host| !host.live()) {
+                    return Err(Error::new("execution-cancelled"));
+                }
+                Ok(())
+            };
             let mut started = || {
                 let unknown = process::Finished {
                     state: "unknown",
@@ -331,11 +341,19 @@ impl Request<'_> {
             };
             let timeout = Duration::from_secs(input["timeoutSec"].as_u64().unwrap_or(90));
             match input["kind"].as_str() {
-                Some("put" | "get") => transfer::run(manifest, route, input, timeout, &mut before, &mut started),
+                Some("put" | "get") => transfer::run(
+                    manifest,
+                    route,
+                    input,
+                    timeout,
+                    host.is_some(),
+                    &mut before,
+                    &mut started,
+                ),
                 Some("discover") => process::discover(manifest, route, input, &mut before, &mut started),
                 Some("exec") => {
                     let spec = process::spec(manifest, route, input, None, false)?;
-                    process::stream(&spec, &[], timeout, &mut before, &mut started)
+                    process::drive(&spec, &[], timeout, host.is_some(), &mut before, &mut started)
                 }
                 _ => Err(Error::new("execution-input-invalid")),
             }
@@ -402,7 +420,7 @@ pub(super) fn hook_prompt(root: &Path, args: &[String]) -> Option<Value> {
     };
     Some(
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask",
-        "permissionDecisionReason":format!("CloudLink · {} · {}. {impact} Review the displayed command. Execution pauses if one-time consent cannot be verified.",crate::safe_text(route["handle"].as_str()?,256),crate::safe_text(input["envId"].as_str()?,256))}}),
+        "permissionDecisionReason":format!("CloudLink · {} · {}. {impact} Shell approval alone will pause. Use the CloudLink change tool in an interactive session for verified approval.",crate::safe_text(route["handle"].as_str()?,256),crate::safe_text(input["envId"].as_str()?,256))}}),
     )
 }
 
@@ -438,7 +456,7 @@ fn prepare(manifest: &Value, route: &Value, parsed: &mut Parsed) -> Result<()> {
 }
 
 fn run_inner(args: &[String], root: &Path) -> Result<i32> {
-    let mut parsed = parse(args)?;
+    let parsed = parse(args)?;
     if parsed.status {
         let session = runtime::snapshot(root)?;
         let checked = matches!(session["state"].as_str(), Some("active" | "stopped")) && routes::load(root).is_ok();
@@ -446,6 +464,12 @@ fn run_inner(args: &[String], root: &Path) -> Result<i32> {
         writeln!(std::io::stdout().lock(), "{value}").map_err(|_| Error::new("execution-output-disconnected"))?;
         return Ok(0);
     }
+    let (code, report) = execute(parsed, root, None)?;
+    diagnostic(&report);
+    Ok(code)
+}
+
+fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) -> Result<(i32, Value)> {
     let session = ready(root)?;
     let id = runtime::nonce()?;
     let manifest = routes::load(root)?;
@@ -455,12 +479,16 @@ fn run_inner(args: &[String], root: &Path) -> Result<i32> {
     let action = execution::decide(&route["policy"], &parsed.input);
     // Never read a transfer source or start a metadata client for a red line,
     // a wrong entry, or an operation with no available consent channel.
-    if action == Decision::Allow {
+    if host.is_some() && action == Decision::Allow {
+        return Err(Error::new("execution-entry-mismatch"));
+    }
+    if action == Decision::Allow || action == Decision::Confirm && host.is_some() {
         prepare(&manifest, &route, &mut parsed)?;
     }
     let input = &parsed.input;
-    // PreToolUse is a request to the host. No standard CLI field attests a click.
-    let verified = Launch::authorize(&id, &session, &manifest, input, |_, _, _| Consent::Unverified);
+    let verified = Launch::authorize(&id, &session, &manifest, input, |id, route, input| {
+        host.map_or(Consent::Unverified, |host| host.confirm(id, route, input))
+    });
     let (decision, output) = match verified {
         Ok(launch) => {
             let request = Request {
@@ -471,7 +499,7 @@ fn run_inner(args: &[String], root: &Path) -> Result<i32> {
                 input,
                 id: &id,
             };
-            ("allowed", request.perform(launch))
+            ("allowed", request.perform(launch, host))
         }
         Err(block) => {
             let mut state = "denied";
@@ -502,21 +530,28 @@ fn run_inner(args: &[String], root: &Path) -> Result<i32> {
     };
     let detail = reason.as_deref().or(output.reason);
     audit(root, input, &id, epoch(&session), &output, decision, detail);
-    let mut report = json!({"source":"cloudlink","checked":true,"requestId":id,"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":detail});
+    let mut report = json!({"source":"cloudlink","checked":true,"requestId":id,"operationId":format!("exec_{id}"),"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":detail});
+    if host.is_some() {
+        report["stdout"] = String::from_utf8_lossy(&output.stdout).as_ref().into();
+        report["stderr"] = String::from_utf8_lossy(&output.stderr).as_ref().into();
+    }
     if let Some(entry) = suggested {
         report["suggestedEntry"] = entry.into();
     }
     if output.state == "paused" {
         report["availableEntry"] = "query".into();
         report["requiredCapability"] = "verified-one-time-consent".into();
+        report["approvalTool"] = "mcp__cloudlink__change".into();
+    }
+    if decision == "denied" {
         report["started"] = false.into();
     }
-    diagnostic(&report);
-    Ok(if output.state == "succeeded" {
+    let code = if output.state == "succeeded" {
         0
     } else {
         output.exit_code.filter(|code| *code != 0).unwrap_or(125)
-    })
+    };
+    Ok((code, report))
 }
 
 pub(super) fn run(args: &[String], root: Option<&Path>) -> i32 {

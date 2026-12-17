@@ -9,6 +9,28 @@ const p11Shot = (page: Page, name: string) =>
 const pageTitle = (page: Page) => page.locator("main h2#detail-title")
 
 test.describe("P11b 项目与工作区登记", () => {
+  test("自动识别完成时保留正在填写的项目名称", async ({ page }) => {
+    await page.goto("/?mock=website")
+    await page.getByRole("banner").getByRole("button", { name: "添加", exact: true }).click()
+    await page.getByRole("button", { name: /^项目/ }).click()
+    await page.evaluate(async () => {
+      const modulePath = "/src/stores/projects.ts"
+      const { useProjectStore } = await import(modulePath)
+      const discover = useProjectStore.getState().discover
+      useProjectStore.setState({ discover: async (input: unknown) => {
+        await new Promise((resolve) => window.addEventListener("finish-scan", resolve, { once: true }))
+        return discover(input)
+      } })
+    })
+    await page.getByRole("button", { name: "选择目录…" }).click()
+    await expect(page.getByText("识别中…", { exact: true })).toBeVisible()
+    await page.getByLabel("项目名称").fill("扫描期间输入的项目名")
+    await page.evaluate(() => window.dispatchEvent(new Event("finish-scan")))
+    await expect(page.locator("#project-form-candidates")).toBeVisible()
+    await expect(page.getByLabel("项目名称")).toHaveValue("扫描期间输入的项目名")
+    await p11Shot(page, "p11b-discovery-edit")
+  })
+
   test("空状态可直接添加云平台或项目；仅有项目时仍保留顶栏 + 并可继续添加资源", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await page.goto("/?mock=empty")
