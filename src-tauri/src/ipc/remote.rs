@@ -367,15 +367,15 @@ impl Backend {
                         *ov = None;
                     }
                     changed = true;
-                } else if let Some(url) = tun.public_url() {
-                    if sm.state != RemoteTunnelState::Running || sm.public_url.as_deref() != Some(url.as_str()) {
-                        sm.mark_running(Some(url.clone()));
-                        if let Ok(mut ov) = self.remote.issuer_override.lock() {
-                            *ov = Some(url.clone());
-                        }
-                        connected_url = Some(url);
-                        changed = true;
+                } else if let Some(url) = tun.public_url()
+                    && (sm.state != RemoteTunnelState::Running || sm.public_url.as_deref() != Some(url.as_str()))
+                {
+                    sm.mark_running(Some(url.clone()));
+                    if let Ok(mut ov) = self.remote.issuer_override.lock() {
+                        *ov = Some(url.clone());
                     }
+                    connected_url = Some(url);
+                    changed = true;
                 }
             }
         }

@@ -874,13 +874,13 @@ impl DelegationManager {
 
         // 若续接已有任务，先阻断未核实停止或仍在运行的旧委派，防止双执行者并发
         let existing_before = req.task_id.as_deref().map(|id| db.require_task(id)).transpose()?;
-        if let Some(prev) = &existing_before {
-            if self.active.lock().unwrap().contains_key(&prev.id) || has_unverified_delegated_run(prev) {
-                return Err(AppError::ipc_with(
-                    IpcErrorId::TaskStale,
-                    p! {"reason" => "previous-run-not-verified-stopped"},
-                ));
-            }
+        if let Some(prev) = &existing_before
+            && (self.active.lock().unwrap().contains_key(&prev.id) || has_unverified_delegated_run(prev))
+        {
+            return Err(AppError::ipc_with(
+                IpcErrorId::TaskStale,
+                p! {"reason" => "previous-run-not-verified-stopped"},
+            ));
         }
 
         let executor = db
@@ -1879,7 +1879,7 @@ fn build_delegation_prompt(
     if let Some(outcome) = prior_outcome
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| task.last_real_outcome.as_deref())
+        .or(task.last_real_outcome.as_deref())
     {
         lines.push(format!(
             "Last real outcome: {}",

@@ -120,13 +120,16 @@ struct PendingElicitation {
     tx: mpsc::SyncSender<ElicitationReply>,
 }
 
+type SessionStreamKey = (String, String);
+type SessionStreamsMap = HashMap<SessionStreamKey, Vec<UnboundedSender<Bytes>>>;
+
 /// MCP Streamable HTTP 实时单次确认协调器：
 /// - 维护 `GET /mcp` 会话 SSE 流与 `POST /mcp` 流式响应通道；
 /// - 向支持 `elicitation` 的客户端推送 `elicitation/create` JSON-RPC 请求并阻塞等待同客户端同会话的真实答复；
 /// - 拒绝跨客户端伪造、支持取消与超时降级，无法投递或无实时流时严格 fail-closed 返回 `Consent::Unverified`。
 pub struct ElicitationBroker {
     timeout: Duration,
-    get_streams: Mutex<HashMap<(String, String), Vec<UnboundedSender<Bytes>>>>,
+    get_streams: Mutex<SessionStreamsMap>,
     pending: Mutex<HashMap<String, PendingElicitation>>,
 }
 
