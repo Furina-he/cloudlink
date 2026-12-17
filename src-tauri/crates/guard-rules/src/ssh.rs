@@ -397,13 +397,9 @@ fn dangerous(words: &[String], critical: &[String], depth: usize) -> Option<&'st
     if ["sh", "bash", "dash", "zsh"].contains(&name)
         && let Some(i) = words.iter().position(|s| s == "-c" || s == "-lc")
         && let Some(script) = words.get(i + 1)
+        && let Some(reason) = judge_inner(script, true, critical, false, depth + 1)
     {
-        let parsed = shell::parse(script);
-        for simple in &parsed.commands {
-            if let Some(reason) = dangerous(&simple.words, critical, depth + 1) {
-                return Some(reason);
-            }
-        }
+        return Some(reason);
     }
     if name == "docker" {
         let parts = docker_parts(words);
@@ -830,19 +826,23 @@ fn judge_inner(
         return Some("interactive");
     }
     let parsed = shell::parse(remote);
+    let mut risk = None;
     for simple in &parsed.commands {
         if simple.redirects.iter().any(|(_, path)| credential_path(path)) {
             return Some("credential-read");
         }
-        if let Some(reason) = dangerous(&simple.words, critical, 0) {
-            return Some(reason);
+        if let Some(reason) = dangerous(&simple.words, critical, depth) {
+            if reason == "credential-read" {
+                return Some(reason);
+            }
+            risk.get_or_insert(reason);
         }
         if simple
             .redirects
             .iter()
             .any(|(op, path)| op.contains('>') && (path.contains("/etc/ssh/") || path.ends_with("sshd_config")))
         {
-            return Some("ssh-config");
+            risk.get_or_insert("ssh-config");
         }
     }
     // Red lines inside literal expansions must not become approvable opaque commands.
@@ -850,8 +850,14 @@ fn judge_inner(
         if let Some(reason) = judge_inner(embedded, true, critical, false, depth + 1)
             && reason != "unparsed"
         {
-            return Some(reason);
+            if reason == "credential-read" {
+                return Some(reason);
+            }
+            risk.get_or_insert(reason);
         }
+    }
+    if risk.is_some() {
+        return risk;
     }
     if opaque_script(remote) {
         return Some("opaque-script");

@@ -61,7 +61,6 @@ const runner = (args) => run(join(data, "bin/cloudlink-guard.exe"), args)
 const invoke = (command, args = {}) => page.evaluate(({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args), { command, args })
 const diagnostics = (result) => result.stderr.split(/\r?\n/u).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
 const runtime = () => invoke("get_runtime_status")
-const requests = () => invoke("list_execution_requests")
 async function startDesktop() {
   const socket = createServer()
   await new Promise((done, reject) => { socket.once("error", reject); socket.listen(0, "127.0.0.1", done) })
@@ -125,20 +124,17 @@ try {
     await target.exec(["mkdir", "--", scratch])
     await target.ssh(`printf '%s' '{"managedBy":"cloudlink","kind":"p8-lifecycle"}' > '${scratch}/.cloudlink.json'; mkdir '${scratch}/never'`)
   })
-  const exec = (command) => runner(["exec", "--env", "windows", "--asset", saved.id, "--", command])
-  await check("a live desktop with an unreachable coordinator is not an unchecked exit", async () => {
+  const exec = (command, entry = "query") => runner([entry, "--env", "windows", "--asset", saved.id, "--", command])
+  await check("a live desktop with an invalid snapshot cannot open unchecked execution", async () => {
     const old = await readFile(join(data, "runtime.json"))
-    const broken = JSON.parse(old)
-    const sockets = new Set(), server = createServer((socket) => { sockets.add(socket); socket.on("error", () => {}); socket.once("close", () => sockets.delete(socket)); socket.destroy() })
-    await new Promise((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done) })
-    broken.endpoint = `127.0.0.1:${server.address().port}`
+    const broken = { ...JSON.parse(old), version: 1 }
     try {
       await runtimeFile(JSON.stringify(broken))
-      const refused = await exec(`touch '${scratch}/must-not-run'`).result
+      const refused = await exec(`touch '${scratch}/must-not-run'`, "auto").result
       assert.equal(refused.code, 125)
       assert.ok(!diagnostics(refused).some((item) => item.checked === false))
       await target.exec(["test", "!", "-e", `${scratch}/must-not-run`])
-    } finally { await runtimeFile(old); for (const socket of sockets) socket.destroy(); await new Promise((done) => server.close(done)) }
+    } finally { await runtimeFile(old) }
     const query = await exec("uname -s").result
     assert.equal(query.code, 0, query.stderr)
     assert.ok(diagnostics(query).some((item) => item.checked === true))
@@ -152,20 +148,13 @@ try {
     assert.equal(query.code, 0, query.stderr)
     assert.ok(diagnostics(query).some((item) => item.checked === true))
   })
-  let tickets
-  await check("waiting and approved unstarted permits are not granted by full exit", async () => {
+  const tickets = [`req_legacy.${"a".repeat(64)}`]
+  await check("unverifiable changes stay paused across full exit", async () => {
     await invoke("update_settings", { patch: { closeToTray: false } })
-    const commands = ["old-approved", "old-waiting"].map((name) => `rm -rf -- '${scratch}/never/../never'; touch '${scratch}/${name}'`)
-    const pending = commands.map(exec)
-    const views = await waitFor(async () => { const rows = (await requests()).filter((request) => request.state === "waiting"); return rows.length === 2 && rows }, "two native pending requests")
-    const waiting = await Promise.all(pending.map((item) => item.result))
-    waiting.forEach((result) => assert.equal(result.code, 75))
-    tickets = waiting.map((result) => diagnostics(result).find((item) => item.state === "waiting").requestId)
-    const approved = views.find((view) => view.command === commands[0])
-    assert.ok(approved)
-    await invoke("respond_execution", { req: { requestId: approved.requestId, expectedRevision: approved.revision, decision: "allow-once" } })
-    assert.equal((await requests()).find((request) => request.requestId === approved.requestId).state, "approved")
-    report.cancelledRequestIds = views.map((view) => view.requestId) // No ownerTokens are written to evidence.
+    await invoke("set_mode", { assetId: saved.id, mode: "confirm-changes" })
+    const before = await exec(`touch '${scratch}/old-waiting'`, "exec").result
+    assert.equal(before.code, 125)
+    assert.ok(diagnostics(before).some((item) => item.state === "paused"))
     await closeOwnedWindow()
     assert.equal((await desktop.completion).code, 0)
     const stopped = await runner(["status"]).result
@@ -173,22 +162,24 @@ try {
     for (const ticket of tickets) assert.equal((await runner(["wait", "--env", "windows", ticket]).result).code, 125)
     for (const name of ["old-approved", "old-waiting"]) await target.exec(["test", "!", "-e", `${scratch}/${name}`])
   })
-  await check("new calls after confirmed process exit forward unchecked without fabricated audits", async () => {
-    const result = await exec(`touch '${scratch}/new-unchecked'`).result
-    assert.equal(result.code, 0, result.stderr)
-    assert.ok(diagnostics(result).some((item) => item.checked === false && item.state === "succeeded"))
-    await target.exec(["test", "-f", `${scratch}/new-unchecked`])
+  await check("stopped desktop still checks the policy, route and one-time consent", async () => {
+    const query = await exec("uname -s").result
+    assert.equal(query.code, 0, query.stderr)
+    assert.ok(diagnostics(query).some((item) => item.checked === true && item.state === "succeeded"))
+    const result = await exec(`touch '${scratch}/after-exit'`, "exec").result
+    assert.equal(result.code, 125)
+    assert.ok(diagnostics(result).some((item) => item.checked === true && item.state === "paused"))
+    await target.exec(["test", "!", "-e", `${scratch}/after-exit`])
   })
   await check("restart creates a new epoch and old tickets never resume execution", async () => {
     browser = null
     const restarted = await startDesktop()
     assert.equal(restarted.state, "active")
     assert.notEqual(restarted.epoch, firstEpoch)
-    assert.deepEqual(await requests(), [])
     for (const ticket of tickets) assert.equal((await runner(["wait", "--env", "windows", ticket]).result).code, 125)
     for (const name of ["old-approved", "old-waiting"]) await target.exec(["test", "!", "-e", `${scratch}/${name}`])
     const operations = await invoke("list_operations", { q: { assetId: saved.id, limit: 100 } })
-    assert.ok(!operations.some((operation) => operation.command.includes("new-unchecked")))
+    assert.ok(operations.some((op) => op.command.includes("after-exit") && op.executionState === "paused"))
     assert.equal((await exec("uname -s").result).code, 0)
     report.epochs = [firstEpoch, restarted.epoch]
   })

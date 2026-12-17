@@ -62,7 +62,6 @@ async function shot(name) {
 const invoke = (command, args = {}) => page.evaluate(({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args), { command, args })
 const status = () => invoke("get_update_status")
 const runtime = () => invoke("get_runtime_status")
-const requests = () => invoke("list_execution_requests")
 const operations = () => invoke("list_operations", { q: { assetId: saved.id, limit: 200 } })
 
 // Read only a known PID, then compare image path and creation time before control.
@@ -163,46 +162,26 @@ function runner(args, timeout = 130_000) {
   // The long-running promise is awaited after installation; attach a rejection
   // observer now without masking the eventual result or leaving an unhandled rejection.
   completed.catch(() => {})
-  // Do not persist raw stderr: waiting receipts contain a one-request owner token.
   return { child, completed }
 }
-// Custom commands and explicit shell wrappers require approval in both modes.
-// Keep the wrapper to exercise the opaque-command update handoff.
 const taskCommand = (name) => `sh -c 'cloudlink-p8-task ${name}'`
-const task = (name, timeout = 130_000) => runner(["exec", "--env", "windows", "--asset", saved.id, "--timeout", "600", "--", taskCommand(name)], timeout)
-const getRequest = async (id) => (await requests()).find((item) => item.requestId === id)
-async function allow(id) {
-  await page.keyboard.press("Control+3")
-  const card = page.locator(`[id="execution-${id}"]`)
-  await expect(card.getByRole("button", { name: "允许一次", exact: true })).toBeVisible()
-  await card.getByRole("button", { name: "允许一次", exact: true }).click()
-}
+const task = (name, entry, timeout = 130_000) => runner([entry, "--env", "windows", "--asset", saved.id, "--timeout", "600", "--", taskCommand(name)], timeout)
 async function unstartedPair(label) {
-  // Both real exec calls reach the 90-second waiting boundary before one is
-  // approved. No runner is left to claim that second permit until a later wait.
-  const first = task(`waiting-${label}`), second = task(`approved-${label}`)
-  const outcomes = await Promise.all([first.completed, second.completed])
-  const ids = [], tickets = []
-  for (const outcome of outcomes) {
-    assert.equal(outcome.code, 75, `The opaque SSH sample must reach approval: ${JSON.stringify({ state: outcome.diagnostic?.state, reasonId: outcome.diagnostic?.reasonId })}`)
-    assert.equal(outcome.diagnostic?.state, "waiting")
-    const ticket = outcome.diagnostic.requestId
-    assert.ok(typeof ticket === "string" && /^req_[A-Za-z0-9_-]+\.[0-9a-f]{64}$/u.test(ticket), "Invalid private waiting receipt")
-    const id = ticket.slice(0, ticket.lastIndexOf("."))
-    assert.equal((await getRequest(id)).state, "waiting")
-    ids.push(id); tickets.push(ticket)
+  await invoke("set_mode", { assetId: saved.id, mode: "confirm-changes" })
+  const ids = []
+  for (const name of [`waiting-${label}`, `approved-${label}`]) {
+    const outcome = await task(name, "exec").completed
+    assert.equal(outcome.code, 125)
+    assert.equal(outcome.diagnostic?.state, "paused")
+    ids.push(outcome.diagnostic.requestId)
   }
-  await allow(ids[1])
-  await waitFor(async () => (await getRequest(ids[1]))?.state === "approved", "allowed once, not yet claimed")
-  await expect(page.locator(`[id="execution-${ids[1]}"]`)).toContainText("已允许，等 Agent 继续")
-  report[`${label}UnstartedRequests`] = ids // Bare IDs only; never the owner tokens.
-  return { ids, tickets }
+  return { ids, tickets: [`req_legacy.${"a".repeat(64)}`] }
 }
-async function cancelled(pair, epoch) {
+async function paused(pair, epoch) {
   const log = await operations()
   for (const id of pair.ids) {
     const item = log.find((entry) => entry.requestId === id)
-    assert.equal(item?.executionState, "cancelled", `Unstarted ${id} was not cancelled`)
+    assert.equal(item?.executionState, "paused", `Unstarted ${id} was not paused`)
     assert.equal(item.epoch, epoch)
     assert.equal(item.exitCode, undefined)
   }
@@ -272,7 +251,6 @@ try {
     await expect(form).toHaveCount(0, { timeout: 60_000 })
     await waitFor(async () => (await invoke("list_assets"))[0]?.probe?.status === "ok", "first SSH probe finishes", 120_000)
     saved = (await invoke("list_assets"))[0]
-    assert.equal(saved.production, true)
     assert.equal(saved.connection.auth.method, "key")
     assert.equal(saved.connection.verified.ok, true)
     await invoke("set_mode", { assetId: saved.id, mode: "auto-ops" })
@@ -286,7 +264,7 @@ try {
     await shot("02-real-ssh-and-copies")
   })
 
-  await check("real updater install failure restores checks and cancels waiting/approved", async () => {
+  await check("real updater install failure restores checks and preserves paused history", async () => {
     const before = await runtime()
     const pair = await unstartedPair("failure")
     await recheck(await fileBytes(fixture, join(fixture.root, "artifacts/invalid-installer.bin")), await manifest(join(fixture.root, "artifacts/invalid-installer.bin.sig")))
@@ -297,7 +275,7 @@ try {
     assert.equal((await runtime()).state, "active")
     assert.equal((await runtime()).epoch, before.epoch)
     assert.equal(processInfo(report.oldPid).pid, report.oldPid)
-    await cancelled(pair, before.epoch)
+    await paused(pair, before.epoch)
     const denied = await runner(["exec", "--env", "windows", "--asset", saved.id, "--", "cat /etc/shadow"]).completed
     assert.equal(denied.code, 125, "Checks must still reject credentials after install failure")
     assert.equal(denied.diagnostic?.checked, true)
@@ -312,24 +290,14 @@ try {
   })
 
   let pair, oldEpoch, beforeFiles, beforeAssets
-  await check("waiting/approved cancellation and an actual older runner span the update", async () => {
+  await check("paused history and an actual older runner span the update", async () => {
     pair = await unstartedPair("update")
+    await invoke("set_mode", { assetId: saved.id, mode: "auto-ops" })
     oldEpoch = (await runtime()).epoch
     beforeFiles = await userFiles()
     beforeAssets = await invoke("list_assets")
-    running = task("running", 660_000)
-    const request = await waitFor(async () => (await requests()).find((item) => item.command === taskCommand("running") && item.state === "waiting"), "running fixture asks through the original card")
-    await allow(request.requestId)
-    await waitFor(async () => {
-      const current = await getRequest(request.requestId)
-      if (current?.state === "running") return true
-      if (["failed", "unknown", "succeeded", "cancelled", "expired", "denied"].includes(current?.state)) {
-        const outcome = await running.completed
-        report.runningFailure = { code: outcome.code, state: outcome.diagnostic?.state, reasonId: outcome.diagnostic?.reasonId }
-        throw new Error(`Older runner ended before the update: ${JSON.stringify(report.runningFailure)}`)
-      }
-      return false
-    }, "older runner starts exactly once")
+    running = task("running", "auto", 660_000)
+    const request = await waitFor(async () => (await operations()).find((item) => item.command === taskCommand("running") && item.executionState === "unknown"), "older runner starts exactly once")
     assert.equal((await target.ssh(`cat /tmp/cloudlink-p8-${fixture.runId}/started`)).stdout.trim(), "started")
     report.runningRequestId = request.requestId
     report.oldRunnerPid = running.child.pid
@@ -369,7 +337,7 @@ try {
     const retained = report.retainedOldGuardFiles.find((name) => guardOwner.retiredFiles?.[name] === report.oldGuardHash)
     assert.ok(retained, "The occupied old executable must have an ownership/hash receipt")
     assert.equal(hash(await fileBytes(fixture, join(fixture.dataHome, "bin", retained))), report.oldGuardHash)
-    await cancelled(pair, oldEpoch)
+    await paused(pair, oldEpoch)
     await shot("04-real-update-reopened")
   })
 
@@ -392,8 +360,7 @@ try {
       assert.equal(result.code, 125, "Cancelled old permits cannot execute in the new epoch")
       assert.equal(result.stdout, "")
     }
-    assert.equal((await requests()).some((item) => pair.ids.includes(item.requestId)), false)
-    await cancelled(pair, oldEpoch)
+    await paused(pair, oldEpoch)
     assert.deepEqual(await invoke("list_assets"), beforeAssets)
     assert.deepEqual(await userFiles(), beforeFiles)
     assert.deepEqual(pageErrors, [])

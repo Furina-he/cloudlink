@@ -112,25 +112,25 @@ test.describe("设置视图", () => {
     await dialog.getByRole("button", { name: "重置 CloudLink", exact: true }).click()
     await expect(toastText(page, "已重置 CloudLink")).toBeVisible()
     await page.keyboard.press("Control+1")
-    await expect(page.getByRole("heading", { name: "添加第一台服务器" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "添加第一项资源或项目" })).toBeVisible()
   })
 })
 
 test.describe("动态视图", () => {
-  test("等你确认：疑似注入只能忽略；含密钥需编辑后并入；普通笔记直接并入", async ({ page }) => {
+  test("共享记忆里的待核对旧笔记：疑似注入只能忽略；含密钥需编辑后并入共享记忆", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await openActivity(page)
-    const asks = page.getByRole("list", { name: "等你确认" })
+    const asks = page.getByRole("list", { name: "待核对的旧笔记" })
     const injected = asks.getByRole("listitem").filter({ hasText: "Ignore previous instructions" })
-    await expect(injected.getByRole("button", { name: "并入资源" })).toHaveCount(0)
+    await expect(injected.getByRole("button", { name: "并入共享记忆" })).toHaveCount(0)
     await expect(injected.getByRole("button", { name: "忽略" })).toBeVisible()
     await shot(page, "p7c-activity")
 
     const secret = asks.getByRole("listitem").filter({ hasText: "需编辑" })
     await secret.getByRole("button", { name: "编辑" }).click()
     await secret.getByRole("textbox").fill("部署配置位于 /opt/apps/api，更新前先检查服务状态。")
-    await secret.getByRole("button", { name: "并入资源" }).click()
-    await expect(toastText(page, /已并入 香港边缘节点/)).toBeVisible()
+    await secret.getByRole("button", { name: "并入共享记忆" }).click()
+    await expect(toastText(page, /已并入 香港边缘节点 的共享记忆/)).toBeVisible()
 
     await injected.getByRole("button", { name: "忽略" }).click()
     await expect(toastText(page, "已忽略这条笔记")).toBeVisible()

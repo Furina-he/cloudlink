@@ -68,7 +68,6 @@ impl Backend {
             return Err(AppError::ipc(IpcErrorId::ExecutionUnavailable));
         }
         self.execution()?.state = crate::model::execution::RuntimeState::Starting;
-        self.cancel_unstarted_execution_locked("execution-update")?;
         // F-406 AC5：退出前写一条活动记录
         let recorded = self.activity(
             ActivityKind::Update,

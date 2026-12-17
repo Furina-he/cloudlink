@@ -549,12 +549,10 @@ dependencies = [
 name = "cloudlink"
 version = "0.6.0"
 dependencies = [
- "dirs 7.0.0",
+ "cloudlink-core",
  "guard-rules",
  "keyring",
  "log",
- "minijinja",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -572,17 +570,35 @@ dependencies = [
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "ts-rs",
  "ulid",
  "zeroize",
+]
+
+[[package]]
+name = "cloudlink-core"
+version = "0.1.0"
+dependencies = [
+ "dirs 7.0.0",
+ "guard-rules",
+ "log",
+ "minijinja",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ts-rs",
+ "ulid",
 ]
 
 [[package]]
 name = "cloudlink-guard"
 version = "0.1.0"
 dependencies = [
+ "cloudlink-core",
  "guard-rules",
  "serde_json",
 ]

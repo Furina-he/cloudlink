@@ -2,7 +2,28 @@
 import { emit } from "@tauri-apps/api/event"
 
 import type {
-  TrayCopy, ActivityItem, AgentId, Asset, AssetInput, CliAsset, CompileStatus, Delivery, EnvId, ExecutionRequest, RuntimeStatus, Inclusion, IpcError, SaveResult, ServerAsset, Target } from "@/bindings"
+  TrayCopy,
+  ActivityItem,
+  AgentId,
+  Asset,
+  AssetInput,
+  CliAsset,
+  CompileStatus,
+  Delivery,
+  EnvId,
+  HandoffRevision,
+  RuntimeStatus,
+  Inclusion,
+  IpcError,
+  MemoryEntry,
+  MemoryMigrationStatus,
+  MemoryRevision,
+  Project,
+  SaveResult,
+  ServerAsset,
+  Target,
+  Task,
+} from "@/bindings"
 import { cliEnvStatus, handleOf } from "@/stores/assets"
 import * as fx from "./fixtures"
 import { compileSkill, toStatus } from "./lint"
@@ -13,6 +34,8 @@ export const db = {
   sshHosts: structuredClone(fx.sshHosts),
   sshConfig: structuredClone(fx.sshConfig),
   assets: structuredClone(fx.assets),
+  projects: [] as Project[],
+  changedWorkspaces: new Set<string>(),
   /** 本机各运行环境里 CLI 的实际情况和账号下的资源（F-104） */
   cliMachine: structuredClone(fx.cliMachine),
   cliCatalog: structuredClone(fx.cliCatalog),
@@ -22,6 +45,12 @@ export const db = {
   guard: structuredClone(fx.guardStatuses),
   operations: structuredClone(fx.operations),
   notes: structuredClone(fx.notes),
+  memoryEntries: [] as MemoryEntry[],
+  memoryRevisions: {} as Record<string, MemoryRevision[]>,
+  memoryOrganizeMeta: { writesSinceOrganize: 0, lastOrganizedAt: undefined as string | undefined },
+  memoryMigration: { completed: true, migratedAssetNotes: 0, migratedInboxNotes: 0, skippedFlaggedNotes: 0 } as MemoryMigrationStatus,
+  tasks: [] as Task[],
+  handoffRevisions: {} as Record<string, HandoffRevision[]>,
   activity: structuredClone(fx.activity),
   inclusions: [] as Inclusion[],
   /** 键是 `<运行环境>|<AgentKey>` */
@@ -38,7 +67,6 @@ export const db = {
   trayCopy: null as TrayCopy | null,
   sharedMismatches: new Set<string>(),
   crossEnvironmentTargets: new Set<string>(),
-  executionRequests: [] as ExecutionRequest[],
   runtime: { state: "active", epoch: "mock-session", revision: 1, checkedAt: new Date().toISOString() } as RuntimeStatus,
 }
 
@@ -52,9 +80,14 @@ export const db = {
 export const scenario = new URLSearchParams(window.location.search).get("mock")
 if (scenario === "empty") {
   db.assets = []
+  db.projects = []
   db.deliveries = []
   db.operations = []
   db.notes = []
+  db.memoryEntries = []
+  db.memoryRevisions = {}
+  db.tasks = []
+  db.handoffRevisions = {}
   db.activity = []
   db.guard = db.guard.map((g) => ({ ...g, state: "not-installed", deniedToday: 0 }))
   db.targets = db.targets.filter((t) => t.agent !== "custom")
@@ -93,6 +126,409 @@ if (scenario === "delivery-failed") {
   const d = db.deliveries.find((d) => d.status === "conflict")!
   d.status = "broken"
   d.statusDetail = { id: "path-unavailable" }
+}
+if (scenario === "website" || scenario === "projects" || scenario === "p11c") {
+  const cf = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")
+  if (cf) {
+    cf.cli.scope.push(
+      { id: "zone_blessc", kind: "zone", name: "blessc.com", selected: true },
+      { id: "worker_cloudlink_web", kind: "worker", name: "cloudlink-web", selected: true },
+      { id: "worker_staging_hidden", kind: "worker", name: "staging-web", selected: false }
+    )
+  }
+  const gh = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "github")
+  if (gh) {
+    gh.cli.scope.push(
+      { id: "repo:R_cloudlink", kind: "repo", name: "Furina-he/cloudlink", selected: true, defaultBranch: "main", visibility: "public" }
+    )
+  }
+}
+if (scenario === "projects" || scenario === "p11c") {
+  const ts = fx.ago(2 * fx.HOUR)
+  db.projects = [
+    {
+      id: "prj_website",
+      name: "CloudLink 官网",
+      summary: "产品官网与 Windows 安装包下载服务",
+      revision: 1,
+      workspaces: [
+        {
+          id: "ws_website",
+          deviceId: "local",
+          deviceLabel: "本机",
+          envId: "windows",
+          path: "D:\\desk\\Desktop\\cloudlink\\website",
+          label: "website/",
+          canonicalFingerprint: "windows|d:\\desk\\desktop\\cloudlink\\website",
+          mode: "confirm-changes",
+          remoteAccess: { enabled: false, readFiles: false, editFiles: false, runCommands: false, delegateOnly: false, summaryOnly: false },
+          status: "ok",
+          checkedAt: ts,
+          createdAt: ts,
+          updatedAt: ts,
+        },
+      ],
+      links: [
+        {
+          id: "lnk_web_src",
+          assetId: "ast_github",
+          scopeItemId: "repo:R_cloudlink",
+          scopeItemName: "Furina-he/cloudlink",
+          scopeItemKind: "repo",
+          subpath: "website/",
+          role: "source-repo",
+          source: "workspace-metadata",
+          evidence: { id: "workspace-git-remote", params: { file: "../.git/config", repo: "Furina-he/cloudlink", subpath: "website/" } },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        {
+          id: "lnk_web_worker",
+          assetId: "ast_cloudflare",
+          scopeItemId: "worker_cloudlink_web",
+          scopeItemName: "cloudlink-web",
+          scopeItemKind: "worker",
+          role: "deployment",
+          source: "workspace-metadata",
+          evidence: { id: "workspace-cloudflare-worker", params: { file: "cloudflare.config.ts", name: "cloudlink-web" } },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        {
+          id: "lnk_web_domain",
+          assetId: "ast_cloudflare",
+          scopeItemId: "zone_blessc",
+          scopeItemName: "blessc.com",
+          scopeItemKind: "zone",
+          domain: "cloudlink.blessc.com",
+          role: "domain",
+          source: "workspace-metadata",
+          evidence: { id: "workspace-cloudflare-domain", params: { file: "cloudflare.config.ts", domain: "cloudlink.blessc.com", zone: "blessc.com" } },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        {
+          id: "lnk_web_release",
+          assetId: "ast_github",
+          scopeItemId: "repo:R_cloudlink",
+          scopeItemName: "Furina-he/cloudlink",
+          scopeItemKind: "repo",
+          role: "release-source",
+          source: "workspace-metadata",
+          evidence: { id: "workspace-release-source", params: { file: "worker/index.js", repo: "Furina-he/cloudlink" } },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+      ],
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    {
+      id: "prj_api",
+      name: "主站 API",
+      summary: "对外 API 与边缘网关",
+      revision: 1,
+      workspaces: [],
+      links: [
+        {
+          id: "lnk_api_repo",
+          assetId: "ast_github",
+          scopeItemId: "repo:R_api",
+          scopeItemName: "octo-dev/api",
+          scopeItemKind: "repo",
+          role: "source-repo",
+          source: "manual",
+          evidence: { id: "manual" },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        {
+          id: "lnk_api_srv",
+          assetId: "ast_hk_edge",
+          role: "runtime",
+          source: "manual",
+          evidence: { id: "manual" },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        {
+          id: "lnk_api_zone_cand",
+          assetId: "ast_cloudflare",
+          scopeItemId: "zone_example",
+          scopeItemName: "example.com",
+          scopeItemKind: "zone",
+          domain: "example.com",
+          role: "domain",
+          source: "existing-relation",
+          evidence: { id: "relation-dns", params: { zone: "example.com", target: "香港边缘节点" } },
+          status: "candidate",
+          verification: "valid",
+          createdAt: ts,
+          updatedAt: ts,
+        },
+      ],
+      createdAt: ts,
+      updatedAt: ts,
+    },
+  ]
+}
+if (scenario === "p11c" || scenario === "projects") {
+  const t1 = fx.ago(12 * 60 * 1000)
+  const t0 = fx.ago(50 * 60 * 1000)
+  const d1 = t1.slice(0, 10)
+  db.memoryEntries = [
+    {
+      id: "mem_global_conv",
+      scope: "global",
+      topic: "conventions",
+      filePath: "global/conventions.md",
+      assetIds: [],
+      title: "变更前先确认回滚方案与只读验证命令",
+      content: "修改 OpenResty 或 Cloudflare Worker 路由前，先保留上一版配置并确认只读验证命令。",
+      kind: "user-convention",
+      status: "active",
+      conflictIds: [],
+      source: "user",
+      verificationEvidence: "用户明确约定",
+      verifiedAt: t0,
+      writtenDate: d1,
+      revision: 2,
+      createdAt: t0,
+      updatedAt: t1,
+    },
+    {
+      id: "mem_hk_deploy",
+      scope: "asset",
+      topic: "hk-edge",
+      filePath: "assets/hk-edge.md",
+      assetId: "ast_hk_edge",
+      assetIds: ["ast_hk_edge"],
+      title: "API 容器部署目录与重载顺序",
+      content: "API 通过 /opt/1panel/docker/compose/api 的 docker compose up -d --build 部署，改完配置先运行 nginx -t 再重载 OpenResty。",
+      kind: "verified-fact",
+      status: "active",
+      conflictIds: [],
+      source: "agent",
+      caller: { agent: "claude-code", provenance: "self-reported" },
+      verificationEvidence: "已通过 docker ps 与 nginx -t 只读探测核实",
+      verifiedAt: t0,
+      writtenDate: d1,
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: "mem_prj_release",
+      scope: "project",
+      topic: "deployment",
+      filePath: "projects/prj-website/deployment.md",
+      projectId: "prj_website",
+      assetIds: ["ast_cloudflare", "ast_github"],
+      title: "安装包直链依赖 GitHub Release 命名",
+      content: "/download/windows 读取 Furina-he/cloudlink 最新 Release 中以 x64-setup.exe 结尾的安装包资产。",
+      kind: "experience",
+      status: "possibly-stale",
+      staleReason: { id: "service-missing", params: { service: "download-proxy" } },
+      conflictIds: [],
+      source: "agent",
+      caller: { agent: "codex", provenance: "self-reported" },
+      verificationEvidence: "读取 worker/index.js 核实",
+      verifiedAt: t0,
+      writtenDate: d1,
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+  ]
+  db.memoryRevisions = {
+    mem_global_conv: [
+      {
+        id: "mrev_g_2",
+        entryId: "mem_global_conv",
+        revision: 2,
+        title: "变更前先确认回滚方案与只读验证命令",
+        content: "修改 OpenResty 或 Cloudflare Worker 路由前，先保留上一版配置并确认只读验证命令。",
+        kind: "user-convention",
+        status: "active",
+        assetIds: [],
+        source: "user",
+        verificationEvidence: "用户明确约定",
+        verifiedAt: t0,
+        snapshotPath: ".revisions/mem_global_conv/rev_0002.md",
+        createdAt: t1,
+      },
+      {
+        id: "mrev_g_1",
+        entryId: "mem_global_conv",
+        revision: 1,
+        title: "变更前先确认回滚方案",
+        content: "修改 OpenResty 前先保留上一版配置。",
+        kind: "user-convention",
+        status: "active",
+        assetIds: [],
+        source: "user",
+        verificationEvidence: "用户初始约定",
+        verifiedAt: t0,
+        snapshotPath: ".revisions/mem_global_conv/rev_0001.md",
+        createdAt: t0,
+      },
+    ],
+    mem_hk_deploy: [
+      {
+        id: "mrev_hk_1",
+        entryId: "mem_hk_deploy",
+        revision: 1,
+        title: "API 容器部署目录与重载顺序",
+        content: "API 通过 /opt/1panel/docker/compose/api 的 docker compose up -d --build 部署，改完配置先运行 nginx -t 再重载 OpenResty。",
+        kind: "verified-fact",
+        status: "active",
+        assetIds: ["ast_hk_edge"],
+        source: "agent",
+        caller: { agent: "claude-code", provenance: "self-reported" },
+        verificationEvidence: "已通过 docker ps 与 nginx -t 只读探测核实",
+        verifiedAt: t0,
+        snapshotPath: ".revisions/mem_hk_deploy/rev_0001.md",
+        createdAt: t0,
+      },
+    ],
+    mem_prj_release: [
+      {
+        id: "mrev_prj_1",
+        entryId: "mem_prj_release",
+        revision: 1,
+        title: "安装包直链依赖 GitHub Release 命名",
+        content: "/download/windows 读取 Furina-he/cloudlink 最新 Release 中以 x64-setup.exe 结尾的安装包资产。",
+        kind: "experience",
+        status: "possibly-stale",
+        assetIds: ["ast_cloudflare", "ast_github"],
+        source: "agent",
+        caller: { agent: "codex", provenance: "self-reported" },
+        verificationEvidence: "读取 worker/index.js 核实",
+        verifiedAt: t0,
+        snapshotPath: ".revisions/mem_prj_release/rev_0001.md",
+        createdAt: t0,
+      },
+    ],
+  }
+  db.memoryMigration = {
+    completed: true,
+    migratedAssetNotes: 2,
+    migratedInboxNotes: 0,
+    skippedFlaggedNotes: 0,
+    lastRunAt: t0,
+  }
+  db.tasks = [
+    {
+      id: "tsk_download_fix",
+      taskKey: "fix-website-download",
+      title: "排查官网 Windows 安装包下载失败",
+      goal: "修复 cloudlink.blessc.com/download/windows 跳转并完成线上验证",
+      projectId: "prj_website",
+      assetIds: ["ast_cloudflare", "ast_github"],
+      status: "needs-verification",
+      initiator: { agent: "claude-code", provenance: "self-reported" },
+      currentExecutor: { agent: "codex", provenance: "self-reported" },
+      deviceLabel: "本机",
+      envId: "windows",
+      revision: 2,
+      idempotencyKey: "mock-website-download",
+      verifiedResults: ["已核实 cloudlink-web Worker 指向 Furina-he/cloudlink 最新 Release"],
+      excludedItems: ["已排除 DNS 解析故障（cloudlink.blessc.com 响应正常）"],
+      decisions: ["保持通过 Worker 转发 GitHub Release 资产直链，不引入额外存储"],
+      changesSummary: ["更新 worker/index.js 资产后缀匹配规则以兼容 x64-setup.exe"],
+      lastRealOutcome: "上次 Worker 重新部署请求超时，线上生效状态未知",
+      resultUnknown: true,
+      openQuestions: ["需先执行只读探测确认 /download/windows 当前 302 跳转目标"],
+      userConventions: ["发布 Worker 前必须先完成 dry-run 且不覆盖生产环境变量"],
+      nextSteps: ["执行只读探测核实 /download/windows 响应头", "确认跳转指向最新版本后标记任务完成"],
+      operationIds: [],
+      delivery: {
+        codeChange: { status: "passed", summary: "已更新 worker/index.js 资产匹配规则", verifiedAt: t0 },
+        testBuild: { status: "passed", summary: "本地 wrangler dry-run 通过", verifiedAt: t0 },
+        commitPush: { status: "not-started", summary: "待线上核实后提交推送" },
+        deploy: { status: "unknown", summary: "上次发布超时，结果待核实" },
+        onlineVerify: { status: "not-started", summary: "等待先核实部署结果" },
+      },
+      runs: [
+        {
+          id: "run_download_1",
+          taskId: "tsk_download_fix",
+          initiator: { agent: "claude-code", provenance: "self-reported" },
+          executor: { agent: "claude-code", provenance: "self-reported" },
+          deviceLabel: "本机",
+          envId: "windows",
+          channel: "local-cli",
+          status: "in-progress",
+          summary: "定位安装包资产匹配规则并完成本地构建验证",
+          operationIds: [],
+          startedAt: t0,
+          finishedAt: t1,
+        },
+        {
+          id: "run_download_2",
+          taskId: "tsk_download_fix",
+          initiator: { agent: "claude-code", provenance: "self-reported" },
+          executor: { agent: "codex", provenance: "self-reported" },
+          deviceLabel: "本机",
+          envId: "windows",
+          channel: "local-cli",
+          status: "needs-verification",
+          summary: "接手部署时超时，交接待核实线上状态",
+          operationIds: [],
+          startedAt: t1,
+        },
+      ],
+      latestHandoffRevision: 2,
+      handoffArchived: false,
+      handoffPath: "handoffs/fix-website-download.md",
+      createdAt: t0,
+      updatedAt: t1,
+    },
+  ]
+  db.handoffRevisions = {
+    tsk_download_fix: [
+      {
+        id: "hrev_dl_2",
+        taskId: "tsk_download_fix",
+        revision: 2,
+        status: "needs-verification",
+        executor: { agent: "codex", provenance: "self-reported" },
+        envId: "windows",
+        assetIds: ["ast_cloudflare", "ast_github"],
+        markdown:
+          "---\ntaskId: tsk_download_fix\nrevision: 2\nstatus: needs-verification\nresultUnknown: true\n---\n\n# Handoff: 排查官网 Windows 安装包下载失败\n\n> **WARNING (Verification Required)**: Previous execution outcome is unknown. Verify actual state before replaying.\n\n## Next steps\n- 执行只读探测核实 /download/windows 响应头\n- 确认跳转指向最新版本后标记任务完成\n",
+        byteCount: 382,
+        snapshotPath: ".revisions/handoff_tsk_download_fix/rev_0002.md",
+        createdAt: t1,
+      },
+      {
+        id: "hrev_dl_1",
+        taskId: "tsk_download_fix",
+        revision: 1,
+        status: "in-progress",
+        executor: { agent: "claude-code", provenance: "self-reported" },
+        envId: "windows",
+        assetIds: ["ast_cloudflare", "ast_github"],
+        markdown:
+          "---\ntaskId: tsk_download_fix\nrevision: 1\nstatus: in-progress\nresultUnknown: false\n---\n\n# Handoff: 排查官网 Windows 安装包下载失败\n\n## Verified results\n- 已核实 cloudlink-web Worker 指向 Furina-he/cloudlink 最新 Release\n",
+        byteCount: 256,
+        snapshotPath: ".revisions/handoff_tsk_download_fix/rev_0001.md",
+        createdAt: t0,
+      },
+    ],
+  }
 }
 export const LATENCY = scenario === "slow" ? 1500 : 120
 
@@ -224,7 +660,7 @@ export function recompile(opts: { silent?: boolean } = {}): CompileStatus[] {
     const u = { envId: members[0].envId, agentKey: members[0].agentKey, targets: members }
     const key = `${u.envId}|${u.agentKey}`
     const list = includedIn(u.envId, u.agentKey).filter((asset) => members.every((member) => inclusionFor(asset, member.envId, member.agentKey).included))
-    const status = toStatus(compileSkill(u.envId, u.agentKey, list, db.skillConfig, db.settings), previous[key])
+    const status = toStatus(compileSkill(u.envId, u.agentKey, list, db.skillConfig, db.settings, db.projects), previous[key])
     if (!status.blocked) {
       for (const t of u.targets) {
         const d = db.deliveries.find((x) => x.targetId === t.id)

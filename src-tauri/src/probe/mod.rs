@@ -1,19 +1,14 @@
 //! 只读探测（F-103）：原始输出只在内存中存在，返回与合并的值全部先清洗。
 //! 数据库快照、最近一次运行校验和事件发送由 IPC 层负责。
 
-mod merge;
-mod parse;
 mod runner;
 
-pub use merge::{MergeResult, confirm, merge, undo};
-pub use parse::parse;
-
-use std::collections::{BTreeMap, BTreeSet};
+pub use cloudlink_core::probe::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::env::EnvContext;
-use crate::model::asset::{AssetFacts, AssetPath, FieldSource, ListeningPort, RepoSource, ServerAsset, Service};
+use crate::model::asset::{AssetPath, ServerAsset};
 use crate::model::probe::{ProbeStep, ProbeStepStatus, SshError, SshErrorId};
 use crate::params as p;
 use crate::secret::SecretString;
@@ -21,24 +16,6 @@ use crate::secret::askpass::{self, AskpassBroker};
 use crate::ssh::{SshTools, Tool};
 
 pub const SCRIPT: &str = include_str!("probe.sh");
-pub const MAX_OUTPUT: usize = 64 * 1024;
-pub const MAX_VALUE_CHARS: usize = 128;
-
-pub(super) fn safe_work_dir(path: &AssetPath) -> bool {
-    path.source == FieldSource::Manual
-        && !path.key.is_empty()
-        && path.key.len() <= 64
-        && path
-            .key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        && path.path.starts_with('/')
-        && path.path != "/"
-        && path.path.len() <= 4096
-        && !path.path.chars().any(char::is_control)
-        && !path.path.split('/').any(|part| part == "..")
-}
-
 pub fn script_for_paths(paths: &[AssetPath]) -> String {
     let calls = paths
         .iter()
@@ -54,27 +31,6 @@ pub fn script_for_paths(paths: &[AssetPath]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     SCRIPT.replace("# CLOUDLINK_GIT_REMOTE_CALLS", &calls)
-}
-
-#[derive(Debug, Clone)]
-pub struct RepoObservation {
-    pub path: String,
-    pub source: Option<RepoSource>,
-}
-
-/// 内部解析结果，不含 raw stdout/stderr。失败段不能用于推断服务已经消失。
-#[derive(Debug, Clone, Default)]
-pub struct ProbeData {
-    pub facts: AssetFacts,
-    pub services: Vec<Service>,
-    pub listening_ports: Vec<ListeningPort>,
-    pub tools: Vec<String>,
-    pub repo_sources: BTreeMap<String, RepoObservation>,
-    pub failed_sections: Vec<String>,
-    pub valid: bool,
-    pub(super) successful_sections: BTreeSet<String>,
-    pub(super) suspicious_fields: BTreeSet<String>,
-    pub(super) suspicious_services: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +263,7 @@ fn execute_script(
     }
     let data = String::from_utf8(output.stdout)
         .ok()
-        .map(|stdout| parse::parse_for_paths(&stdout, paths, github_hosts));
+        .map(|stdout| parse_for_paths(&stdout, paths, github_hosts));
     let Some(data) = data.filter(|data| data.valid) else {
         progress(phase, Status::Error, Some(ms(started)));
         return Err(ExecuteError::Failed(SshError::new(

@@ -55,7 +55,7 @@ cargo test --locked --jobs 1 --manifest-path src-tauri/Cargo.toml -- --test-thre
 
 在内存有限的开发机上，Rust 构建与全量 Vitest／Playwright 串行运行。不要同时启动多套重型验收。
 
-Cargo workspace 包含主应用、`guard-rules` 和 `cloudlink-guard`。`cargo test` 会重新导出 `src/bindings/generated/`；契约变化产生的文件需一起提交，不能靠手改生成文件消除差异。
+Cargo workspace 包含主应用、`cloudlink-core`、`guard-rules` 和 `cloudlink-guard`。`cargo test` 会重新导出 `src/bindings/generated/`；契约变化产生的文件需一起提交，不能靠手改生成文件消除差异。
 
 ### 真实桌面与更新验收
 

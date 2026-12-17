@@ -4,6 +4,7 @@
 mod runner;
 pub mod setup;
 
+pub(crate) use crate::model::github::{valid_github_host, valid_github_ids, valid_github_owner};
 pub(crate) use runner::sh_quote;
 pub use runner::{EmptyRunner, SystemRunner};
 
@@ -722,47 +723,12 @@ pub(crate) fn valid_account(provider: CliProvider, account: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// GitHub 用户名和组织名：字母、数字、连字符，最长 39，不以连字符开头
-pub(crate) fn valid_github_owner(login: &str) -> bool {
-    !login.is_empty()
-        && login.len() <= 39
-        && !login.starts_with('-')
-        && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-pub(crate) fn valid_github_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && !host.contains("..")
-        && host.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && host.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-}
-
 pub(crate) fn valid_cloud_scope_ids(ids: &[String]) -> bool {
     ids.len() <= MAX_SCOPE
         && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
         && ids
             .iter()
             .all(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
-}
-
-pub(crate) fn valid_github_ids(ids: &[String]) -> bool {
-    ids.len() <= 500
-        && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
-        && ids
-            .iter()
-            .all(|id| id.strip_prefix("repo:").is_some_and(valid_github_node))
-}
-
-fn valid_github_node(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'=' | b'-'))
 }
 
 fn parse_github_snapshot(

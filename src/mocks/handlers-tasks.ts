@@ -1,0 +1,296 @@
+// Mock 命令：P11c 可持久化任务与交接（PRD §3.6、F-315、§8.8.3、§8.8.7）
+import { emit } from "@tauri-apps/api/event"
+
+import type {
+  HandoffRevision,
+  Task,
+  TaskDeliveryChecks,
+  TaskDetail,
+  TaskInput,
+  TaskQuery,
+  TaskStatus,
+  TaskStatusUpdateRequest,
+} from "@/bindings"
+import { INJECTION, secretRule } from "./lint"
+import { db, fail, logActivity, newId, now } from "./state"
+
+const ENDED = new Set<TaskStatus>(["completed", "failed", "cancelled"])
+
+const EMPTY_DELIVERY: TaskDeliveryChecks = {
+  codeChange: { status: "not-started" },
+  testBuild: { status: "not-started" },
+  commitPush: { status: "not-started" },
+  deploy: { status: "not-started" },
+  onlineVerify: { status: "not-started" },
+}
+
+function checkText(text?: string) {
+  if (!text) return
+  const rule = secretRule(text)
+  if (rule) fail("memory-has-secret", { rule })
+  if (INJECTION.test(text)) fail("memory-has-injection")
+}
+
+function renderHandoff(task: Task, rev: number): string {
+  return [
+    "---",
+    `taskId: ${task.id}`,
+    `taskKey: ${task.taskKey}`,
+    `revision: ${rev}`,
+    `status: ${task.status}`,
+    `resultUnknown: ${task.resultUnknown}`,
+    `updatedAt: ${task.updatedAt}`,
+    "---",
+    "",
+    `# Handoff: ${task.title}`,
+    "",
+    ...(task.resultUnknown
+      ? [
+          "> **WARNING (Verification Required)**: Previous execution outcome is unknown. Verify actual state before making changes or replaying commands.",
+          "",
+        ]
+      : []),
+    "## Goal",
+    task.goal,
+    "",
+    ...(task.userConventions.length
+      ? ["## User conventions (must preserve)", ...task.userConventions.map((c) => `- ${c}`), ""]
+      : []),
+    ...(task.lastRealOutcome ? ["## Last real outcome", task.lastRealOutcome, ""] : []),
+    ...(task.nextSteps.length ? ["## Next steps", ...task.nextSteps.map((s) => `- ${s}`), ""] : []),
+  ].join("\n")
+}
+
+function listTasks(q?: TaskQuery): Task[] {
+  const includeEnded = q?.includeEnded ?? false
+  const includeArchived = q?.includeArchived ?? false
+  return db.tasks
+    .filter((t) => (includeEnded || !ENDED.has(t.status)) && (includeArchived || !t.handoffArchived))
+    .filter((t) => !q?.projectId || t.projectId === q.projectId)
+    .filter((t) => !q?.assetId || t.assetIds.includes(q.assetId))
+    .sort((a, b) => Number(ENDED.has(a.status)) - Number(ENDED.has(b.status)) || b.updatedAt.localeCompare(a.updatedAt))
+}
+
+function getTaskDetail(id: string): TaskDetail {
+  const task = db.tasks.find((t) => t.id === id) ?? fail("not-found")
+  const handoffRevisions = db.handoffRevisions[id] ?? []
+  const operations = db.operations
+    .filter((op) => task.operationIds.includes(op.id) || (task.assetIds.includes(op.assetId) && op.at >= task.createdAt))
+    .sort((a, b) => b.at.localeCompare(a.at))
+    .slice(0, 20)
+  const relatedMemory = db.memoryEntries
+    .filter(
+      (e) =>
+        e.taskId === id ||
+        (task.projectId && e.projectId === task.projectId) ||
+        (e.assetId && task.assetIds.includes(e.assetId))
+    )
+    .slice(0, 20)
+  return { task, handoffRevisions, operations, relatedMemory }
+}
+
+function saveTask(input: TaskInput): Task {
+  if (!input.id && input.idempotencyKey) {
+    const dup = db.tasks.find((t) => t.idempotencyKey === input.idempotencyKey)
+    if (dup) return dup
+  }
+  const title = input.title.trim()
+  if (!title) fail("settings-invalid")
+  checkText(title)
+  checkText(input.goal)
+  checkText(input.lastRealOutcome)
+  checkText(input.runSummary)
+  for (const list of [
+    input.verifiedResults,
+    input.excludedItems,
+    input.decisions,
+    input.changesSummary,
+    input.openQuestions,
+    input.userConventions,
+    input.nextSteps,
+  ]) {
+    list.forEach(checkText)
+  }
+
+  const existing = input.id ? db.tasks.find((t) => t.id === input.id) ?? fail("not-found") : undefined
+  if (existing && input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+    fail("task-stale")
+  }
+
+  const ts = now()
+  const id = existing?.id ?? newId("tsk")
+  const taskKey = existing?.taskKey ?? `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24) || "task"}-${id.slice(-4)}`
+  const resultUnknown = input.resultUnknown ?? existing?.resultUnknown ?? false
+  const status: TaskStatus = input.status ?? (resultUnknown ? "needs-verification" : existing?.status ?? "in-progress")
+  const nextRev = (existing?.revision ?? 0) + 1
+  const nextHandoffRev = (existing?.latestHandoffRevision ?? 0) + 1
+  const initiator = existing?.initiator ?? input.executor
+  const currentExecutor = input.executor ?? existing?.currentExecutor
+
+  const conventions = [...(existing?.userConventions ?? [])]
+  for (const c of input.userConventions) {
+    if (c.trim() && !conventions.some((x) => x.toLowerCase() === c.trim().toLowerCase())) {
+      conventions.push(c.trim())
+    }
+  }
+
+  const runs = [...(existing?.runs ?? [])]
+  const execChanged = !!existing && !!input.executor && existing.currentExecutor?.agent !== input.executor.agent
+  if (runs.length === 0 || execChanged || input.runSummary) {
+    if (execChanged && runs.at(-1) && !runs.at(-1)!.finishedAt) {
+      runs.at(-1)!.finishedAt = ts
+    }
+    runs.push({
+      id: newId("run"),
+      taskId: id,
+      idempotencyKey: input.idempotencyKey,
+      initiator,
+      executor: currentExecutor,
+      deviceLabel: input.deviceLabel ?? existing?.deviceLabel ?? "本机",
+      envId: input.envId ?? existing?.envId,
+      channel: input.channel ?? "desktop",
+      status,
+      summary: input.runSummary?.trim() || undefined,
+      operationIds: input.operationIds,
+      startedAt: ts,
+      finishedAt: ENDED.has(status) ? ts : undefined,
+    })
+  } else if (runs.at(-1)) {
+    runs.at(-1)!.status = status
+    if (ENDED.has(status) && !runs.at(-1)!.finishedAt) runs.at(-1)!.finishedAt = ts
+  }
+
+  const task: Task = {
+    id,
+    taskKey,
+    title,
+    goal: input.goal?.trim() || existing?.goal || title,
+    projectId: input.projectId ?? existing?.projectId,
+    assetIds: input.assetIds.length ? input.assetIds : existing?.assetIds ?? [],
+    status,
+    initiator,
+    currentExecutor,
+    deviceLabel: input.deviceLabel ?? existing?.deviceLabel ?? "本机",
+    envId: input.envId ?? existing?.envId,
+    revision: nextRev,
+    idempotencyKey: input.idempotencyKey ?? existing?.idempotencyKey,
+    verifiedResults: input.verifiedResults.length || !existing ? input.verifiedResults : existing.verifiedResults,
+    excludedItems: input.excludedItems.length || !existing ? input.excludedItems : existing.excludedItems,
+    decisions: input.decisions.length || !existing ? input.decisions : existing.decisions,
+    changesSummary: input.changesSummary.length || !existing ? input.changesSummary : existing.changesSummary,
+    lastRealOutcome: input.lastRealOutcome?.trim() || existing?.lastRealOutcome,
+    resultUnknown,
+    openQuestions: input.openQuestions.length || !existing ? input.openQuestions : existing.openQuestions,
+    userConventions: conventions,
+    nextSteps: input.nextSteps.length || !existing ? input.nextSteps : existing.nextSteps,
+    operationIds: [...new Set([...(existing?.operationIds ?? []), ...input.operationIds])],
+    delivery: input.delivery ?? existing?.delivery ?? structuredClone(EMPTY_DELIVERY),
+    runs,
+    latestHandoffRevision: nextHandoffRev,
+    handoffArchived: false,
+    handoffPath: `handoffs/${taskKey}.md`,
+    createdAt: existing?.createdAt ?? ts,
+    updatedAt: ts,
+    endedAt: ENDED.has(status) ? existing?.endedAt ?? ts : undefined,
+  }
+
+  const markdown = renderHandoff(task, nextHandoffRev)
+  const hrev: HandoffRevision = {
+    id: newId("hrev"),
+    taskId: id,
+    revision: nextHandoffRev,
+    status,
+    executor: currentExecutor,
+    envId: task.envId,
+    assetIds: task.assetIds,
+    markdown,
+    byteCount: new TextEncoder().encode(markdown).length,
+    snapshotPath: `.revisions/handoff_${id}/rev_${String(nextHandoffRev).padStart(4, "0")}.md`,
+    createdAt: ts,
+  }
+
+  if (existing) Object.assign(existing, task)
+  else db.tasks.unshift(task)
+  db.handoffRevisions[id] = [hrev, ...(db.handoffRevisions[id] ?? [])]
+
+  logActivity({
+    kind: "task",
+    assetId: task.assetIds[0],
+    messageId: "task-saved",
+    params: { title: task.title, status: task.status, revision: task.revision },
+    ok: true,
+  })
+  void emit("tasks://changed", { taskId: id })
+  void emit("memory://changed", {})
+  return task
+}
+
+function updateTaskStatus(req: TaskStatusUpdateRequest): Task {
+  const existing = db.tasks.find((t) => t.id === req.id) ?? fail("not-found")
+  const resultUnknown =
+    req.resultUnknown ??
+    (req.status === "needs-verification"
+      ? true
+      : req.status === "completed" || req.status === "in-progress"
+        ? false
+        : existing.resultUnknown)
+  const task = saveTask({
+    id: existing.id,
+    expectedRevision: req.expectedRevision,
+    title: existing.title,
+    goal: existing.goal,
+    projectId: existing.projectId,
+    assetIds: existing.assetIds,
+    status: req.status,
+    deviceLabel: existing.deviceLabel,
+    envId: existing.envId,
+    verifiedResults: existing.verifiedResults,
+    excludedItems: existing.excludedItems,
+    decisions: existing.decisions,
+    changesSummary: existing.changesSummary,
+    lastRealOutcome: req.lastRealOutcome ?? existing.lastRealOutcome,
+    resultUnknown,
+    openQuestions: req.resultUnknown === false ? [] : existing.openQuestions,
+    userConventions: existing.userConventions,
+    nextSteps: req.nextSteps ?? existing.nextSteps,
+    operationIds: existing.operationIds,
+    delivery: req.delivery ?? existing.delivery,
+    runSummary: req.runSummary,
+    executor: req.executor ?? existing.currentExecutor,
+    channel: "desktop",
+  })
+  logActivity({
+    kind: "task",
+    assetId: task.assetIds[0],
+    messageId: "task-status-updated",
+    params: { title: task.title, status: task.status, revision: task.revision },
+    ok: true,
+  })
+  return task
+}
+
+function deleteTask(id: string) {
+  const idx = db.tasks.findIndex((t) => t.id === id)
+  if (idx < 0) fail("not-found")
+  const [removed] = db.tasks.splice(idx, 1)
+  delete db.handoffRevisions[id]
+  logActivity({
+    kind: "task",
+    assetId: removed.assetIds[0],
+    messageId: "task-deleted",
+    params: { title: removed.title },
+    ok: true,
+  })
+  void emit("tasks://changed", { taskId: id })
+  void emit("memory://changed", {})
+}
+
+type Args = Record<string, unknown>
+
+export const taskHandlers: Record<string, (a: Args) => unknown> = {
+  list_tasks: (a) => listTasks(a.q as TaskQuery | undefined),
+  get_task_detail: (a) => getTaskDetail(a.id as string),
+  save_task: (a) => saveTask(a.input as TaskInput),
+  update_task_status: (a) => updateTaskStatus(a.req as TaskStatusUpdateRequest),
+  delete_task: (a) => deleteTask(a.id as string),
+}

@@ -2,19 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use guard_rules::runtime;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::Backend;
 use crate::env::EnvContext;
 use crate::error::{AppError, Result};
 use crate::model::asset::{Asset, AuthMethod, ConnectionSource};
 use crate::model::delivery::{Inclusion, Target};
-use crate::model::env::EnvId;
 use crate::paths::Paths;
 use crate::ssh::{self, managed::ManagedHost};
 
@@ -138,6 +135,26 @@ fn within(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 impl Backend {
+    /// Retire the previous projection before publishing a replacement. If a
+    /// write fails, even an exited desktop cannot expose the old grant again.
+    pub(super) fn invalidate_execution_routes_locked(&self) -> Result<()> {
+        self.execution()?.routes_current = false;
+        let directory = self.paths.data_dir.join("routes");
+        if !directory.exists() {
+            return Ok(());
+        }
+        let mut receipt = marker(&directory)?;
+        if receipt
+            .as_object_mut()
+            .ok_or_else(unavailable)?
+            .remove("manifestHash")
+            .is_some()
+        {
+            save_marker(&directory, &receipt)?;
+        }
+        Ok(())
+    }
+
     /// The caller holds mutation. Config files are content-addressed, so a new manifest cannot
     /// change the bytes beneath an already consumed approval or a running child.
     pub(super) fn project_execution_routes_locked(
@@ -289,12 +306,13 @@ impl Backend {
             None => None,
         };
         if let Some(prior) = &prior
-            && (prior["version"] != 1 || prior["installationId"] != installation)
+            && (!matches!(prior["version"].as_u64(), Some(1 | runtime::VERSION))
+                || prior["installationId"] != installation)
         {
             return Err(unavailable());
         }
         let mut manifest = json!({
-            "managedBy":"cloudlink","kind":KIND,"version":1,"installationId":installation,
+            "managedBy":"cloudlink","kind":KIND,"version":runtime::VERSION,"installationId":installation,
             "revision":prior.as_ref().and_then(|p| p["revision"].as_u64()).unwrap_or(0),
             "isolated":self.paths.isolated,"userHome":crate::fsx::ssh_path(&self.paths.user_home.to_string_lossy()),
             "allowedRoots":roots.iter().map(|p| crate::fsx::ssh_path(&p.to_string_lossy())).collect::<Vec<_>>(),
@@ -307,107 +325,22 @@ impl Backend {
                 .checked_add(1)
                 .ok_or_else(unavailable)?;
             manifest["revision"] = revision.into();
+        }
+        let encoded = serde_json::to_vec(&manifest)?;
+        if encoded.len() as u64 > runtime::MAX_MANIFEST {
+            return Err(unavailable());
+        }
+        if receipt["manifestOwned"] != true {
             receipt["manifestOwned"] = true.into();
             save_marker(&directory, &receipt)?;
-            runtime::write_atomic(&path, &serde_json::to_vec(&manifest)?)?;
         }
-        let mut service = self.execution()?;
-        service.routes_current = true;
-        service.policy_changed(manifest["revision"].as_u64().ok_or_else(unavailable)?);
-        self.execution_changed(&service)?;
-        drop(service);
+        if before.as_deref() != Some(encoded.as_slice()) {
+            runtime::write_atomic(&path, &encoded)?;
+        }
+        receipt["manifestHash"] = runtime::digest(&encoded).into();
+        save_marker(&directory, &receipt)?;
+        self.execution()?.routes_current = true;
         Ok(())
-    }
-
-    pub(super) fn current_execution_route(
-        &self,
-        input: &Value,
-        expected_revision: Option<u64>,
-    ) -> Result<(Value, u64)> {
-        let directory = self.paths.data_dir.join("routes");
-        let receipt = marker(&directory)?;
-        let manifest = runtime::read_owned_json(&directory.join("manifest.json"), KIND, runtime::MAX_MANIFEST)?;
-        if receipt["manifestOwned"] != true
-            || manifest["installationId"] != runtime::installation_id(&self.paths.data_dir)?
-            || manifest["version"] != 1
-        {
-            return Err(unavailable());
-        }
-        let policy = runtime::read_owned_json(
-            &self.paths.data_dir.join("guard/policy.json"),
-            "guard-policy",
-            runtime::MAX_MANIFEST,
-        )?;
-        if manifest["policyHash"] != runtime::digest(&serde_json::to_vec(&policy)?) {
-            return Err(unavailable());
-        }
-        let revision = manifest["revision"].as_u64().ok_or_else(unavailable)?;
-        if expected_revision.is_some_and(|expected| expected != revision) {
-            return Err(AppError::ipc(crate::model::misc::IpcErrorId::ExecutionStale));
-        }
-        let route = manifest["resources"]
-            .as_array()
-            .ok_or_else(unavailable)?
-            .iter()
-            .find(|route| route["assetId"] == input["assetId"] && route["envId"] == input["envId"])
-            .ok_or_else(unavailable)?;
-        if route["enabled"] != true {
-            return Err(unavailable());
-        }
-        if route["kind"] == "vps" {
-            let config = route["configPath"].as_str().ok_or_else(unavailable)?;
-            let path = Path::new(config);
-            if path.parent() != Some(directory.as_path()) {
-                return Err(unavailable());
-            }
-            let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(unavailable)?;
-            let bytes = runtime::bounded_file(path, runtime::MAX_MANIFEST)?.ok_or_else(unavailable)?;
-            if receipt["files"][name] != route["configHash"] || route["configHash"] != runtime::digest(&bytes) {
-                return Err(unavailable());
-            }
-        }
-        if input["kind"] == "put" {
-            let env =
-                self.context(&EnvId::parse(input["envId"].as_str().ok_or_else(unavailable)?).ok_or_else(unavailable)?)?;
-            let native = input["args"].get(0).and_then(Value::as_str).ok_or_else(unavailable)?;
-            let native = if Path::new(native).is_absolute() || env.distro().is_some() && native.starts_with('/') {
-                native.to_string()
-            } else {
-                format!("{}/{native}", input["cwd"].as_str().ok_or_else(unavailable)?)
-            };
-            let path = env.to_host(&native);
-            if !runtime::safe_path(&path)
-                || self.paths.isolated
-                    && !within(
-                        &path,
-                        &[
-                            self.paths.data_dir.clone(),
-                            self.paths.user_home.clone(),
-                            self.paths.wsl_root.clone(),
-                        ],
-                    )
-            {
-                return Err(unavailable());
-            }
-            let mut file = fs::File::open(&path)?;
-            if !file.metadata()?.is_file() {
-                return Err(unavailable());
-            }
-            let mut hash = Sha256::new();
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                let read = file.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                hash.update(&buffer[..read]);
-            }
-            let digest = hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
-            if input["inputDigest"] != digest {
-                return Err(AppError::ipc(crate::model::misc::IpcErrorId::ExecutionStale));
-            }
-        }
-        Ok((route.clone(), revision))
     }
 
     pub(super) fn clear_execution_routes_locked(&self) -> Result<()> {

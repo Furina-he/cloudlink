@@ -8,6 +8,8 @@ mod execution;
 mod feedback;
 mod github;
 mod jobs;
+mod memory;
+mod projects;
 mod publication;
 pub mod requests;
 mod reset;

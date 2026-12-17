@@ -296,9 +296,12 @@ fn cf_credential(words: &[String], args: &[&str]) -> bool {
         || args.starts_with(&["zero-trust", "cws", "basic-auth-credentials", "secrets", "get"])
         || args.starts_with(&["mesh", "nodes", "token", "get"])
         || args.starts_with(&["tunnels", "token", "get"])
-        || cf_option_values(words, &["--show-token"])
-            .iter()
-            .any(|v| !["false", "0"].contains(v))
+        || words.iter().any(|word| {
+            word == "--show-token"
+                || word
+                    .strip_prefix("--show-token=")
+                    .is_some_and(|v| !["false", "0"].contains(&v))
+        })
 }
 
 fn scope_arguments<'a>(provider: &str, words: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
@@ -396,15 +399,15 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
         .iter()
         .any(|w| ["--version", "-v", "--help", "-h"].contains(&w.as_str()))
         || args.first() == Some(&"help");
-    if local || words.iter().any(|w| w == "--dry-run" || w.starts_with("--dry-run=")) {
-        return None;
-    }
     if args.starts_with(&["auth"])
         && args
             .get(1)
             .is_some_and(|sub| ["login", "logout", "create", "delete", "activate", "deactivate"].contains(sub))
     {
         return Some("cli-identity");
+    }
+    if cf_credential(words, &args) {
+        return Some("cli-env-export");
     }
     if words.iter().any(|w| w == "--profile" || w.starts_with("--profile="))
         || prefix.iter().any(|w| {
@@ -421,14 +424,28 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
     {
         return Some("cli-account");
     }
+    if local
+        || words
+            .iter()
+            .any(|w| matches!(w.as_str(), "--dry-run" | "--dry-run=true" | "--dry-run=1"))
+    {
+        return unsafe_shell.then_some("unparsed");
+    }
     match account("cloudflare", words, prefix) {
         Some(account) if account_matches(resource, account) => {}
         _ => return Some("cli-account"),
     }
-    if cf_credential(words, &args) {
-        return Some("cli-env-export");
+    let zones = cf_option_values(words, &["--zone", "-z", "--zone-id"]);
+    if args
+        .first()
+        .is_some_and(|group| ["workers", "pages", "zones"].contains(group))
+        && args.get(1).is_some_and(|verb| ["get", "delete", "edit"].contains(verb))
+        && args.get(2).is_none()
+        && zones.is_empty()
+        && cf_option_values(words, &["--name", "--worker", "--project-name"]).is_empty()
+    {
+        return Some("cli-scope");
     }
-    let zones = cf_option_values(words, &["--zone", "-z"]);
     if auto_scope(resource) {
         if zones.iter().any(|zone| cf_excluded(resource, zone)) {
             return Some("cli-scope");
@@ -538,10 +555,19 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
     if cf_destructive(&args) {
         return Some("cli-destroy");
     }
-    if args
+    let query = args
         .iter()
-        .any(|verb| ["list", "get", "show", "info", "search", "describe", "status", "tail"].contains(verb))
-    {
+        .position(|verb| ["list", "get", "show", "info", "search", "describe", "status", "tail"].contains(verb));
+    if query.is_some_and(|position| {
+        position > 0
+            && !args[..position].iter().any(|word| {
+                [
+                    "deploy", "edit", "update", "create", "upload", "put", "patch", "set", "connect", "publish",
+                    "rotate",
+                ]
+                .contains(word)
+            })
+    }) {
         return if unsafe_shell && auto_ops {
             crate::ssh::conservative_scan(&words.join(" "))
         } else if unsafe_shell {

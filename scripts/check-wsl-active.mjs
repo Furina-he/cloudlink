@@ -1,4 +1,4 @@
-// Real WSL entry -> active desktop coordinator -> original approval -> SSH -> audit.
+// Real WSL entry -> local policy and routes -> SSH -> audit.
 // WSL environment discovery/Skills delivery are NOT claimed: only the native SSH
 // route is injected into this owned fixture, avoiding any read of the real WSL HOME.
 import assert from "node:assert/strict"
@@ -23,7 +23,9 @@ const wslRoot = join(root, "wsl"), distro = "Ubuntu-24.04", envId = `wsl:${distr
 for (const path of [home, data, dirname(application), join(home, ".ssh"), join(home, ".claude/skills"), join(home, ".agents/skills"), join(home, "AppData/Roaming"), join(home, "AppData/Local"), join(root, "tmp"), join(root, "ProgramData"), wslRoot]) await mkdir(path, { recursive: true })
 await writeFile(join(root, ".cloudlink.json"), JSON.stringify({ managedBy: "cloudlink", kind: "p8-execution-lifecycle", purpose: "wsl-active", token }), { flag: "wx" })
 await writeFile(join(dirname(application), ".cloudlink.json"), JSON.stringify({ managedBy: "cloudlink", kind: "desktop-test-binary" }), { flag: "wx" })
-for (const name of ["cloudlink.exe", "cloudlink-guard.exe"]) await copyFile(join(project, "src-tauri/target/debug", name), join(dirname(application), name), constants.COPYFILE_EXCL)
+await copyFile(join(project, "src-tauri/target/debug/cloudlink.exe"), application, constants.COPYFILE_EXCL)
+const packagedGuard = join(project, "src-tauri/binaries/cloudlink-guard-x86_64-pc-windows-msvc.exe")
+await copyFile(packagedGuard, join(dirname(application), "cloudlink-guard.exe"), constants.COPYFILE_EXCL)
 await writeFile(join(home, ".ssh/config"), `Host *\n  UserKnownHostsFile "${join(home, ".ssh/known_hosts").replaceAll("\\", "/")}"\n  GlobalKnownHostsFile none\n  IdentityAgent none\n  IdentityFile none\n`, { flag: "wx" })
 await writeFile(join(home, ".ssh/known_hosts"), "", { flag: "wx" })
 const system = process.env.SystemRoot || "C:\\Windows", wsl = join(system, "System32/wsl.exe")
@@ -32,7 +34,7 @@ const env = { SystemRoot: system, WINDIR: system, PATH: process.env.PATH, PATHEX
   HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData/Roaming"), LOCALAPPDATA: join(home, "AppData/Local"),
   TEMP: join(root, "tmp"), TMP: join(root, "tmp"), ProgramData: join(root, "ProgramData"), PSModuleAnalysisCachePath: "NUL" }
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex")
-const report = { root, checks: [], appSha256: hash(await readFile(application)), boundary: "Real WSL SSH and live approvals/audits; WSL environment descriptor and private route injected, not native discovery or Skills delivery; no model-driven Agent claim" }
+const report = { root, checks: [], appSha256: hash(await readFile(application)), boundary: "Real WSL SSH and graded runner checks/audits; WSL environment descriptor and private route injected, not native discovery or Skills delivery; no model-driven Agent claim" }
 let target, desktop, browser, page, nativeHome, saved, configPath, configHash, entryPath, working
 const run = (program, args, { input = "", timeout = 130_000, extra = {} } = {}) => {
   const started = performance.now()
@@ -61,10 +63,9 @@ const waitFor = async (work, label, timeout = 30_000) => {
   throw new Error(`Timed out: ${label}`)
 }
 const invoke = (command, args = {}) => page.evaluate(({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args), { command, args })
-const requests = () => invoke("list_execution_requests")
 const diagnostics = (result) => result.stderr.split(/\r?\n/u).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
 const entry = (args, options) => run(wsl, ["-d", distro, "--cd", working, "-e", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", `HOME=${nativeHome}`, `XDG_CONFIG_HOME=${nativeHome}/.config`, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", entryPath, ...args], options)
-const exec = (command, options) => entry(["exec", "--env", envId, "--asset", saved.id, "--", command], options)
+const exec = (command, action = "query") => entry([action, "--env", envId, "--asset", saved.id, "--", command])
 const check = async (name, work) => {
   const started = performance.now()
   try { await work(); report.checks.push({ name, passed: true, ms: performance.now() - started }); console.log(`PASS ${name}`) }
@@ -86,9 +87,16 @@ async function bindNativeRoute() {
   assert.equal(original?.enabled, true)
   const route = { ...original, envId, distro, interop: true, home: nativeHome, sshPath: "/usr/bin/ssh", configPath: configPath.replaceAll("\\", "/"), configNative: await nativePath(configPath), configHash,
     policy: { ...original.policy, envId, envIds: ["windows", envId] } }
+  const policyPath = join(data, "guard/policy.json")
+  const policy = JSON.parse(await readFile(policyPath, "utf8"))
+  policy.resources.find((item) => item.id === saved.id).envIds = ["windows", envId]
+  original.policy.envIds = ["windows", envId]
+  await replaceOwned(policyPath, "guard-policy", policy)
+  manifest.policyHash = hash(Buffer.from(JSON.stringify(policy)))
   manifest.resources = [...manifest.resources.filter((route) => route.assetId !== saved.id || route.envId !== envId), route]
   manifest.revision += 1
   marker.files[configPath.split(/[\\/]/u).at(-1)] = configHash
+  marker.manifestHash = hash(Buffer.from(JSON.stringify(manifest)))
   await replaceOwned(markerPath, "execution-routes", marker)
   await replaceOwned(manifestPath, "execution-routes", manifest)
 }
@@ -149,75 +157,41 @@ try {
     await writeFile(configPath, nativeConfig, { flag: "wx" })
     await bindNativeRoute()
   })
-  await check("real WSL queries pass and writes wait for confirmation before SSH", async () => {
+  await check("real WSL queries pass and unverified writes pause before SSH", async () => {
     const query = await exec("uname -s | head -n 1").result
     assert.equal(query.code, 0, query.stderr); assert.equal(query.stdout.trim(), "Linux")
     assert.ok(diagnostics(query).some((row) => row.checked === true && row.state === "succeeded"))
     const remote = `/home/cloudlink/p8-wsl-denied-${token}`
     const command = `touch '${remote}'`
-    const pending = exec(command)
-    const request = await waitFor(async () => (await requests()).find((row) => row.command === command && row.state === "waiting"), "WSL write confirmation")
-    assert.equal(request.approvalRequired, true)
+    const denied = await exec(command, "exec").result
+    assert.equal(denied.code, 125)
+    assert.ok(diagnostics(denied).some((row) => row.checked === true && row.state === "paused"))
     await target.exec(["test", "!", "-e", remote])
-    await invoke("respond_execution", { req: { requestId: request.requestId, expectedRevision: request.revision, decision: "deny" } })
-    const denied = await pending.result
-    assert.equal(denied.code, 125); await target.exec(["test", "!", "-e", remote])
-    assert.ok(diagnostics(denied).some((row) => row.checked === true && row.state === "rejected"))
   })
-  const scratch = `/home/cloudlink/p8-wsl-active-${token}`
-  await target.exec(["mkdir", "--", scratch])
-  await target.ssh(`printf '%s' '{"managedBy":"cloudlink","kind":"p8-wsl-active"}' > '${scratch}/.cloudlink.json'; mkdir '${scratch}/never'`)
-  await check("WSL waits beyond 90 seconds then original GUI approval starts one execution and imports its real audit", async () => {
-    await invoke("set_mode", { assetId: saved.id, mode: "auto-ops" }); await bindNativeRoute()
-    const command = `rm -rf -- '${scratch}/never/../never'; printf 'x\\n' >> '${scratch}/counter'`
-    const pending = exec(command)
-    const request = await waitFor(async () => (await requests()).find((row) => row.command === command && row.state === "waiting"), "original WSL approval")
-    const waiting = await pending.result
-    assert.equal(waiting.code, 75, waiting.stderr)
-    const ticket = diagnostics(waiting).find((row) => row.state === "waiting")?.requestId
-    assert.ok(ticket); assert.ok(waiting.ms >= 89_000)
-    await page.getByRole("button", { name: /^动态/ }).click()
-    await expect(page.getByRole("button", { name: "允许一次", exact: true })).toBeVisible()
-    await page.screenshot({ path: join(root, "01-wsl-active-waiting.png"), animations: "disabled" })
-    await page.getByRole("button", { name: "允许一次", exact: true }).click()
-    assert.equal((await requests()).find((row) => row.requestId === request.requestId).state, "approved")
-    assert.equal((await entry(["wait", "--env", "windows", ticket]).result).code, 125)
-    const executed = await entry(["wait", "--env", envId, ticket]).result
-    assert.equal(executed.code, 0, executed.stderr)
-    assert.ok(diagnostics(executed).some((row) => row.checked === true && row.state === "succeeded"))
-    await entry(["wait", "--env", envId, ticket]).result
-    assert.equal((await target.exec(["cat", "--", `${scratch}/counter`])).stdout, "x\n")
-    const operation = await waitFor(async () => (await invoke("list_operations", { q: { assetId: saved.id, limit: 100 } })).find((row) => row.requestId === request.requestId), "WSL audit import")
-    assert.equal(operation.envId, envId); assert.equal(operation.checked, true); assert.equal(operation.exitCode, 0)
-    report.approvedRequestId = request.requestId
-    await waitFor(async () => (await requests()).find((row) => row.requestId === request.requestId)?.state === "succeeded", "WSL completion")
-    await page.screenshot({ path: join(root, "02-wsl-active-completed.png"), animations: "disabled" })
-  })
-  await check("WSL unstarted approval is cancelled by narrowing rather than executing a new input", async () => {
-    const command = `rm -rf -- '${scratch}/never/../never'; touch '${scratch}/must-not-run'`
-    const pending = exec(command)
-    const request = await waitFor(async () => (await requests()).find((row) => row.command === command && row.state === "waiting"), "WSL narrowing approval")
-    await invoke("set_mode", { assetId: saved.id, mode: "confirm-changes" })
-    const cancelled = await pending.result
-    assert.equal(cancelled.code, 125, cancelled.stderr)
-    assert.equal((await requests()).find((row) => row.requestId === request.requestId).state, "cancelled")
-    await target.exec(["test", "!", "-e", `${scratch}/must-not-run`]); await bindNativeRoute()
+  await check("WSL high-risk changes pause in either mode", async () => {
+    for (const mode of ["auto-ops", "confirm-changes"]) {
+      await invoke("set_mode", { assetId: saved.id, mode })
+      await bindNativeRoute()
+      const result = await exec("docker compose down -v", "danger").result
+      assert.equal(result.code, 125)
+      assert.ok(diagnostics(result).some((row) => row.state === "paused"))
+    }
   })
   await check("Windows and WSL managed hook processes are measured against their actual current runtime", async () => {
     const program = join(data, "bin/cloudlink-guard.exe")
+    assert.equal(hash(await readFile(program)), hash(await readFile(packagedGuard)))
     const input = JSON.stringify({ session_id: "p8-isolated-performance", cwd: home, tool_name: "Bash", tool_input: { command: `ssh ${saved.connection.sshAlias} 'uname -s'` } })
     const samples = []
     for (let index = 0; index < 100; index++) {
       const result = await run(program, ["--env", "windows"], { input, timeout: 10_000 }).result
       assert.equal(result.code, 0, result.stderr)
-      assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, "deny")
+      assert.equal(result.stdout, "")
       samples.push(result.ms)
     }
     const ordered = [...samples].sort((a, b) => a - b)
     report.guardPerformance = { windows: { samples: samples.length, measurements: samples, p95Ms: ordered[Math.ceil(samples.length * 0.95) - 1], budgetMs: 50 } }
-    // WSL source route is fixture-injected while its policy registry remains Windows-only;
     // measure the active, canonical runner hook (must not be double-checked or audited).
-    const nativeInput = JSON.stringify({ session_id: "p8-isolated-performance", cwd: working, tool_name: "Bash", tool_input: { command: `'${entryPath}' exec --env '${envId}' --asset '${saved.id}' -- 'uname -s'` } })
+    const nativeInput = JSON.stringify({ session_id: "p8-isolated-performance", cwd: working, tool_name: "Bash", tool_input: { command: `'${entryPath}' query --env '${envId}' --asset '${saved.id}' -- 'uname -s'` } })
     const wslSamples = []
     for (let index = 0; index < 100; index++) {
       const result = await entry(["--env", envId], { input: nativeInput, timeout: 10_000 }).result

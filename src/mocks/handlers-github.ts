@@ -1,7 +1,6 @@
 import type { CliAsset, CliAssetInput, CliEnvState, CliScopeItem, EnvId, GithubConfig, GithubOwner, GithubRepo, GithubScopeRequest, GithubScopeResult, GithubScopeSaveRequest, GithubSnapshot } from "@/bindings"
 import { cliEnvStatus } from "@/stores/assets"
 import { githubFixture, githubOwners, githubRepositories } from "./fixtures-github"
-import { cancelMockExecutions } from "./handlers-execution"
 import { cliById, compileUnits, db, fail, logActivity, now, saveSnapshot, sleep } from "./state"
 
 const cached = new Map<string, { at: number; result: GithubScopeResult }>()
@@ -15,10 +14,6 @@ function envStates(): Partial<Record<EnvId, CliEnvState>> {
 
 function legacy(scope: CliScopeItem[]): GithubConfig {
   return { host: "github.com", mode: "manual", selectedRepoIds: scope.filter((repo) => repo.selected).map((repo) => repo.id), excludedRepoIds: [], revision: 1, envStates: {}, migrationPending: true }
-}
-
-function authority(config: GithubConfig) {
-  return JSON.stringify({ ...config, revision: 0, selectedRepoIds: [...config.selectedRepoIds].sort(), excludedRepoIds: [...config.excludedRepoIds].sort(), envStates: Object.fromEntries(Object.entries(config.envStates).sort(([a], [b]) => a.localeCompare(b)).map(([envId, snapshot]) => [envId, snapshot && { ...snapshot, checkedAt: undefined, reasonId: undefined, repos: [...snapshot.repos].sort((a, b) => a.id.localeCompare(b.id)) }])) })
 }
 
 function includes(config: GithubConfig, repo: GithubRepo) {
@@ -72,10 +67,6 @@ async function getScope(request: GithubScopeRequest): Promise<GithubScopeResult>
     if (verified.length === 1) { config.owner = verified[0]; config.mode = "manual"; config.migrationPending = false }
   }
   for (const [envId, state] of Object.entries(states) as [EnvId, CliEnvState][]) config.envStates[envId] = snapshot(config, envId, state, asset?.cli.scope ?? [])
-  if (asset) {
-    const changed = authority(config) !== authority(asset.github ?? legacy(asset.cli.scope))
-    if (changed) { config.revision += 1; cancelMockExecutions(asset.id) }
-  }
   const scope = config.owner ? projectScope(config) : structuredClone(asset?.cli.scope ?? [])
   if (asset) {
     asset.github = config
@@ -131,7 +122,6 @@ function saveScope(request: GithubScopeSaveRequest) {
   config.excludedRepoIds = [...request.excludedRepoIds]
   const states = envStates()
   for (const [envId, state] of Object.entries(states) as [EnvId, CliEnvState][]) config.envStates[envId] = snapshot(config, envId, state, asset.cli.scope)
-  if (authority(config) !== authority(previous)) { config.revision += 1; cancelMockExecutions(asset.id) }
   asset.github = config
   asset.cli.scope = projectScope(config)
   asset.cli.envStates = states

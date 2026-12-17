@@ -20,6 +20,12 @@ export type ActivityKind =
   | "agent-op"
   /** 应用更新的安装（F-406） */
   | "update"
+  /** P11b 项目与工作区管理 */
+  | "project"
+  /** P11c 共享记忆 */
+  | "memory"
+  /** P11c 任务与交接 */
+  | "task"
 
 export type ActivityMessageId =
   | "test-ok"
@@ -53,6 +59,17 @@ export type ActivityMessageId =
   | "agent-op-denied"
   /** 开始安装更新、CloudLink 即将退出（F-406 AC5）；params：from、to */
   | "update-installing"
+  | "project-saved"
+  | "project-deleted"
+  | "project-verified"
+  | "memory-saved"
+  | "memory-reverted"
+  | "memory-deleted"
+  | "memory-maintained"
+  | "memory-migrated"
+  | "task-saved"
+  | "task-status-updated"
+  | "task-deleted"
 
 export interface ActivityItem {
   id: string
@@ -117,7 +134,6 @@ export interface TrayCopy {
   quit: string
   notifyTitle: string
   notifyAllReadOnly: string
-  notifyExecution?: string
 }
 
 /** tray://confirm-mode：托盘里把资源切到自动运维，主窗口弹出确认（F-407 AC1） */
@@ -188,7 +204,20 @@ export type IpcErrorId =
   | "update-install-failed"
   | "execution-unavailable"
   | "execution-stale"
+  | "project-stale"
+  | "workspace-invalid"
+  | "memory-has-secret"
+  | "memory-has-injection"
+  | "memory-stale"
+  | "memory-convention-protected"
+  | "task-stale"
+  | "scope-denied"
   | "internal"
+
+export interface Detail<I> {
+  id: I
+  params?: Record<string, string | number>
+}
 
 /** IPC 失败时 invoke 抛出的对象。文案由 copy.ts 按 id 映射 */
 export interface IpcError {

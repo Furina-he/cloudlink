@@ -3,13 +3,13 @@
 > Mode: confirm-changes
 
 ## Connect
-Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:
 
-    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB9CLI09' -- <command arguments>
+    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB9CLI09' -- <command arguments>
 
 PowerShell:
 
-    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB9CLI09' -- <command arguments>
+    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB9CLI09' -- <command arguments>
 - Host: `github.com`
 - Owner: not verified; preserve the historical selection
 - Effective `gh` login in this environment: not verified
@@ -33,8 +33,8 @@ PowerShell:
 Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch cannot be approved. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.
 For the specifically checked high-risk Git operations, use `--tool git` and explicit Git arguments/branch; the runner verifies the actual push remote and repository. This is not an arbitrary local-program runner:
 
-    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB9CLI09' --tool git -- <git arguments>
+    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' danger --env 'windows' --asset 'ast_01JB9CLI09' --tool git -- <git arguments>
 
 PowerShell:
 
-    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB9CLI09' --tool git -- <git arguments>
+    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' danger --env 'windows' --asset 'ast_01JB9CLI09' --tool git -- <git arguments>

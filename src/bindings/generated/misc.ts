@@ -6,9 +6,9 @@ import type { EnvId } from "./env";
 
 export type ActivityItem = { id: string, kind: ActivityKind, at: string, assetId?: string, messageId: ActivityMessageId, params?: Record<string, string | number>, durationMs?: number, detail?: string, ok: boolean, };
 
-export type ActivityKind = "connection" | "probe" | "compile" | "deliver" | "remove" | "repair" | "ssh-config" | "guard" | "mode" | "cli" | "note" | "agent-op" | "update";
+export type ActivityKind = "connection" | "probe" | "compile" | "deliver" | "remove" | "repair" | "ssh-config" | "guard" | "mode" | "cli" | "note" | "agent-op" | "update" | "project" | "memory" | "task";
 
-export type ActivityMessageId = "test-ok" | "test-failed" | "probe-updated" | "probe-held" | "probe-no-changes" | "probe-failed" | "probe-undone" | "compile-ok" | "compile-blocked" | "deliver-ok" | "remove-ok" | "repair-ok" | "copy-restored" | "copy-taken-over" | "backup-undone" | "ssh-config-written" | "ssh-include-added" | "guard-installed" | "guard-removed" | "mode-changed" | "cli-detected" | "cli-scope-updated" | "notes-merged" | "notes-dismissed" | "agent-op-allowed" | "agent-op-denied" | "update-installing";
+export type ActivityMessageId = "test-ok" | "test-failed" | "probe-updated" | "probe-held" | "probe-no-changes" | "probe-failed" | "probe-undone" | "compile-ok" | "compile-blocked" | "deliver-ok" | "remove-ok" | "repair-ok" | "copy-restored" | "copy-taken-over" | "backup-undone" | "ssh-config-written" | "ssh-include-added" | "guard-installed" | "guard-removed" | "mode-changed" | "cli-detected" | "cli-scope-updated" | "notes-merged" | "notes-dismissed" | "agent-op-allowed" | "agent-op-denied" | "update-installing" | "project-saved" | "project-deleted" | "project-verified" | "memory-saved" | "memory-reverted" | "memory-deleted" | "memory-maintained" | "memory-migrated" | "task-saved" | "task-status-updated" | "task-deleted";
 
 export type ActivityQuery = { before?: string, limit: number, kinds?: Array<ActivityKind>, assetId?: string, };
 
@@ -30,7 +30,7 @@ export type EnvSetting = { id: EnvId, enabled: boolean, };
 
 export type IpcError = { id: IpcErrorId, params?: Record<string, string | number>, };
 
-export type IpcErrorId = "not-found" | "alias-taken" | "alias-conflict" | "cannot-distribute" | "password-missing" | "password-target-changed" | "connection-failed" | "settings-invalid" | "interop-disabled" | "target-exists" | "source-missing" | "compile-blocked" | "cli-account-unavailable" | "cli-scope-permission" | "cli-scope-failed" | "cli-command-unsupported" | "cli-node-outdated" | "terminal-command-invalid" | "note-has-secret" | "reset-incomplete" | "update-busy" | "update-download-failed" | "update-signature-invalid" | "update-install-failed" | "execution-unavailable" | "execution-stale" | "internal";
+export type IpcErrorId = "not-found" | "alias-taken" | "alias-conflict" | "cannot-distribute" | "password-missing" | "password-target-changed" | "connection-failed" | "settings-invalid" | "interop-disabled" | "target-exists" | "source-missing" | "compile-blocked" | "cli-account-unavailable" | "cli-scope-permission" | "cli-scope-failed" | "cli-command-unsupported" | "cli-node-outdated" | "terminal-command-invalid" | "note-has-secret" | "reset-incomplete" | "update-busy" | "update-download-failed" | "update-signature-invalid" | "update-install-failed" | "execution-unavailable" | "execution-stale" | "project-stale" | "workspace-invalid" | "memory-has-secret" | "memory-has-injection" | "memory-stale" | "memory-convention-protected" | "task-stale" | "scope-denied" | "internal";
 
 export type OutputLanguage = "en";
 
@@ -73,7 +73,7 @@ prodInStandard: string, open: string, quit: string,
 /**
  * 系统通知标题与正文「{n} 项资源已改为确认变更」
  */
-notifyTitle: string, notifyAllReadOnly: string, notifyExecution?: string, };
+notifyTitle: string, notifyAllReadOnly: string, };
 
 /**
  * F-406：发现新版本后在后台下载并校验，下好（ready）才在顶栏提醒。

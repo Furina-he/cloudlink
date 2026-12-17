@@ -106,6 +106,7 @@ impl Backend {
     /// Health mode only limits compile notifications to what changed.
     /// Caller holds the mutation mutex; vault and remote authentication are never called here.
     pub(super) fn reconcile_locked(&self, health: bool) -> Result<Vec<CompileStatus>> {
+        let invalidation = self.invalidate_execution_routes_locked();
         let mut assets = self.list_assets()?;
         let envs = self.contexts(true)?;
         let all_envs = self.contexts(false)?;
@@ -212,15 +213,17 @@ impl Backend {
             }
         }
         self.database()?.replace_inclusions(&inclusions)?;
-        if self
-            .project_execution_routes_locked(&assets, &envs, &targets, &inclusions)
-            .is_err()
+        if invalidation.is_err()
+            || policy_error.is_some()
+            || self
+                .project_execution_routes_locked(&assets, &envs, &targets, &inclusions)
+                .is_err()
         {
             self.execution()?.routes_current = false;
-            self.cancel_unstarted_execution_locked("execution-routes-unavailable")?;
             log::warn!("CloudLink execution routes could not be updated");
         }
         let config = self.get_skill_config()?;
+        let projects = self.verified_projects_for_compile(&assets)?;
         let settings = self.get_settings()?;
         let previous = self.get_compile_status()?;
         let now = crate::time::now_rfc3339();
@@ -283,6 +286,7 @@ impl Backend {
                 agent_key: &agent_key,
                 assets: &included,
                 all_assets: &assets,
+                projects: &projects,
                 config: &config,
                 inbox: &inbox,
                 runner: &runner,

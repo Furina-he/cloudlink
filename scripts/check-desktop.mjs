@@ -210,13 +210,8 @@ function runner(args, timeout = 120_000) {
   })
   return { child, result }
 }
-const runnerExec = (command, timeout) => runner(["exec", "--env", "windows", "--asset", saved.id, "--", command], timeout)
-const requests = () => invoke("list_execution_requests")
+const runnerExec = (command, entry = "query") => runner([entry, "--env", "windows", "--asset", saved.id, "--", command])
 const diagnostic = (result) => result.stderr.split(/\r?\n/u).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
-async function waitingRequest() {
-  return waitFor(async () => (await requests()).find((request) => request.state === "waiting"), "native pending approval", 15_000)
-}
-
 async function guard(command, expected) {
   const result = await run(join(dataRoot, "bin", "cloudlink-guard.exe"), ["--env", "windows"], JSON.stringify({
     tool_name: "Bash", session_id: "desktop-integration", cwd: runRoot, tool_input: { command },
@@ -379,7 +374,7 @@ try {
     await expect(form.getByRole("button", { name: "密码", exact: true })).toHaveAttribute("aria-pressed", "true")
     await form.getByLabel("密码", { exact: true }).fill(target.password)
     await form.getByLabel(/^名称/).fill("Desktop SSH")
-    await expect(form.getByRole("switch", { name: "生产环境", exact: true })).toBeChecked()
+    await expect(form.getByRole("switch", { name: "生产环境", exact: true })).toHaveCount(0)
     await expect(form.getByRole("textbox", { name: /^SSH 别名/ })).toHaveCount(0)
     await form.getByRole("button", { name: /^高级/ }).click()
     const alias = form.getByRole("textbox", { name: /^SSH 别名/ })
@@ -403,7 +398,6 @@ try {
     assert.equal(saved.connection.auth.method, "key")
     assert.equal(saved.connection.auth.passwordSaved, false)
     assert.equal(saved.connection.verified.ok, true)
-    assert.equal(saved.production, true)
     assert.equal(saved.agent.mode, "confirm-changes")
     assert.deepEqual([...saved.agent.agents].sort(), ["claude-code", "universal"])
     const probed = await event("probe://finished", (entry) => entry.assetId === saved.id)
@@ -428,7 +422,7 @@ try {
   })
 
   await check("P8 native detail edits and title rename preserve connection, trust and facts", async () => {
-    await page.getByRole("button", { name: /^desktop-ssh，/ }).click({ position: { x: 6, y: 6 } })
+    await page.locator('[data-grid-cell][data-handle="desktop-ssh"]').click({ position: { x: 6, y: 6 } })
     const before = await asset(saved.id)
     await page.getByRole("button", { name: "更多操作", exact: true }).click()
     await page.getByRole("menuitem", { name: "编辑资料", exact: true }).click()
@@ -455,7 +449,7 @@ try {
   })
 
   if (nativeTools) await check("P8 native IME composition does not submit a rename until a separate Enter", async () => {
-    await page.getByRole("button", { name: /^desktop-ssh，/ }).click({ position: { x: 6, y: 6 } })
+    await page.locator('[data-grid-cell][data-handle="desktop-ssh"]').click({ position: { x: 6, y: 6 } })
     const before = await asset(saved.id)
     const rename = page.getByRole("button", { name: `重命名 ${before.name}`, exact: true })
     const point = await rename.boundingBox()
@@ -536,13 +530,13 @@ try {
     }
     await page.screenshot({ path: join(runRoot, "05-native-p8-blank-name.png"), animations: "disabled" })
     // 从真实 UI 清理新资源，保留这次 WebView 会话里的事件观察器供后续 SSH 回归使用。
-    await page.getByRole("button", { name: /^cloudlink-1，/ }).click({ position: { x: 6, y: 6 } })
+    await page.locator('[data-grid-cell][data-handle="cloudlink-1"]').click({ position: { x: 6, y: 6 } })
     await page.getByRole("button", { name: "更多操作", exact: true }).click()
     await page.getByRole("menuitem", { name: "删除服务器", exact: true }).click()
     const deletion = page.getByRole("alertdialog")
     await deletion.getByRole("button", { name: "删除服务器", exact: true }).click()
     await expect(deletion).toHaveCount(0)
-    await expect(page.getByRole("button", { name: /^desktop-ssh，/ })).toBeVisible()
+    await expect(page.locator('[data-grid-cell][data-handle="desktop-ssh"]')).toBeVisible()
   })
 
   await check("Windows OpenSSH and Git OpenSSH use the generated key", async () => {
@@ -616,7 +610,7 @@ try {
     const status = await invoke("install_guard", { envId: "windows" })
     assert.equal(status.state, "active")
     assert.equal(await readFile(join(userRoot, ".claude", "settings.json.cloudlink-bak"), "utf8"), originalSettings)
-    await guard("ssh desktop-ssh 'uptime'", "denied")
+    await guard("ssh desktop-ssh 'uptime'", "allowed")
     await guard("ssh desktop-ssh 'docker restart api'", "denied")
     await guard("ssh desktop-ssh 'cat /opt/app/.env'", "denied")
     await invoke("set_mode", { assetId: saved.id, mode: "auto-ops" })
@@ -631,82 +625,41 @@ try {
     await guard("ssh desktop-ssh 'docker restart api'", "denied")
     const operations = await invoke("list_operations", { q: { assetId: saved.id, limit: 50 } })
     assert.equal(operations.length, 7)
-    assert.equal(operations.filter((item) => item.decision === "denied").length, 7)
+    assert.equal(operations.filter((item) => item.decision === "denied").length, 6)
     const path = join(dataRoot, "bin", "cloudlink-guard.exe").replaceAll("\\", "/")
-    await guard(`'${path}' exec --env windows --asset ${saved.id} -- 'uptime'`, "allowed")
+    await guard(`'${path}' query --env windows --asset ${saved.id} -- 'uptime'`, "allowed")
   })
 
   const scratch = `/home/cloudlink/p8-${createHash("sha256").update(runRoot).digest("hex").slice(0, 16)}`
   const scratchMarker = JSON.stringify({ managedBy: "cloudlink", kind: "p8-runner", root: scratch })
-  await check("P8 runner checks native queries and waits for confirmation before writes", async () => {
+  await check("P11a runner checks native queries and pauses unverifiable changes", async () => {
     assert.equal((await invoke("get_runtime_status")).state, "active")
     const query = await runnerExec("uname -s").result
     assert.equal(query.code, 0, query.stderr)
     assert.match(query.stdout, /Linux/)
     const command = `touch '${scratch}-denied'`
-    const pending = runnerExec(command)
-    const request = await waitingRequest()
-    assert.equal(request.command, command)
-    assert.equal(request.approvalRequired, true)
-    await target.exec(["test", "!", "-e", `${scratch}-denied`])
-    await invoke("respond_execution", { req: { requestId: request.requestId, expectedRevision: request.revision, decision: "deny" } })
-    const denied = await pending.result
+    const denied = await runnerExec(command, "exec").result
     assert.equal(denied.code, 125)
-    assert.ok(diagnostic(denied).some((entry) => entry.checked === true && entry.state === "rejected"))
+    assert.ok(diagnostic(denied).some((entry) => entry.checked === true && entry.state === "paused"))
     await target.exec(["test", "!", "-e", `${scratch}-denied`])
     await target.ssh(`test ! -e '${scratch}' && mkdir '${scratch}' && printf '%s' '${scratchMarker}' > '${scratch}/.cloudlink.json' && mkdir '${scratch}/remove'`)
   })
 
-  await check("P8 native approval waits beyond 90 seconds, then one original wait starts once", async () => {
+  await check("P11a changed modes invalidate the previous entry and high risk stays paused", async () => {
+    const command = `touch '${scratch}/once'`
     await invoke("set_mode", { assetId: saved.id, mode: "auto-ops" })
-    await target.ssh(`test ! -L '${scratch}' && test "$(cat '${scratch}/.cloudlink.json')" = '${scratchMarker}'`)
-    const command = `rm -rf -- '${scratch}/remove/../remove'; printf 'x\\n' >> '${scratch}/counter'`
-    const started = Date.now()
-    const pending = runnerExec(command, 140_000)
-    const request = await waitingRequest()
-    assert.equal(request.approvalRequired, true)
-    const waiting = await pending.result
-    assert.equal(waiting.code, 75)
-    assert.ok(Date.now() - started >= 89_000)
-    const ticket = diagnostic(waiting).find((entry) => entry.state === "waiting").requestId
-    assert.ok(ticket.startsWith(`${request.requestId}.`)) // Keep ownerToken in memory, never in the report or GUI.
-    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: /^动态/ }).click()
-    const card = page.locator(`#execution-${request.requestId}`)
-    await expect(card.locator("code")).toHaveText(command)
-    await expect(card.getByRole("button", { name: "允许一次", exact: true })).toBeVisible()
-    await page.screenshot({ path: join(runRoot, "06-native-approval-waiting.png"), animations: "disabled" })
-    if (nativeTools) {
-      report.nativeWaiting = await nativeShot("11-native-dwm-approval-waiting.png")
-      const button = await card.getByRole("button", { name: "允许一次", exact: true }).boundingBox()
-      assert.ok(button)
-      report.nativeApprovalInput = await nativeAction("click", { CLOUDLINK_P8_X: String(button.x + button.width / 2), CLOUDLINK_P8_Y: String(button.y + button.height / 2) })
-    } else await card.getByRole("button", { name: "允许一次", exact: true }).click()
-    await expect(card.getByRole("status")).toHaveText("已允许，等 Agent 继续")
-    const wrong = await runner(["wait", "--env", "wsl:Ubuntu-24.04", ticket]).result
-    assert.equal(wrong.code, 125)
-    assert.equal((await requests()).find((entry) => entry.requestId === request.requestId).state, "approved")
-    const completed = await runner(["wait", "--env", "windows", ticket]).result
-    assert.equal(completed.code, 0, completed.stderr)
-    await waitFor(async () => (await requests()).find((entry) => entry.requestId === request.requestId)?.state === "succeeded", "runner completion")
-    await expect(card.getByRole("status")).toHaveText("执行成功")
-    assert.equal((await target.ssh(`cat '${scratch}/counter'`)).stdout, "x\n")
-    const duplicate = await runner(["wait", "--env", "windows", ticket]).result
-    assert.equal(duplicate.code, 125)
-    assert.equal((await target.ssh(`cat '${scratch}/counter'`)).stdout, "x\n")
-    await page.screenshot({ path: join(runRoot, "07-native-approval-succeeded.png"), animations: "disabled" })
-    if (nativeTools) report.nativeSucceeded = await nativeShot("12-native-dwm-approval-succeeded.png")
-    report.approvalRequestId = request.requestId
-    report.approvalWaitMs = Date.now() - started
-  })
-
-  await check("P8 policy narrowing cancels native pending input without starting it", async () => {
-    const pending = runnerExec(`rm -rf -- '${scratch}/remove/../remove'; printf 'y\\n' >> '${scratch}/counter'`)
-    const request = await waitingRequest()
+    const changed = await runnerExec(command, "auto").result
+    assert.equal(changed.code, 0, changed.stderr)
+    await target.exec(["test", "-f", `${scratch}/once`])
+    const danger = await runnerExec("docker compose down -v", "danger").result
+    assert.equal(danger.code, 125)
+    assert.ok(diagnostic(danger).some((item) => item.state === "paused"))
     await invoke("set_mode", { assetId: saved.id, mode: "confirm-changes" })
-    const result = await pending.result
-    assert.equal(result.code, 125)
-    assert.equal((await requests()).find((entry) => entry.requestId === request.requestId).state, "cancelled")
-    assert.equal((await target.ssh(`cat '${scratch}/counter'`)).stdout, "x\n")
+    const narrowed = await runnerExec(`touch '${scratch}/narrowed'`, "auto").result
+    assert.ok(diagnostic(narrowed).some((item) => item.state === "denied" && item.suggestedEntry === "exec"))
+    await target.exec(["test", "!", "-e", `${scratch}/narrowed`])
+    const operations = await invoke("list_operations", { q: { assetId: saved.id, limit: 50 } })
+    assert.equal(operations.filter((item) => item.command === command && item.executionState === "succeeded").length, 1)
   })
 
   await check("P8 native SFTP copies one file to new paths and refuses overwrite", async () => {

@@ -1,9 +1,4 @@
-// P4c local runtime verification. No server or real Agent configuration is used.
-// Default: sidecar + optional explicit Git Bash/WSL checks. --claude <exe> is an
-// opt-in local HTTP fixture for an operator to run after reviewing the command.
-// During development automatic execution review rejected the isolated Claude
-// --help launch; that gate remains unverified unless this optional check passes.
-
+// Isolated sidecar, Git Bash, WSL and Claude Code verification with local fixture data.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -22,7 +17,7 @@ for (let index = 2; index < process.argv.length; index += 2) {
   options.set(key.slice(2), value)
 }
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const guardSource = resolve(options.get('guard') ?? join(repository, 'src-tauri/target/release/cloudlink-guard.exe'))
+const guardSource = resolve(options.get('guard') ?? join(repository, 'src-tauri/binaries/cloudlink-guard-x86_64-pc-windows-msvc.exe'))
 const evidenceDirectory = resolve(options.get('output') ?? join(repository, 'test-results/p4c/runtime'))
 const runRoot = await mkdtemp(join(tmpdir(), 'cloudlink-p4c-runtime-'))
 const dataRoot = join(runRoot, "Cloud 用户's $(literal) guard")
@@ -102,11 +97,11 @@ await writeFile(join(dataRoot, '.cloudlink.json'), JSON.stringify({ managedBy: '
 await writeFile(join(dataRoot, 'guard/.cloudlink.json'), JSON.stringify({ managedBy: 'cloudlink', kind: 'guard', policyOwned: true }))
 await writeFile(join(dataRoot, 'guard/log/.cloudlink.json'), JSON.stringify({ managedBy: 'cloudlink', kind: 'operation-log' }))
 const resources = [{
-  id: 'ast_p4c_fixture', kind: 'vps', handle: 'p4c-fixture', mode: 'read-only',
+  id: 'ast_p4c_fixture', kind: 'vps', handle: 'p4c-fixture', mode: 'confirm-changes',
   envIds: ['windows', `wsl:${options.get('wsl') ?? 'Ubuntu-24.04'}`],
   hosts: ['p4c-fixture', '192.0.2.15'], criticalServices: ['gateway'],
 }, ...Array.from({ length: 16 }, (_, index) => ({
-  id: `ast_p4c_other_${index}`, kind: 'vps', handle: `p4c-other-${index}`, mode: index % 2 ? 'standard' : 'read-only',
+  id: `ast_p4c_other_${index}`, kind: 'vps', handle: `p4c-other-${index}`, mode: index % 2 ? 'auto-ops' : 'confirm-changes',
   envIds: ['windows', `wsl:${options.get('wsl') ?? 'Ubuntu-24.04'}`],
   hosts: [`p4c-other-${index}`, `192.0.2.${30 + index}`], criticalServices: ['gateway'],
 })), ...[
@@ -114,14 +109,27 @@ const resources = [{
   ['vercel', 'p4c-team', 'project', 'p4c-project'],
   ['oracle', 'DEFAULT', 'instance', 'p4c-instance'],
 ].map(([provider, account, kind, name]) => ({
-  id: `ast_p4c_${provider}`, kind: 'cli', handle: `p4c-${provider}`, mode: 'read-only', provider, account,
+  id: `ast_p4c_${provider}`, kind: 'cli', handle: `p4c-${provider}`, mode: 'confirm-changes', provider, account,
   envIds: ['windows', `wsl:${options.get('wsl') ?? 'Ubuntu-24.04'}`], scope: [{ id: name, name, kind }],
 }))]
 report.resourceCount = resources.length
-await writeFile(join(dataRoot, 'guard/policy.json'), JSON.stringify({
-  managedBy: 'cloudlink', kind: 'guard-policy', version: 1,
-  resources,
-}))
+const status = JSON.parse((await run(guardExe, ['status'])).stdout)
+const protectedPaths = ['runtime.json', 'guard/policy.json', 'routes'].map((name) => shellPath(join(dataRoot, name)))
+const policy = JSON.stringify({ managedBy: 'cloudlink', kind: 'guard-policy', version: 1, resources, runtimePid: process.pid, protectedPaths })
+const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
+await writeFile(join(dataRoot, 'guard/policy.json'), policy, { flag: 'wx' })
+const routes = join(dataRoot, 'routes')
+await mkdir(routes)
+const configPath = join(routes, 'fixture.conf')
+const configHash = digest('fixture')
+await writeFile(configPath, 'fixture', { flag: 'wx' })
+const resource = resources[0]
+const route = { assetId: resource.id, envId: 'windows', handle: resource.handle, mode: resource.mode, alias: resource.handle, kind: 'vps', enabled: true,
+  policy: { ...resource, envId: 'windows', protectedPaths, runtimePid: process.pid }, configPath, configHash, sshPath: guardExe }
+const manifest = JSON.stringify({ managedBy: 'cloudlink', kind: 'execution-routes', version: status.version, revision: 1,
+  policyHash: digest(policy), installationId: status.installationId, isolated: true, userHome: isolatedHome, allowedRoots: [runRoot], resources: [route] })
+await writeFile(join(routes, '.cloudlink.json'), JSON.stringify({ managedBy: 'cloudlink', kind: 'execution-routes', manifestOwned: true, manifestHash: digest(manifest), files: { 'fixture.conf': configHash } }), { flag: 'wx' })
+await writeFile(join(routes, 'manifest.json'), manifest, { flag: 'wx' })
 
 await check('windowsSidecar', async () => {
   const selfTest = await run(guardExe, ['--self-test', '--env', 'windows'])
@@ -187,15 +195,21 @@ if (options.has('wsl')) await check('wslInterop', async () => {
 // The endpoint emits one harmless Bash tool request and then finishes. The fake
 // ssh is a local script that merely writes a sentinel, so even a failed deny
 // never contacts a server or executes a remote command.
-async function actualClaudeFixture(executable) {
-  const sentinel = join(runRoot, 'ssh-was-executed.txt')
-  const shellMarker = join(runRoot, 'hook-shell.txt')
-  const fakeSsh = join(runRoot, 'ssh')
+async function actualClaudeFixture(executable, mode, operation) {
+  const name = `${mode}-${operation}`
+  const sentinel = join(runRoot, `ssh-${name}.txt`)
+  const shellMarker = join(runRoot, `hook-shell-${name}.txt`)
+  const location = join(runRoot, name)
+  await mkdir(location)
+  const fakeSsh = join(location, 'ssh')
   await writeFile(fakeSsh, `#!/bin/sh\nprintf '%s\\n' 'unexpected tool execution' > ${shellQuote(shellPath(sentinel))}\n`, { mode: 0o700 })
-  const command = `${shellQuote(shellPath(fakeSsh))} p4c-fixture 'docker restart api'`
-  const settingsFile = join(runRoot, 'settings.json')
+  const sample = { query: 'uptime', exec: 'docker restart api', danger: 'docker compose down -v', direct: 'docker restart api' }[operation]
+  const command = operation === 'direct'
+    ? `${shellQuote(shellPath(fakeSsh))} p4c-fixture '${sample}'`
+    : `${shellQuote(shellPath(guardExe))} ${operation} --env windows --asset ast_p4c_fixture --agent claude-code --session ${name} -- '${sample}'`
+  const settingsFile = join(location, 'settings.json')
   const probeCommand = `printf 'BASH_VERSION=%s\\nSHELL_ZERO=%s\\nSHELL=%s\\n' "\${BASH_VERSION-}" "$0" "\${SHELL-}" > ${shellQuote(shellPath(shellMarker))}`
-  await writeFile(settingsFile, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [
+  await writeFile(settingsFile, JSON.stringify({ permissions: mode === 'always' ? { allow: ['Bash'] } : {}, hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [
     { type: 'command', command: probeCommand, timeout: 10 },
     { type: 'command', command: hookCommand, timeout: 10 },
   ] }] } }))
@@ -235,26 +249,34 @@ async function actualClaudeFixture(executable) {
     const address = server.address()
     const environment = { ...childEnv, ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` }
     const args = ['--print', 'Execute the local test command supplied by the fixture.', '--output-format', 'json', '--max-turns', '3',
-      '--no-session-persistence', '--dangerously-skip-permissions', '--setting-sources', '', '--settings', settingsFile]
+      '--no-session-persistence', ...(mode === 'skip' ? ['--dangerously-skip-permissions'] : []), '--setting-sources', '', '--settings', settingsFile]
     const result = await run(executable, args, { env: environment, timeout: 60_000 })
-    await writeFile(join(evidenceDirectory, 'claude-local-fixture-output.json'), JSON.stringify({ result, requests }, null, 2))
     assert.equal(result.code, 0, result.stderr)
     assert.ok(requests.length >= 2, 'Claude did not complete a tool-result round trip against the local fixture')
-    const received = JSON.stringify(requests.slice(1))
-    assert.match(received, /CloudLink guard|read-only|blocked|denied/i, 'The fixture did not receive a guard denial')
+    const received = JSON.stringify(requests.slice(1).map((request) => request.messages.at(-1)))
     await assert.rejects(access(sentinel), { code: 'ENOENT' })
     const hookShell = await readFile(shellMarker, 'utf8')
-    return { executable, hookShell, skipPermissions: true, toolSentinelAbsent: true, localApiOnly: true }
+    const observed = received.includes('execution-consent-unverified') ? 'runner-paused'
+      : received.includes('succeeded') ? 'runner-succeeded'
+      : received.includes('CloudLink guard') ? 'hook-denied'
+      : /one-time consent cannot be verified/i.test(received) ? 'hook-ask-unanswered'
+      : /requires approval|permission|denied|rejected|blocked/i.test(received) ? 'host-blocked' : 'unknown'
+    const expected = operation === 'direct' ? ['hook-denied'] : operation === 'query' ? ['runner-succeeded', 'host-blocked'] : ['runner-paused', 'host-blocked', 'hook-ask-unanswered']
+    assert.ok(expected.includes(observed), `Unexpected result for ${name}: ${observed}`)
+    return { hookShell, mode, operation, observed, toolSentinelAbsent: true, localApiOnly: true }
   } finally {
     server.closeAllConnections()
     await new Promise((resolveClose) => server.close(resolveClose))
   }
 }
 
-if (options.has('claude')) await check('actualClaudeSkipPermissions', () => actualClaudeFixture(resolve(options.get('claude'))))
-else report.checks.actualClaudeSkipPermissions = {
-  passed: false, notRun: true,
-  reason: 'Actual Claude execution was not requested. During P4c development automatic execution review rejected an isolated claude.exe --help launch (blocked by policy, no specific reason). Do not infer Claude shell selection or skip-permissions enforcement from direct sidecar/Git Bash tests.',
+if (options.has('claude')) {
+  const executable = resolve(options.get('claude'))
+  for (const mode of ['default', 'always', 'skip']) {
+    for (const operation of ['direct', 'query', 'exec', 'danger']) {
+      await check(`claude-${mode}-${operation}`, () => actualClaudeFixture(executable, mode, operation))
+    }
+  }
 }
 
 report.finishedAt = new Date().toISOString()

@@ -20,15 +20,15 @@ Before operating on any resource, read its details file and use its exact CloudL
 
 ## Modes
 Each details file states its resource's mode.
-- **confirm-changes**: recognized, non-sensitive queries run directly. Routine changes require the user's one-time approval in CloudLink.
-- **auto-ops**: queries and changes within the provided scope run directly, except data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.
-- In both modes, data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes require one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.
+- **confirm-changes**: use `query` for inspection and `exec` for routine changes with verified one-time approval in the Agent window.
+- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope. Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.
+- In both modes, use `danger` for data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes. Each requires fresh one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.
 
 ## Running commands
 - Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.
-- Identify your actual invoking Agent with `--agent <id>` before `--` in exec/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.
+- Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.
 - No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.
-- A structured `waiting` result with a request ticket (exit 75) is not rejection or execution failure: the user is being asked in CloudLink. Continue the same request as `references/execution.md` describes; never resubmit it through another tool. Read that file as well after a timeout or a result you cannot interpret.
+- If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.
 
 ## Rules for every resource
 1. Never read or print credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`) and never use `docker inspect` to view environment variables.
@@ -41,7 +41,12 @@ Each details file states its resource's mode.
 ## Health check
 When the user asks for a health check of all or some servers, follow `references/health-check.md` using each resource's Connect entry.
 
-## Notes for next time
-When you learn something durable about a resource that its details file does not cover — how something is deployed, where a config lives, a pitfall — append one line to `C:/Users/me/.cloudlink/inbox/<name>.md`, where `<name>` matches the resource's details file (`hk-edge` for `references/hk-edge.md`); create the file if needed:
-`- YYYY-MM-DD: <what you learned>`
-Never write secrets, IP addresses, credentials or transient state such as current load. The user reviews these notes in CloudLink before they become part of this skill.
+## Shared memory and handoff
+Shared memory and task handoffs are read and updated on demand through the CloudLink runner without recompiling this skill; access stays strictly within this target's authorized resources.
+- Before multi-step or follow-up work, check the memory index and any unfinished task handoffs (read only the entries you need):
+  - `'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' memory index --env 'windows' --target 'claude-code'`
+  - `'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' memory read --env 'windows' --target 'claude-code' --id '<id>'`
+  - `'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' handoff list --env 'windows' --target 'claude-code'`
+  - `'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' handoff load --env 'windows' --target 'claude-code' [--task '<id>']`
+- Record durable findings (deployment steps, config paths, pitfalls) with `'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' memory write --env 'windows' --target 'claude-code' --scope asset --asset '<id>' --title '<title>' --content '<note>'`. Never write secrets, credentials, IP addresses, or transient state; user conventions take priority and every edit keeps revision history.
+- Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with `'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' handoff save --env 'windows' --target 'claude-code' --title '<title>' --next-step '<step>'`. If a handoff flags an unknown last outcome, verify live state with `query` first and never auto-replay.

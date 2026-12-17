@@ -4,7 +4,7 @@ CloudLink bundles material from the following third-party projects. Rust crates 
 
 ## gitleaks — secret detection rules
 
-- Used in: `src-tauri/src/compile/rules/gitleaks.json` (converted from `config/gitleaks.toml` to JSON for the Rust regex engine; path-only rules dropped)
+- Used in: `src-tauri/crates/cloudlink-core/src/compile/rules/gitleaks.json` (converted from `config/gitleaks.toml` to JSON for the Rust regex engine; path-only rules dropped)
 - Source: https://github.com/gitleaks/gitleaks/blob/5f6ec56cfa6f8c67648d863582c7ae2f206d5c1c/config/gitleaks.toml
 - License: MIT
 

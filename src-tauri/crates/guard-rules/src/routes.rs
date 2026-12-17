@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::{protocol, runtime};
+use crate::runtime;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "execution-route-invalid")
@@ -46,7 +46,7 @@ fn tree_safe(directory: &Path, remaining: &mut usize) -> io::Result<()> {
 pub fn load(root: &Path) -> io::Result<Value> {
     runtime::read_owned_json(&root.join(".cloudlink.json"), "data", runtime::MAX_RUNTIME)?;
     let directory = root.join("routes");
-    runtime::read_owned_json(
+    let receipt = runtime::read_owned_json(
         &directory.join(".cloudlink.json"),
         "execution-routes",
         runtime::MAX_MANIFEST,
@@ -57,20 +57,27 @@ pub fn load(root: &Path) -> io::Result<Value> {
         "execution-routes",
         runtime::MAX_MANIFEST,
     )?;
-    if manifest["version"].as_u64() != Some(protocol::VERSION)
+    if receipt["manifestHash"] != runtime::digest(&serde_json::to_vec(&manifest).map_err(|_| invalid())?)
+        || manifest["version"].as_u64() != Some(runtime::VERSION)
         || manifest["installationId"].as_str() != Some(&runtime::installation_id(root)?)
-        || manifest["revision"].as_u64().is_none()
+        || manifest["revision"].as_u64().is_none_or(|revision| revision == 0)
         || manifest["isolated"].as_bool().is_none()
     {
         return Err(invalid());
     }
-    if let Some(expected) = manifest["policyHash"].as_str() {
-        runtime::read_owned_json(&root.join("guard/.cloudlink.json"), "guard", runtime::MAX_RUNTIME)?;
-        let bytes =
-            runtime::bounded_file(&root.join("guard/policy.json"), runtime::MAX_MANIFEST)?.ok_or_else(invalid)?;
-        let policy: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if runtime::digest(&serde_json::to_vec(&policy).map_err(|_| invalid())?) != expected {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "execution-routes-stale"));
+    let guard = runtime::read_owned_json(&root.join("guard/.cloudlink.json"), "guard", runtime::MAX_RUNTIME)?;
+    let policy = runtime::read_owned_json(&root.join("guard/policy.json"), "guard-policy", runtime::MAX_MANIFEST)?;
+    if guard["policyOwned"] != true || receipt["manifestOwned"] != true || !crate::policy_valid(&policy) {
+        return Err(invalid());
+    }
+    let hash = runtime::digest(&serde_json::to_vec(&policy).map_err(|_| invalid())?);
+    if manifest["policyHash"] != hash {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "execution-routes-stale"));
+    }
+    let mut policies = std::collections::BTreeMap::new();
+    for resource in policy["resources"].as_array().ok_or_else(invalid)? {
+        if policies.insert(text(resource, "id", 128)?, resource).is_some() {
+            return Err(invalid());
         }
     }
     let home = PathBuf::from(text(&manifest, "userHome", 4096)?);
@@ -96,10 +103,14 @@ pub fn load(root: &Path) -> io::Result<Value> {
         .filter(|items| items.len() <= 2000)
         .ok_or_else(invalid)?;
     let mut identities = std::collections::BTreeSet::new();
+    // Each environment shares one private SSH configuration across its aliases.
+    // Validate each distinct file once per load and never cache across launches.
+    let directory_path = fs::canonicalize(&directory)?;
+    let mut configs = std::collections::BTreeMap::new();
     for route in resources {
         let id = text(route, "assetId", 128)?;
         let env = text(route, "envId", 256)?;
-        if !identities.insert((id, env))
+        if !identities.insert((id.clone(), env.clone()))
             || route["enabled"].as_bool().is_none()
             || !matches!(route["kind"].as_str(), Some("vps" | "cli"))
             || !matches!(route["mode"].as_str(), Some("confirm-changes" | "auto-ops"))
@@ -109,23 +120,47 @@ pub fn load(root: &Path) -> io::Result<Value> {
         if route["enabled"] != true {
             continue;
         }
-        let policy = serde_json::json!({"version":1,"resources":[route["policy"].clone()]});
-        if !crate::policy_valid(&policy) {
+        let resource = policies.get(&id).ok_or_else(invalid)?;
+        let mut projected = route["policy"].clone();
+        if projected["envId"] != env
+            || !resource["envIds"]
+                .as_array()
+                .is_some_and(|envs| envs.iter().any(|value| value == &env))
+            || projected["runtimePid"] != policy["runtimePid"]
+            || !projected["protectedPaths"].as_array().is_some_and(|paths| {
+                paths.len() == 3 && paths.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            })
+            || ["kind", "handle", "mode", "provider", "github", "account"]
+                .iter()
+                .any(|key| route[*key] != resource[*key])
+        {
+            return Err(invalid());
+        }
+        for key in ["envId", "runtimePid", "protectedPaths"] {
+            projected.as_object_mut().ok_or_else(invalid)?.remove(key);
+        }
+        if &projected != *resource {
             return Err(invalid());
         }
         if route["kind"] == "vps" {
             text(route, "sshPath", 4096)?;
             let alias = text(route, "alias", 256)?;
-            if alias.starts_with('-') || alias.chars().any(char::is_whitespace) {
+            if alias != resource["handle"] || alias.starts_with('-') || alias.chars().any(char::is_whitespace) {
                 return Err(invalid());
             }
             let config = local_path(route, &text(route, "configPath", 4096)?)?;
-            let bytes = runtime::bounded_file(&config, runtime::MAX_MANIFEST)?.ok_or_else(invalid)?;
-            if !fs::canonicalize(&config)?.starts_with(fs::canonicalize(&directory)?)
-                || route["configHash"]
-                    .as_str()
-                    .is_none_or(|hash| runtime::digest(&bytes) != hash)
-            {
+            let file = config.file_name().and_then(|name| name.to_str()).ok_or_else(invalid)?;
+            if receipt["files"][file] != route["configHash"] {
+                return Err(invalid());
+            }
+            if !configs.contains_key(&config) {
+                let bytes = runtime::bounded_file(&config, runtime::MAX_MANIFEST)?.ok_or_else(invalid)?;
+                if fs::canonicalize(&config)?.parent() != Some(directory_path.as_path()) {
+                    return Err(invalid());
+                }
+                configs.insert(config.clone(), runtime::digest(&bytes));
+            }
+            if route["configHash"].as_str() != configs.get(&config).map(String::as_str) {
                 return Err(invalid());
             }
         } else {
@@ -327,24 +362,41 @@ mod tests {
         let files: serde_json::Map<String, Value> = (0..250)
             .map(|index| (format!("ssh-{index:04}.conf"), Value::String("a".repeat(64))))
             .collect();
-        let receipt =
-            serde_json::to_vec(&json!({"managedBy":"cloudlink","kind":"execution-routes","files":files})).unwrap();
-        assert!(receipt.len() as u64 > runtime::MAX_RUNTIME);
-        fs::write(directory.join(".cloudlink.json"), receipt).unwrap();
+        let guard = root.join("guard");
+        fs::create_dir(&guard).unwrap();
+        fs::write(
+            guard.join(".cloudlink.json"),
+            br#"{"managedBy":"cloudlink","kind":"guard","policyOwned":true}"#,
+        )
+        .unwrap();
+        let policy =
+            serde_json::to_vec(&json!({"managedBy":"cloudlink","kind":"guard-policy","version":1,"resources":[]}))
+                .unwrap();
+        fs::write(guard.join("policy.json"), &policy).unwrap();
         let manifest = json!({
-            "managedBy":"cloudlink", "kind":"execution-routes", "version":protocol::VERSION,
+            "policyHash":runtime::digest(&policy),
+            "managedBy":"cloudlink", "kind":"execution-routes", "version":runtime::VERSION,
             "installationId":runtime::installation_id(&root).unwrap(), "revision":1,
             "isolated":true, "userHome":root, "allowedRoots":[root], "resources":[],
         });
+        let receipt = serde_json::to_vec(
+            &json!({"managedBy":"cloudlink","kind":"execution-routes","manifestOwned":true,"manifestHash":runtime::digest(&serde_json::to_vec(&manifest).unwrap()),"files":files}),
+        )
+        .unwrap();
+        assert!(receipt.len() as u64 > runtime::MAX_RUNTIME);
+        fs::write(directory.join(".cloudlink.json"), receipt).unwrap();
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(load(&root).is_ok());
         for (path, kind) in [
+            (guard.join(".cloudlink.json"), "guard"),
             (root.join(".cloudlink.json"), "data"),
             (directory.join(".cloudlink.json"), "execution-routes"),
         ] {
             runtime::read_owned_json(&path, kind, runtime::MAX_MANIFEST).unwrap();
         }
         for path in [
+            guard.join("policy.json"),
+            guard.join(".cloudlink.json"),
             directory.join("manifest.json"),
             directory.join(".cloudlink.json"),
             root.join(".cloudlink.json"),
@@ -354,6 +406,7 @@ mod tests {
             assert!(metadata.is_file() && !runtime::is_link(&metadata));
             fs::remove_file(path).unwrap();
         }
+        fs::remove_dir(guard).unwrap();
         fs::remove_dir(directory).unwrap();
         fs::remove_dir(root).unwrap();
     }

@@ -49,6 +49,8 @@
 
 ---
 
+> This guide and its screenshots describe **v0.6.0**. Builds from the current source check local policy even after the desktop exits. The runner pauses changes that require confirmation when the agent cannot verify one-time consent. See [Execution and guardrails](docs/architecture.md#执行通道与护栏).
+
 ## Why CloudLink?
 
 Working with multiple AI Agents against real VPS hosts and cloud accounts usually runs into the same friction:

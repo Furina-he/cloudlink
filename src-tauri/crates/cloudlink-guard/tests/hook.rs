@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use guard_rules::runtime;
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -33,17 +34,12 @@ impl Fixture {
         .unwrap();
         fs::write(
             root.join("guard/.cloudlink.json"),
-            b"{\"managedBy\":\"cloudlink\",\"kind\":\"guard\"}",
+            b"{\"managedBy\":\"cloudlink\",\"kind\":\"guard\",\"policyOwned\":true}",
         )
         .unwrap();
         let runtime = guard_rules::runtime::RuntimeOwner::start(&root, "hook-test").unwrap();
-        runtime
-            .publish(
-                "active",
-                Some("127.0.0.1:40000"),
-                Some(&guard_rules::runtime::nonce().unwrap()),
-            )
-            .unwrap();
+        runtime.publish("active").unwrap();
+        fs::create_dir(root.join("routes")).unwrap();
         let fixture = Self {
             root,
             exe,
@@ -53,8 +49,29 @@ impl Fixture {
         fixture
     }
 
-    fn policy(&self, value: Value) {
-        fs::write(self.root.join("guard/policy.json"), serde_json::to_vec(&value).unwrap()).unwrap();
+    fn policy(&self, mut value: Value) {
+        if value.is_object() {
+            value["managedBy"] = "cloudlink".into();
+            value["kind"] = "guard-policy".into();
+            value["runtimePid"] = std::process::id().into();
+        }
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(self.root.join("guard/policy.json"), &bytes).unwrap();
+        if !guard_rules::policy_valid(&value) {
+            return;
+        }
+        let dir = self.root.join("routes");
+        let config = dir.join("fixture.conf");
+        let hash = runtime::digest(b"fixture");
+        fs::write(&config, b"fixture").unwrap();
+        let mut policy = value["resources"][0].clone();
+        policy["envId"] = "windows".into();
+        policy["protectedPaths"] = json!(["runtime.json", "policy.json", "routes"]);
+        policy["runtimePid"] = value["runtimePid"].clone();
+        let route = json!({"policy":policy,"enabled":true,"kind":"vps","assetId":"ast-test","envId":"windows","mode":policy["mode"],"handle":"test-vps","alias":"test-vps","sshPath":self.exe,"configPath":config,"configHash":hash});
+        let manifest = json!({"managedBy":"cloudlink","kind":"execution-routes","version":runtime::VERSION,"installationId":runtime::installation_id(&self.root).unwrap(),"revision":1,"isolated":true,"userHome":self.root,"allowedRoots":[self.root],"policyHash":runtime::digest(&bytes),"resources":[route]});
+        fs::write(dir.join(".cloudlink.json"),serde_json::to_vec(&json!({"managedBy":"cloudlink","kind":"execution-routes","manifestOwned":true,"manifestHash":runtime::digest(&serde_json::to_vec(&manifest).unwrap()),"files":{"fixture.conf":hash}})).unwrap()).unwrap();
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     }
 
     fn run(&self, input: &[u8], args: &[&str]) -> Output {
@@ -131,16 +148,32 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn stopped_hooks_do_not_check_but_a_damaged_record_never_means_exit() {
+fn stopped_hooks_still_check_and_a_damaged_record_never_means_exit() {
     let mut fixture = Fixture::new();
-    fixture.policy(Value::Null);
     fixture.runtime.take();
-    let record = json!({"managedBy":"cloudlink","kind":"runtime","version":1,
+    let record = json!({"managedBy":"cloudlink","kind":"runtime","version":runtime::VERSION,
         "installationId":guard_rules::runtime::installation_id(&fixture.root).unwrap(),
         "epoch":"dead","pid":u32::MAX,"processCreated":"0","state":"stopped"});
     fs::write(fixture.root.join("runtime.json"), serde_json::to_vec(&record).unwrap()).unwrap();
-    assert!(fixture.bash("ssh test-vps reboot").stdout.is_empty());
-    assert!(fixture.records().is_empty());
+    assert!(fixture.bash("ssh test-vps uptime").stdout.is_empty());
+    assert!(!fixture.bash("ssh test-vps reboot").stdout.is_empty());
+    for (entry, command, state) in [
+        ("query", "cat .env", "denied"),
+        ("auto", "reboot", "denied"),
+        ("exec", "docker restart api", "paused"),
+        ("danger", "reboot", "paused"),
+    ] {
+        let output = fixture.run(b"", &[entry, "--env", "windows", "--asset", "ast-test", "--", command]);
+        assert_eq!(output.status.code(), Some(125));
+        let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(result["state"], state, "{result}");
+        assert_eq!(result["checked"], true);
+    }
+    let retired = fixture.run(
+        b"",
+        &["wait", "--env", "windows", &format!("req_old.{}", "f".repeat(64))],
+    );
+    assert_eq!(retired.status.code(), Some(125));
     fs::write(fixture.root.join("runtime.json"), b"{").unwrap();
     let output = fixture.bash("ssh test-vps uptime");
     let deny: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -151,14 +184,13 @@ fn stopped_hooks_do_not_check_but_a_damaged_record_never_means_exit() {
 fn direct_calls_use_the_channel_and_an_owned_runner_is_not_rechecked() {
     let fixture = Fixture::new();
     fixture.policy(json!({"version":1,"resources":[{"id":"ast-test","kind":"vps","handle":"test-vps","mode":"auto-ops","envIds":["windows"],"hosts":[],"criticalServices":[]}]}));
-    let output = fixture.bash("ssh test-vps uptime");
-    let deny: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(
-        deny["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains("execution channel")
+    assert!(!fixture.bash("ssh test-vps reboot").stdout.is_empty());
+    let change = format!(
+        "'{}' danger --env windows --asset ast-test -- 'reboot'",
+        fixture.exe.to_string_lossy().replace('\\', "/")
     );
+    let ask: Value = serde_json::from_slice(&fixture.bash(&change).stdout).unwrap();
+    assert_eq!(ask["hookSpecificOutput"]["permissionDecision"], "ask");
     let command = format!(
         "'{}' exec --env windows --asset ast-test -- 'cat .env'",
         fixture.exe.to_string_lossy().replace('\\', "/")
@@ -198,16 +230,13 @@ fn denied_json_is_a_real_hook_response_and_operation_is_redacted() {
 }
 
 #[test]
-fn nonproduction_direct_queries_use_the_runner_and_keep_the_actual_hook_caller() {
+fn direct_queries_defer_to_the_host_and_keep_the_actual_hook_caller() {
     let fixture = Fixture::new();
     let output = fixture.bash("ssh test-vps uptime");
-    assert!(output.status.success() && !output.stdout.is_empty() && output.stderr.is_empty());
-    let deny: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(output.status.success() && output.stdout.is_empty() && output.stderr.is_empty());
     let records = fixture.records();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["decision"], "denied");
-    assert_eq!(records[0]["reasonId"], "execution-channel");
+    assert_eq!(records[0]["decision"], "allowed");
     assert_eq!(records[0]["source"], "hook");
     assert_eq!(records[0]["caller"], json!({"agent":"claude-code","provenance":"hook"}));
     assert_eq!(records[0]["sessionId"], "fixture-session");

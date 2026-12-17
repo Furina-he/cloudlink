@@ -1,5 +1,5 @@
 // Mock 的总 Skill 渲染（PRD 5.2、5.3、5.6）。只为界面提供接近真实的内容，真正的渲染在 Rust 编译器
-import type { Asset, CliAsset, EnvId, ServerAsset, Settings, SkillConfig } from "@/bindings"
+import type { Asset, CliAsset, EnvId, Project, ProjectLinkRole, ServerAsset, Settings, SkillConfig } from "@/bindings"
 import { relationLines } from "./relations"
 import { handleOf, isCli, isServer } from "@/stores/assets"
 
@@ -14,7 +14,7 @@ const HEALTH_CHECK = `# Health check
 
 Check the servers the user asked about; if none were named, check every server in the overview table. Read each server's details first and use its Connect entry for one remote command, then report one table: server, status (OK / attention / unreachable), findings. Do not fix anything; list suggested actions separately and wait for the user.
 
-For every server, pass each quoted remote command below after \`--\` in its absolute CloudLink runner Connect entry. Do not replace that entry with direct SSH, in either mode. Keep the stable resource ID and use the PowerShell variant when applicable. A waiting ticket is continued with \`wait\`, never by retrying the check through direct SSH.
+For every server, pass each quoted remote command below after \`--\` in its absolute CloudLink runner Connect entry. Do not replace that entry with direct SSH, in either mode. Keep the stable resource ID and use the PowerShell variant when applicable. Use \`query\` for these checks.
 
     ssh <alias> 'uptime; nproc; free -m; df -hP -x tmpfs -x devtmpfs -x overlay -x squashfs; docker ps -a --format "{{.Names}}\\t{{.Status}}"; systemctl --failed --no-legend --plain; journalctl -p err --since "24 hours ago" --no-pager | tail -n 30'
 
@@ -172,7 +172,7 @@ const yamlString = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\
  * description（F-201 AC2）：超过 1024 字符时依次去掉站点名、缩短用途、只列前若干台并注明其余数量。
  * 只写「有什么、管什么」，不写档位：档位随时会切，而 description 在会话开始时就加载了
  */
-export function description(assets: Asset[]): { text: string; rawChars: number } {
+export function description(assets: Asset[], projects: { name: string }[] = []): { text: string; rawChars: number } {
   const item = (a: Asset, withRole: boolean, short: boolean) => {
     const r = (withRole ? role(a) : a.summary.trim()) || standIn(a, withRole)
     const text = short && r.length > 40 ? `${r.slice(0, 39)}…` : r
@@ -191,17 +191,25 @@ export function description(assets: Asset[]): { text: string; rawChars: number }
   const topicWords = ["deployments", "logs", ...(servers ? ["Docker containers"] : []), ...(hasCloud ? ["DNS"] : [])].join(", ")
   const topics = servers ? `${topicWords}, configuration, troubleshooting, or a health check of the servers` : `${topicWords}, configuration or troubleshooting`
   const wrap = (list: string) => `The user's ${subject} and how to operate them — ${list}. Use for any task on these ${targets}: ${topics}.`
-  const full = wrap(assets.map((a) => item(a, true, false)).join(", "))
-  if (full.length <= 1024) return { text: full, rawChars: full.length }
+  const projectNames = projects.map((p) => oneLine(p.name)).filter(Boolean)
+  const projectSuffix = projectNames.length
+    ? `; projects: ${projectNames.length <= 3 ? projectNames.join(", ") : `${projectNames.slice(0, 3).join(", ")} +${projectNames.length - 3} more`}`
+    : ""
+  const baseFull = wrap(assets.map((a) => item(a, true, false)).join(", "))
+  if (projectSuffix) {
+    const withPrj = wrap(`${assets.map((a) => item(a, true, false)).join(", ")}${projectSuffix}`)
+    if (withPrj.length <= 1024) return { text: withPrj, rawChars: withPrj.length }
+  }
+  if (baseFull.length <= 1024) return { text: baseFull, rawChars: baseFull.length }
   for (const [withRole, short] of [[false, false], [false, true]] as const) {
     const t = wrap(assets.map((a) => item(a, withRole, short)).join(", "))
-    if (t.length <= 1024) return { text: t, rawChars: full.length }
+    if (t.length <= 1024) return { text: t, rawChars: baseFull.length }
   }
   for (let n = assets.length - 1; n > 0; n--) {
     const t = wrap(`${assets.slice(0, n).map((a) => item(a, false, true)).join(", ")} and ${assets.length - n} more`)
-    if (t.length <= 1024) return { text: t, rawChars: full.length }
+    if (t.length <= 1024) return { text: t, rawChars: baseFull.length }
   }
-  return { text: wrap(`${assets.length} resources`), rawChars: full.length }
+  return { text: wrap(`${assets.length} resources`), rawChars: baseFull.length }
 }
 
 const SCOPE_WORD = { zone: "DNS zone", worker: "Worker", pages: "Pages project", project: "Project", instance: "Compute instance", repo: "Repository" } as const
@@ -226,8 +234,8 @@ function renderCliDetails(a: CliAsset, aliasById: (id: string) => string | undef
     `> Mode: ${a.agent.mode}`,
     "",
     "## Connect",
-    "Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:",
-    ...entryLines(settings, envId, "exec", a.id, "-- <command arguments>"),
+    "Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:",
+    ...entryLines(settings, envId, "query", a.id, "-- <command arguments>"),
     ...(a.cliProvider === "github"
       ? [`- Host: ${code(github?.host ?? "github.com")}`, `- Owner: ${github?.owner ? code(github.owner.login) : "not verified; preserve the historical selection"}`, `- Effective \`gh\` login in this environment: ${snapshot?.identity ? code(snapshot.identity.login) : "not verified"}`, `- Snapshot: ${snapshot?.status ?? "not verified"}. The owner is not the login identity; never switch accounts to expand access. A \`gh\` login does not identify SSH Git or custom Git credential helpers.`]
       : account ? [`- Account: ${account}`, `- ${ACCOUNT_FLAG[a.cliProvider](account)}`] : []),
@@ -249,7 +257,7 @@ function renderCliDetails(a: CliAsset, aliasById: (id: string) => string | undef
           "",
           "Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch cannot be approved. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.",
           "For the specifically checked high-risk Git operations, use `--tool git` and explicit Git arguments/branch; the runner verifies the actual push remote and repository. This is not an arbitrary local-program runner:",
-          ...entryLines(settings, envId, "exec", a.id, "--tool git -- <git arguments>"),
+          ...entryLines(settings, envId, "danger", a.id, "--tool git -- <git arguments>"),
         ]
       : a.cloudScope?.mode === "auto"
         ? [
@@ -309,8 +317,8 @@ export function renderDetails(a: ServerAsset, settings: Settings, envId: EnvId):
     `> Mode: ${a.agent.mode}${snapshot}`,
     "",
     "## Connect",
-    "Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:",
-    ...entryLines(settings, envId, "exec", a.id, "-- '<command>'"),
+    "Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:",
+    ...entryLines(settings, envId, "query", a.id, "-- '<command>'"),
     ...(system.length ? [`- System: ${system.join(" | ")}`] : []),
     ...(a.summary.trim() ? [`- Role: ${role(a)}`] : []),
     ...(a.export.resolvedConnection && resolved ? [`- Resolved: HostName ${resolved.hostname}, User ${resolved.user}, Port ${resolved.port}`] : []),
@@ -353,43 +361,127 @@ export interface RenderedSkill {
   detailPath: Map<string, string>
 }
 
-/** 等待审批、超时和结果不明时怎么办（references/execution.md）；SKILL.md 正文只留一句指向它 */
+/** 分级入口、单次许可与结果核对（references/execution.md）；SKILL.md 正文只留一句指向它 */
 function renderExecution(settings: Settings, envId: EnvId): string {
   return [
-    "# Waiting, timeouts and unknown results",
+    "# Choosing an entry and checking results",
     "",
-    "Every Connect entry in the details files calls the CloudLink runner. This file covers what follows a call: a request waiting for the user's approval, a timeout, or a result you cannot interpret.",
+    "Keep the quoted runner, environment and asset ID from Connect. Change only the entry and the requested arguments.",
+    "- `query` accepts recognized read-only commands in either mode.",
+    "- `auto` runs ordinary changes only in auto-ops. Use `exec` for ordinary changes in confirm-changes.",
+    "- `danger` requires fresh one-time approval for each high-risk change in either mode. Show the target, action and impact first.",
+    "- If the runner rejects a wrong entry, review `suggestedEntry` and the scope before proceeding. Never switch modes to bypass a check.",
     "",
-    "## Waiting for approval",
-    "`exec` waits up to about 90 seconds for approval. A structured `waiting` result with a request ticket (exit 75) is not rejection or execution failure. Keep the original ticket private and continue the same request; never resubmit through another tool:",
-    ...entryLines(settings, envId, "wait", undefined, "'<requestId.ownerToken>'"),
-    "- Do not add source/session options to `wait`: it retains the original request's source.",
-    "- Approval expires 5 minutes after request creation. Only the original inline caller or `wait` consumes it, at most once.",
-    "- “Approved” is not “executed”; expired/cancelled requests do not run. `wait` can return waiting again.",
-    "- Restarting CloudLink never approves or resumes an old request.",
+    "## One-time approval",
+    "- The host must verify the user's choice for this exact action. Permanent permissions, skipped prompts and model-supplied tokens cannot authorize it.",
+    "- Approval expires after 5 minutes and permits at most one start. A changed account, target, input or policy invalidates it.",
+    "- A `paused` result means the change did not start. Explain why, keep authorized queries available and never resubmit it through another tool.",
+    "- Cancellation and rejection leave the change unstarted. Restarting CloudLink never approves or resumes an old request.",
     "",
     "## Timeouts and unknown results",
     "- A timeout may leave remote work running; inspect rather than retry. Never replay unknown results.",
     "- Output streams are bounded and not saved by default.",
     "",
     "## When the runner refuses",
-    "While CloudLink is starting or updating, or when its state is unreadable or it cannot be reached, the runner refuses instead of running the command. Report this to the user; it is not a reason to use another route. Inspect the runtime with the same quoted runner followed by `status` (no other arguments):",
+    "The runner verifies local policy and routes even after the desktop exits. If checks are unavailable, report the issue and inspect the same runner with `status`:",
     ...entryLines(settings, envId, "status"),
   ].join("\n")
 }
 
+const PROJECT_ROLE_WORD: Record<ProjectLinkRole, string> = {
+  "source-repo": "source",
+  deployment: "deployment",
+  domain: "domain",
+  runtime: "runtime",
+  "release-source": "release source",
+  dependency: "dependency",
+}
+
+function isScopeAuthorizedForSkill(cli: CliAsset, scopeItemId: string): boolean {
+  const item = cli.cli.scope.find((x) => x.id === scopeItemId)
+  if (!item) return false
+  if (cli.cliProvider === "github") {
+    const gh = cli.github
+    if (gh?.mode === "auto" && !gh.migrationPending) return !gh.excludedRepoIds.includes(item.id)
+    return item.selected
+  }
+  if (cli.cloudScope?.mode === "auto") return !cli.cloudScope.excludedIds.includes(item.id)
+  return item.selected
+}
+
+/** 项目只向本机 Skill 输出已确认、已核实且已列入当前资源的摘要，绝不写入工作区路径或源码 */
+function visibleProjectsForSkill(assets: Asset[], projects: Project[]): { name: string; line: string }[] {
+  const byId = new Map(assets.map((a) => [a.id, a]))
+  const out: { name: string; line: string }[] = []
+  for (const p of projects) {
+    const parts: string[] = []
+    for (const l of p.links) {
+      if (l.status !== "confirmed" || l.verification !== "valid") continue
+      const asset = byId.get(l.assetId)
+      if (!asset) continue
+      if (l.scopeItemId) {
+        if (asset.type !== "cli" || !isScopeAuthorizedForSkill(asset, l.scopeItemId)) continue
+      }
+      const target = l.domain
+        ? code(l.domain)
+        : l.scopeItemName
+          ? l.subpath
+            ? `${code(l.scopeItemName)} (${code(l.subpath)})`
+            : code(l.scopeItemName)
+          : overviewLabel(asset)
+      const assetSuffix = l.domain || l.scopeItemName ? ` on ${overviewLabel(asset)}` : ""
+      parts.push(`${PROJECT_ROLE_WORD[l.role]}: ${target}${assetSuffix}`)
+    }
+    if (parts.length === 0) continue
+    const title = oneLine(p.name)
+    const summary = oneLine(p.summary)
+    out.push({
+      name: title,
+      line: summary ? `**${title}** (${summary}) — ${parts.join("; ")}` : `**${title}** — ${parts.join("; ")}`,
+    })
+  }
+  return out
+}
+
 /** 总 Skill（5.2）：SKILL.md 排第一，然后是每项资源的详情和两份固定的参考文件。一项都没列入时没有文件 */
-export function renderSkill(envId: EnvId, assets: Asset[], config: SkillConfig, settings: Settings): RenderedSkill {
+export function renderSkill(
+  envId: EnvId,
+  assets: Asset[],
+  config: SkillConfig,
+  settings: Settings,
+  projects: Project[] = [],
+  agentKey = "claude-code"
+): RenderedSkill {
   const relationships = relationLines(assets, config)
+  const visibleProjects = visibleProjectsForSkill(assets, projects)
   const names = detailNames(assets)
   const detailPath = new Map([...names].map(([id, n]) => [id, `references/${n}.md`]))
   if (assets.length === 0) return { files: [], descriptionChars: 0, rawDescriptionChars: 0, bodyLines: 0, detailPath }
-  const desc = description(assets)
+  const desc = description(assets, visibleProjects)
   const snapshot = settings.writeSnapshotTime ? ` | Snapshot: ${new Date().toISOString().slice(0, 10)}` : ""
   const rules = [...BUILTIN_RULES, ...config.conventions.map((c) => c.text)]
   const servers = assets.filter(isServer)
   const clis = assets.filter(isCli)
-  const exampleName = names.get((servers[0] ?? assets[0]).id)
+  const quoteArg = (s: string) => `'${s.replaceAll("'", "'\\''")}'`
+  const targetArg = `--target ${quoteArg(agentKey)}`
+  const memoryIndex = runnerCommand(settings, envId, "memory index", undefined, targetArg)
+  const memoryRead = runnerCommand(settings, envId, "memory read", undefined, `${targetArg} --id '<id>'`)
+  const memoryWrite = runnerCommand(
+    settings,
+    envId,
+    "memory write",
+    undefined,
+    `${targetArg} --scope asset --asset '<id>' --title '<title>' --content '<note>'`
+  )
+  const handoffList = runnerCommand(settings, envId, "handoff list", undefined, targetArg)
+  const handoffLoad = runnerCommand(settings, envId, "handoff load", undefined, `${targetArg} [--task '<id>']`)
+  const handoffSave = runnerCommand(
+    settings,
+    envId,
+    "handoff save",
+    undefined,
+    `${targetArg} --title '<title>' --next-step '<step>'`
+  )
   const body = [
     `# ${servers.length && clis.length ? "Servers and cloud platforms" : clis.length ? "Cloud platforms" : "Servers"}`,
     "",
@@ -416,18 +508,26 @@ export function renderSkill(envId: EnvId, assets: Asset[], config: SkillConfig, 
         ]
       : []),
     ...(relationships.length ? ["", "## How they fit together", ...relationships.map((r) => `- ${r}`)] : []),
+    ...(visibleProjects.length
+      ? [
+          "",
+          "## Projects",
+          "Project associations provide confirmed cross-resource context only; they never add credentials, local workspace paths, or extra authorization.",
+          ...visibleProjects.map((p) => `- ${p.line}`),
+        ]
+      : []),
     "",
     "## Modes",
     "Each details file states its resource's mode.",
-    "- **confirm-changes**: recognized, non-sensitive queries run directly. Routine changes require the user's one-time approval in CloudLink.",
-    "- **auto-ops**: queries and changes within the provided scope run directly, except data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.",
-    "- In both modes, data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes require one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.",
+    "- **confirm-changes**: use `query` for inspection and `exec` for routine changes with verified one-time approval in the Agent window.",
+    "- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope. Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.",
+    "- In both modes, use `danger` for data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes. Each requires fresh one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.",
     "",
     "## Running commands",
     "- Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.",
-    "- Identify your actual invoking Agent with `--agent <id>` before `--` in exec/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.",
+    "- Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.",
     "- No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.",
-    "- A structured `waiting` result with a request ticket (exit 75) is not rejection or execution failure: the user is being asked in CloudLink. Continue the same request as `references/execution.md` describes; never resubmit it through another tool. Read that file as well after a timeout or a result you cannot interpret.",
+    "- If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.",
     "",
     "## Rules for every resource",
     ...rules.map((r, i) => `${i + 1}. ${r}`),
@@ -435,10 +535,15 @@ export function renderSkill(envId: EnvId, assets: Asset[], config: SkillConfig, 
     "## Health check",
     "When the user asks for a health check of all or some servers, follow `references/health-check.md` using each resource's Connect entry.",
     "",
-    "## Notes for next time",
-    `When you learn something durable about a resource that its details file does not cover — how something is deployed, where a config lives, a pitfall — append one line to \`${inboxPath(settings.dataDir, envId)}/<name>.md\`, where \`<name>\` matches the resource's details file (\`${exampleName}\` for \`references/${exampleName}.md\`); create the file if needed:`,
-    "`- YYYY-MM-DD: <what you learned>`",
-    "Never write secrets, IP addresses, credentials or transient state such as current load. The user reviews these notes in CloudLink before they become part of this skill.",
+    "## Shared memory and handoff",
+    "Shared memory and task handoffs are read and updated on demand through the CloudLink runner without recompiling this skill; access stays strictly within this target's authorized resources.",
+    "- Before multi-step or follow-up work, check the memory index and any unfinished task handoffs (read only the entries you need):",
+    `  - \`${memoryIndex}\``,
+    `  - \`${memoryRead}\``,
+    `  - \`${handoffList}\``,
+    `  - \`${handoffLoad}\``,
+    `- Record durable findings (deployment steps, config paths, pitfalls) with \`${memoryWrite}\`. Never write secrets, credentials, IP addresses, or transient state; user conventions take priority and every edit keeps revision history.`,
+    `- Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with \`${handoffSave}\`. If a handoff flags an unknown last outcome, verify live state with \`query\` first and never auto-replay.`,
   ]
   const skill = ["---", "name: cloudlink-servers", `description: ${yamlString(desc.text)}`, "---", "", ...body, ""].join("\n")
   return {

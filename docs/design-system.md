@@ -86,7 +86,7 @@ Skill 预览使用居中宽 `Dialog` + 左侧文件树（窄窗自动退化为�
 
 通用图标使用 Lucide。Agent 与云平台的品牌显示只通过 [AgentMark](../src/components/app/AgentMark.tsx) 和 [ProviderMark](../src/components/app/ProviderMark.tsx)，不以通用图标或文字缩写冒充品牌。明暗主题下沿用封装的单色 Logo 适配。
 
-审批卡与操作记录通过 [InvocationAvatar](../src/components/app/InvocationAvatar.tsx) 显示实际调用品牌；未知使用 BotIcon 与“未知来源”，自报品牌明确标注“自报”，不能根据分发目录猜测。调用来源与检查通道分别显示，允许一次、执行中、成功与未知结果不能混为一个状态。
+操作记录通过 [InvocationAvatar](../src/components/app/InvocationAvatar.tsx) 显示实际调用品牌；未知使用 BotIcon 与“未知来源”，自报品牌明确标注“自报”，不能根据分发目录猜测。调用来源与检查通道分别显示，分别呈现暂停、拦截、成功、失败和结果未知。旧请求保留状态和说明。
 
 ## 动效与可访问性
 

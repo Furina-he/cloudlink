@@ -1,15 +1,16 @@
-//! Independent execution entry point. GUI approval is consumed here, never
-//! represented by a command-line switch or a mutable approval file.
+//! A checked local execution entry, independent of the desktop lifetime.
 
 mod process;
 mod transfer;
 
-use std::fs::{self, OpenOptions};
+#[cfg(test)]
+use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use guard_rules::{protocol, routes, runtime};
+use cloudlink_core::execution::{self, Consent, Decision, Launch};
+use guard_rules::{routes, runtime};
 use serde_json::{Value, json};
 
 #[derive(Debug)]
@@ -29,7 +30,6 @@ impl From<std::io::Error> for Error {
             "execution-route-invalid" => "execution-route-invalid",
             "execution-routes-stale" => "execution-routes-stale",
             "execution-resource-unavailable" => "execution-resource-unavailable",
-            "execution-protocol-invalid" => "execution-protocol-invalid",
             _ => "execution-unavailable",
         };
         Self { reason }
@@ -39,11 +39,10 @@ type Result<T> = std::result::Result<T, Error>;
 
 struct Parsed {
     input: Value,
-    ticket: Option<String>,
     status: bool,
 }
 
-fn normalize_agent(agent: &str) -> Option<&'static str> {
+pub(crate) fn normalize_agent(agent: &str) -> Option<&'static str> {
     // Kept aligned with model::delivery::AgentBrand; the desktop validates the enum again.
     match agent.trim().to_ascii_lowercase().as_str() {
         "claude-code" => Some("claude-code"),
@@ -123,14 +122,18 @@ fn metadata_valid(input: &Value) -> bool {
 }
 
 fn parse(args: &[String]) -> Result<Parsed> {
-    let Some(kind) = args.first().map(String::as_str) else {
+    let Some(entry) = args.first().map(String::as_str) else {
         return Err(Error::new("execution-input-invalid"));
+    };
+    let kind = match entry {
+        "query" | "auto" | "exec" | "danger" => "exec",
+        "status" | "put" | "get" | "discover" => entry,
+        _ => return Err(Error::new("execution-input-invalid")),
     };
     if kind == "status" {
         return if args.len() == 1 {
             Ok(Parsed {
                 input: Value::Null,
-                ticket: None,
                 status: true,
             })
         } else {
@@ -142,7 +145,7 @@ fn parse(args: &[String]) -> Result<Parsed> {
     let mut tool = None;
     let mut agent = None;
     let mut session_id = None;
-    let mut timeout = 90u64;
+    let mut timeout = None;
     let mut trailing = Vec::new();
     let mut index = 1;
     while index < args.len() {
@@ -164,13 +167,16 @@ fn parse(args: &[String]) -> Result<Parsed> {
                     agent = Some(canonical.to_string());
                 }
                 "--session" if session_id.is_none() => session_id = Some(value.clone()),
-                "--timeout" => timeout = value.parse().map_err(|_| Error::new("execution-input-invalid"))?,
+                "--timeout" if timeout.is_none() => {
+                    timeout = Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| Error::new("execution-input-invalid"))?,
+                    )
+                }
                 _ => return Err(Error::new("execution-input-invalid")),
             }
             index += 2;
-        } else if kind == "wait" {
-            trailing.push(arg.clone());
-            index += 1;
         } else {
             return Err(Error::new("execution-input-invalid"));
         }
@@ -178,24 +184,8 @@ fn parse(args: &[String]) -> Result<Parsed> {
     let env = env
         .filter(|env| !env.is_empty() && env.len() <= 256 && !env.chars().any(char::is_control))
         .ok_or_else(|| Error::new("execution-input-invalid"))?;
-    if kind == "wait" {
-        if trailing.len() != 1
-            || asset.is_some()
-            || tool.is_some()
-            || agent.is_some()
-            || session_id.is_some()
-            || timeout != 90
-        {
-            return Err(Error::new("execution-input-invalid"));
-        }
-        validate_ticket(&trailing[0])?;
-        return Ok(Parsed {
-            input: json!({"envId":env}),
-            ticket: Some(trailing.remove(0)),
-            status: false,
-        });
-    }
-    if !["exec", "put", "get", "discover"].contains(&kind) || !(1..=3600).contains(&timeout) {
+    let timeout = timeout.unwrap_or(90);
+    if !(1..=3600).contains(&timeout) {
         return Err(Error::new("execution-input-invalid"));
     }
     let asset = asset.ok_or_else(|| Error::new("execution-input-invalid"))?;
@@ -204,8 +194,7 @@ fn parse(args: &[String]) -> Result<Parsed> {
         .to_str()
         .ok_or_else(|| Error::new("execution-path-invalid"))?
         .to_string();
-    let mut input =
-        json!({"envId":env,"assetId":asset,"kind":kind,"args":trailing,"tool":tool,"timeoutSec":timeout,"cwd":cwd});
+    let mut input = json!({"envId":env,"assetId":asset,"entry":entry,"kind":kind,"args":trailing,"tool":tool,"timeoutSec":timeout,"cwd":cwd});
     if let Some(agent) = agent {
         input["caller"] = json!({"agent":agent,"provenance":"self-reported"});
     }
@@ -216,26 +205,7 @@ fn parse(args: &[String]) -> Result<Parsed> {
         return Err(Error::new("execution-input-invalid"));
     }
     routes::validate_input(&input).map_err(Error::from)?;
-    Ok(Parsed {
-        input,
-        ticket: None,
-        status: false,
-    })
-}
-fn validate_ticket(ticket: &str) -> Result<(&str, &str)> {
-    let (id, token) = ticket
-        .rsplit_once('.')
-        .ok_or_else(|| Error::new("execution-ticket-invalid"))?;
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-        || !runtime::valid_token(token)
-    {
-        return Err(Error::new("execution-ticket-invalid"));
-    }
-    Ok((id, token))
+    Ok(Parsed { input, status: false })
 }
 fn diagnostic(value: &Value) {
     let mut value = value.clone();
@@ -248,13 +218,6 @@ fn diagnostic(value: &Value) {
         let _ = std::io::stderr().lock().write_all(&bytes);
     }
 }
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn ready(root: &Path) -> Result<Value> {
     let start = Instant::now();
     loop {
@@ -269,142 +232,25 @@ fn ready(root: &Path) -> Result<Value> {
         }
     }
 }
-fn rpc(
-    session: &Value,
-    op: &str,
-    id: Option<&str>,
-    token: &str,
-    input: Option<&Value>,
-    outcome: Option<&process::Finished>,
-) -> Result<Value> {
-    let endpoint = session["endpoint"]
-        .as_str()
-        .ok_or_else(|| Error::new("runtime-invalid"))?;
-    let mut frame = json!({"version":protocol::VERSION,"installationId":session["installationId"],"epoch":session["epoch"],"capability":session["capability"],"op":op,"ownerToken":token});
-    if let Some(id) = id {
-        frame["requestId"] = Value::String(id.into());
-    }
-    if let Some(input) = input {
-        frame["input"] = input.clone();
-    }
-    if let Some(output) = outcome {
-        frame["outcome"] = Value::String(output.state.into());
-        frame["durationMs"] = json!(output.duration_ms);
-        if let Some(code) = output.exit_code {
-            frame["exitCode"] = json!(code);
-        }
-        if let Some(reason) = output.reason {
-            frame["reasonId"] = Value::String(reason.into());
-        }
-    }
-    let mut connection = protocol::connect(endpoint).map_err(|_| Error::new("execution-coordinator-unavailable"))?;
-    protocol::write_frame(&mut connection, &frame).map_err(|_| Error::new("execution-coordinator-unavailable"))?;
-    let response =
-        protocol::read_frame(&mut connection).map_err(|_| Error::new("execution-coordinator-unavailable"))?;
-    if response["epoch"] != session["epoch"] || id.is_some_and(|id| response["requestId"] != id) {
-        return Err(Error::new("execution-protocol-invalid"));
-    }
-    Ok(response)
-}
-fn wait_for_claim(session: &Value, id: &str, token: &str, env: &str) -> Result<Value> {
-    let scope = json!({"envId":env});
-    let now = Instant::now();
-    loop {
-        // Claim is also a read-only status query while waiting. No failed RPC is
-        // retried: a lost dispatch response may already have consumed a permit.
-        let response = rpc(session, "claim", Some(id), token, Some(&scope), None)?;
-        if response["state"] != "waiting" && response["state"] != "approved" {
-            return Ok(response);
-        }
-        if response["state"] == "approved"
-            && (response["route"].is_object() || response["routeDigest"].is_string())
-            && response["input"].is_object()
-        {
-            return Ok(response);
-        }
-        if now.elapsed() >= Duration::from_secs(90) {
-            return Ok(json!({"version":protocol::VERSION,"epoch":session["epoch"],"requestId":id,"state":"waiting"}));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn hydrate_receipt(root: &Path, receipt: &mut Value) -> Result<()> {
-    if !metadata_valid(&receipt["input"]) {
-        return Err(Error::new("execution-protocol-invalid"));
-    }
-    routes::validate_input(&receipt["input"]).map_err(Error::from)?;
-    let manifest = routes::load(root).map_err(Error::from)?;
-    if receipt["policyRevision"]
-        .as_u64()
-        .is_some_and(|revision| manifest["revision"].as_u64() != Some(revision))
-    {
-        return Err(Error::new("execution-permit-invalid"));
-    }
-    let route = routes::select(
-        &manifest,
-        receipt["input"]["assetId"].as_str().unwrap_or_default(),
-        receipt["input"]["envId"].as_str().unwrap_or_default(),
-    )
-    .map_err(Error::from)?;
-    let digest = runtime::digest(&serde_json::to_vec(&route).map_err(|_| Error::new("execution-route-invalid"))?);
-    if receipt["routeDigest"]
-        .as_str()
-        .is_some_and(|expected| !runtime::valid_token(expected) || expected != digest)
-        || receipt["route"].is_object() && receipt["route"] != route
-        || !receipt["routeDigest"].is_string() && !receipt["route"].is_object()
-    {
-        return Err(Error::new("execution-permit-invalid"));
-    }
-    receipt["route"] = route;
-    Ok(())
-}
-
-fn audit(root: &Path, input: &Value, request_id: &str, epoch: &str, output: &process::Finished, decision: &str) {
-    if runtime::read_owned_json(&root.join(".cloudlink.json"), "data", runtime::MAX_RUNTIME).is_err()
-        || runtime::read_owned_json(&root.join("guard/.cloudlink.json"), "guard", runtime::MAX_RUNTIME).is_err()
-    {
-        return;
-    }
-    let directory = root.join("guard/log");
-    if !runtime::safe_path(&directory) || fs::create_dir_all(&directory).is_err() {
-        return;
-    }
-    let marker = directory.join(".cloudlink.json");
-    if runtime::bounded_file(&marker, runtime::MAX_RUNTIME)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        if !fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
-            return;
-        }
-        let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&marker) else {
-            return;
-        };
-        if file
-            .write_all(b"{\"managedBy\":\"cloudlink\",\"kind\":\"operation-log\"}\n")
-            .is_err()
-        {
-            return;
-        }
-    }
-    if runtime::read_owned_json(&marker, "operation-log", runtime::MAX_RUNTIME).is_err() {
-        return;
-    }
-    let at = crate::timestamp(now_secs());
-    let path = directory.join(format!("{}.jsonl", &at[..10]));
-    if !runtime::safe_path(&path)
-        || fs::symlink_metadata(&path).is_ok_and(|metadata| {
-            !metadata.is_file() || runtime::is_link(&metadata) || metadata.len() > 32 * 1024 * 1024
-        })
-    {
-        return;
-    }
-    let command = input["args"]
+fn audit(
+    root: &Path,
+    input: &Value,
+    request_id: &str,
+    epoch: &str,
+    output: &process::Finished,
+    decision: &str,
+    detail: Option<&str>,
+) {
+    let at = cloudlink_core::time::now_rfc3339();
+    let args = input["args"]
         .as_array()
         .map(|args| args.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
         .unwrap_or_default();
+    let command = match input["kind"].as_str() {
+        Some("discover") => "discover".into(),
+        Some(kind @ ("put" | "get")) => format!("{kind} {args}"),
+        _ => args,
+    };
     let mut value = json!({"id":format!("exec_{request_id}"),"source":"runner","checked":true,"epoch":epoch,
         "requestId":request_id,"assetId":input["assetId"],"envId":input["envId"],"at":at,"sessionId":crate::safe_text(input["sessionId"].as_str().unwrap_or_default(),256),"cwd":crate::safe_text(input["cwd"].as_str().unwrap_or_default(),4096),
         "command":crate::safe_text(&command,16384),"decision":decision,"executionState":output.state,"durationMs":output.duration_ms});
@@ -416,266 +262,164 @@ fn audit(root: &Path, input: &Value, request_id: &str, epoch: &str, output: &pro
     if let Some(code) = output.exit_code {
         value["exitCode"] = json!(code);
     }
-    if let Some(reason) = output.reason {
-        value["reasonId"] = Value::String(reason.into());
+    if let Some(reason) = detail {
+        value["reasonId"] = match reason {
+            "execution-entry-mismatch" | "execution-consent-unverified" => reason,
+            reason if guard_rules::reason_priority(Some(reason)) == 3 && reason != "execution-input-invalid" => reason,
+            _ => "execution-unavailable",
+        }
+        .into();
     }
     if let Ok(mut bytes) = serde_json::to_vec(&value) {
         bytes.push(b'\n');
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = file.write_all(&bytes);
-        }
+        cloudlink_core::audit::append(root, &at, &bytes);
     }
 }
 
-fn check_start(
-    root: &Path,
-    session: &Value,
-    route: &Value,
-    input: &Value,
-    checked: bool,
-    receipt: Option<&Value>,
-) -> Result<()> {
-    let manifest = routes::load(root).map_err(Error::from)?;
-    if input["kind"] == "put"
-        && input["inputDigest"].as_str() != Some(&transfer::input_digest(&manifest, route, input)?)
-    {
-        return Err(Error::new("execution-input-changed"));
-    }
-    if checked
-        && route["provider"] == "github"
-        && input["identity"] != process::github_preflight(&manifest, route, input)?
-    {
-        return Err(Error::new("execution-identity-changed"));
-    }
-    if checked {
-        let args = input["args"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect::<Vec<_>>();
-        if guard_rules::evaluate_execution(
-            &route["policy"],
-            input["kind"].as_str().unwrap_or_default(),
-            &args,
-            input["tool"].as_str(),
-        )["decision"]
-            == "deny"
-        {
-            return Err(Error::new("execution-permit-invalid"));
-        }
-    }
-    // Expensive input/identity checks finish first. Session, expiry and route
-    // freshness are read at the last possible point before process creation.
-    let current = runtime::snapshot(root).map_err(Error::from)?;
-    if checked {
-        if current["state"] != "active"
-            || current["epoch"] != session["epoch"]
-            || current["installationId"] != session["installationId"]
-        {
-            return Err(Error::new("execution-permit-invalid"));
-        }
-        if receipt
-            .and_then(|value| value["expiresAtSecs"].as_u64())
-            .is_some_and(|deadline| now_secs() >= deadline)
-        {
-            return Err(Error::new("execution-permit-expired"));
-        }
-    } else if current["state"] != "stopped" {
-        return Err(Error::new("runtime-not-ready"));
-    }
-    let manifest = routes::load(root).map_err(Error::from)?;
-    let latest = routes::select(
-        &manifest,
-        input["assetId"].as_str().unwrap_or_default(),
-        input["envId"].as_str().unwrap_or_default(),
-    )
-    .map_err(Error::from)?;
-    if latest != *route
-        || receipt
-            .and_then(|value| value["policyRevision"].as_u64())
-            .is_some_and(|revision| manifest["revision"].as_u64() != Some(revision))
-    {
-        return Err(Error::new("execution-permit-invalid"));
-    }
-    Ok(())
-}
-
-struct Permit<'a> {
+struct Request<'a> {
+    root: &'a Path,
+    session: &'a Value,
+    manifest: &'a Value,
+    route: &'a Value,
+    input: &'a Value,
     id: &'a str,
-    owner_token: &'a str,
-    receipt: &'a Value,
 }
 
-fn perform(
-    root: &Path,
-    session: &Value,
-    route: &Value,
-    input: &Value,
-    permit: Option<Permit<'_>>,
-) -> process::Finished {
-    let checked = permit.is_some();
-    let id = permit.as_ref().map(|permit| permit.id);
-    let token = permit.as_ref().map_or("", |permit| permit.owner_token);
-    let receipt = permit.as_ref().map(|permit| permit.receipt);
-    let now = Instant::now();
-    let result = (|| {
-        routes::validate_route_input(route, input).map_err(Error::from)?;
-        let manifest = routes::load(root).map_err(Error::from)?;
-        let mut before = || check_start(root, session, route, input, checked, receipt);
-        let mut started = || {
-            if let Some(id) = id {
-                let response = rpc(session, "started", Some(id), token, None, None)?;
-                if response["state"] != "running" {
-                    return Err(Error::new("execution-permit-invalid"));
-                }
-            }
-            Ok(())
-        };
-        let timeout = Duration::from_secs(input["timeoutSec"].as_u64().unwrap_or(90));
-        match input["kind"].as_str() {
-            Some("put" | "get") => transfer::run(&manifest, route, input, timeout, &mut before, &mut started),
-            Some("discover") => process::discover(&manifest, route, input, &mut before, &mut started),
-            Some("exec") => {
-                let spec = process::spec(&manifest, route, input, None, false)?;
-                process::stream(&spec, &[], timeout, &mut before, &mut started)
-            }
-            _ => Err(Error::new("execution-input-invalid")),
-        }
-    })();
-    match result {
-        Ok(mut output) => {
-            if route["kind"] == "vps" && output.exit_code == Some(255) {
-                output.state = "unknown";
-                output.reason = Some("execution-result-unknown");
-            }
-            // `cf` aborts destructive commands without --force in non-interactive runs,
-            // prints `Aborted.` and exits 0. Nothing was executed.
-            if route["provider"] == "cloudflare"
-                && output.state == "succeeded"
-                && std::str::from_utf8(&output.stderr).is_ok_and(|text| text.trim_end().ends_with("Aborted."))
-            {
-                output.state = "failed";
-                output.reason = Some("cli-aborted");
-            }
-            output
-        }
-        Err(error) => process::Finished {
-            state: if error.reason == "execution-coordinator-unavailable" {
-                "unknown"
-            } else {
-                "failed"
-            },
-            duration_ms: now.elapsed().as_millis() as u64,
-            reason: Some(error.reason),
-            ..process::Finished::default()
-        },
-    }
-}
-
-fn exit_code(output: &process::Finished) -> i32 {
-    output.exit_code.unwrap_or(125)
-}
-fn finish(root: &Path, session: &Value, input: &Value, id: &str, token: &str, output: process::Finished) -> i32 {
-    let _ = rpc(session, "finish", Some(id), token, None, Some(&output));
-    audit(
-        root,
-        input,
-        id,
-        session["epoch"].as_str().unwrap_or_default(),
-        &output,
-        "allowed",
-    );
-    diagnostic(
-        &json!({"source":"cloudlink","checked":true,"requestId":id,"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":output.reason}),
-    );
-    exit_code(&output)
-}
-
-fn run_inner(args: &[String], root: &Path) -> Result<i32> {
-    let mut parsed = parse(args)?;
-    let session = if parsed.status {
-        runtime::snapshot(root).map_err(Error::from)?
-    } else {
-        ready(root)?
-    };
-    if parsed.status {
-        let value = json!({"source":"cloudlink","version":protocol::VERSION,"installationId":session["installationId"],"epoch":session["epoch"],"state":session["state"],"pid":session["pid"],"checked":session["state"]=="active"});
-        let mut bytes = serde_json::to_vec(&value).map_err(|_| Error::new("execution-output-invalid"))?;
-        bytes.push(b'\n');
-        std::io::stdout()
-            .lock()
-            .write_all(&bytes)
-            .map_err(|_| Error::new("execution-output-disconnected"))?;
-        return Ok(0);
-    }
-    if let Some(ticket) = &parsed.ticket {
-        if session["state"] != "active" {
-            return Err(Error::new("execution-request-cancelled"));
-        }
-        let (id, token) = validate_ticket(ticket)?;
-        let mut response = wait_for_claim(&session, id, token, parsed.input["envId"].as_str().unwrap_or_default())?;
-        if response["state"] == "waiting" {
-            diagnostic(&json!({"source":"cloudlink","state":"waiting","requestId":ticket}));
-            return Ok(75);
-        }
-        if !["dispatching", "approved"].contains(&response["state"].as_str().unwrap_or_default())
-            || (!response["route"].is_object() && !response["routeDigest"].is_string())
-            || !response["input"].is_object()
-        {
-            diagnostic(
-                &json!({"source":"cloudlink","checked":true,"requestId":id,"state":response["state"],"reasonId":response["reasonId"]}),
-            );
-            return Ok(125);
-        }
-        if response["input"]["envId"] != parsed.input["envId"] {
-            return Err(Error::new("execution-ticket-invalid"));
-        }
-        if let Err(error) = hydrate_receipt(root, &mut response) {
-            let output = process::Finished {
-                state: "failed",
-                reason: Some(error.reason),
-                ..process::Finished::default()
-            };
-            return Ok(finish(root, &session, &response["input"], id, token, output));
-        }
-        let input = &response["input"];
-        let route = &response["route"];
-        let output = perform(
+impl Request<'_> {
+    fn check_start(&self, launch: Launch) -> Result<()> {
+        let Self {
             root,
-            &session,
+            manifest,
             route,
             input,
-            Some(Permit {
-                id,
-                owner_token: token,
-                receipt: &response,
-            }),
-        );
-        return Ok(finish(root, &session, input, id, token, output));
+            id,
+            ..
+        } = *self;
+        if input["kind"] == "put"
+            && input["inputDigest"].as_str() != Some(&transfer::input_digest(manifest, route, input)?)
+        {
+            return Err(Error::new("execution-input-changed"));
+        }
+        if route["provider"] == "github" && input["identity"] != process::github_preflight(manifest, route, input)? {
+            return Err(Error::new("execution-identity-changed"));
+        }
+        let latest = routes::load(root)?;
+        let session = runtime::snapshot(root)?;
+        launch.consume(id, &session, &latest, input).map_err(Error::new)
     }
-    let manifest = routes::load(root).map_err(Error::from)?;
+
+    fn perform(&self, launch: Launch) -> process::Finished {
+        let Self {
+            root,
+            session,
+            manifest,
+            route,
+            input,
+            id,
+        } = *self;
+        let now = Instant::now();
+        let result = (|| {
+            let mut pending = Some(launch);
+            let mut before = || self.check_start(pending.take().ok_or_else(|| Error::new("execution-permit-invalid"))?);
+            let mut started = || {
+                let unknown = process::Finished {
+                    state: "unknown",
+                    ..Default::default()
+                };
+                audit(root, input, id, epoch(session), &unknown, "allowed", None);
+                Ok(())
+            };
+            let timeout = Duration::from_secs(input["timeoutSec"].as_u64().unwrap_or(90));
+            match input["kind"].as_str() {
+                Some("put" | "get") => transfer::run(manifest, route, input, timeout, &mut before, &mut started),
+                Some("discover") => process::discover(manifest, route, input, &mut before, &mut started),
+                Some("exec") => {
+                    let spec = process::spec(manifest, route, input, None, false)?;
+                    process::stream(&spec, &[], timeout, &mut before, &mut started)
+                }
+                _ => Err(Error::new("execution-input-invalid")),
+            }
+        })();
+        match result {
+            Ok(mut output) => {
+                if route["kind"] == "vps" && output.exit_code == Some(255) {
+                    output.state = "unknown";
+                    output.reason = Some("execution-result-unknown");
+                }
+                // `cf` aborts destructive commands without --force in non-interactive runs,
+                // prints `Aborted.` and exits 0. Nothing was executed.
+                if route["provider"] == "cloudflare"
+                    && output.state == "succeeded"
+                    && std::str::from_utf8(&output.stderr).is_ok_and(|text| text.trim_end().ends_with("Aborted."))
+                {
+                    output.state = "failed";
+                    output.reason = Some("cli-aborted");
+                }
+                output
+            }
+            Err(error) => process::Finished {
+                state: "failed",
+                duration_ms: now.elapsed().as_millis() as u64,
+                reason: Some(error.reason),
+                ..process::Finished::default()
+            },
+        }
+    }
+}
+
+fn epoch(session: &Value) -> &str {
+    session["epoch"]
+        .as_str()
+        .or_else(|| session["installationId"].as_str())
+        .unwrap_or_default()
+}
+
+fn resolve(manifest: &Value, input: &Value) -> Result<Value> {
     let route = routes::select(
-        &manifest,
-        parsed.input["assetId"].as_str().unwrap_or_default(),
-        parsed.input["envId"].as_str().unwrap_or_default(),
+        manifest,
+        input["assetId"].as_str().unwrap_or_default(),
+        input["envId"].as_str().unwrap_or_default(),
+    )?;
+    routes::validate_route_input(&route, input)?;
+    Ok(route)
+}
+
+pub(super) fn hook_prompt(root: &Path, args: &[String]) -> Option<Value> {
+    let parsed = parse(args).ok()?;
+    let input = &parsed.input;
+    if !matches!(input["entry"].as_str(), Some("exec" | "danger" | "put")) {
+        return None;
+    }
+    let manifest = routes::load(root).ok()?;
+    let route = resolve(&manifest, input).ok()?;
+    if execution::decide(&route["policy"], input) != Decision::Confirm {
+        return None;
+    }
+    let impact = if input["entry"] == "danger" {
+        "High-risk change. Check service impact and potential data loss."
+    } else {
+        "This operation changes the resource."
+    };
+    Some(
+        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask",
+        "permissionDecisionReason":format!("CloudLink · {} · {}. {impact} Review the displayed command. Execution pauses if one-time consent cannot be verified.",crate::safe_text(route["handle"].as_str()?,256),crate::safe_text(input["envId"].as_str()?,256))}}),
     )
-    .map_err(Error::from)?;
-    routes::validate_route_input(&route, &parsed.input).map_err(Error::from)?;
+}
+
+fn prepare(manifest: &Value, route: &Value, parsed: &mut Parsed) -> Result<()> {
     if ["put", "get"].contains(&parsed.input["kind"].as_str().unwrap_or_default()) {
         let index = if parsed.input["kind"] == "put" { 0 } else { 1 };
         let value = parsed.input["args"][index]
             .as_str()
             .ok_or_else(|| Error::new("execution-input-invalid"))?;
         let path = if value.starts_with('/') || std::path::Path::new(value).is_absolute() {
-            routes::local_path(&route, value).map_err(Error::from)?
+            routes::local_path(route, value).map_err(Error::from)?
         } else {
-            routes::local_path(&route, parsed.input["cwd"].as_str().unwrap_or_default())
+            routes::local_path(route, parsed.input["cwd"].as_str().unwrap_or_default())
                 .map_err(Error::from)?
                 .join(value)
         };
-        if !routes::path_allowed(&manifest, &path) {
+        if !routes::path_allowed(manifest, &path) {
             return Err(Error::new("execution-path-invalid"));
         }
         parsed.input["args"][index] = Value::String(
@@ -685,73 +429,94 @@ fn run_inner(args: &[String], root: &Path) -> Result<i32> {
         );
     }
     if parsed.input["kind"] == "put" {
-        parsed.input["inputDigest"] = Value::String(transfer::input_digest(&manifest, &route, &parsed.input)?);
-    }
-    if session["state"] == "stopped" {
-        diagnostic(&json!({"source":"cloudlink","checked":false,"reasonId":"execution-checks-stopped"}));
-        let output = perform(root, &session, &route, &parsed.input, None);
-        diagnostic(
-            &json!({"source":"cloudlink","checked":false,"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":output.reason}),
-        );
-        return Ok(exit_code(&output));
+        parsed.input["inputDigest"] = Value::String(transfer::input_digest(manifest, route, &parsed.input)?);
     }
     if route["provider"] == "github" {
-        parsed.input["identity"] = process::github_preflight(&manifest, &route, &parsed.input)?;
+        parsed.input["identity"] = process::github_preflight(manifest, route, &parsed.input)?;
     }
-    let token = runtime::nonce().map_err(Error::from)?;
-    let response = rpc(&session, "submit", None, &token, Some(&parsed.input), None)?;
-    let id = routes::text(&response, "requestId", 128).map_err(|_| Error::new("execution-protocol-invalid"))?;
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-    {
-        return Err(Error::new("execution-protocol-invalid"));
+    Ok(())
+}
+
+fn run_inner(args: &[String], root: &Path) -> Result<i32> {
+    let mut parsed = parse(args)?;
+    if parsed.status {
+        let session = runtime::snapshot(root)?;
+        let checked = matches!(session["state"].as_str(), Some("active" | "stopped")) && routes::load(root).is_ok();
+        let value = json!({"source":"cloudlink","version":runtime::VERSION,"installationId":session["installationId"],"epoch":session["epoch"],"state":session["state"],"pid":session["pid"],"checked":checked});
+        writeln!(std::io::stdout().lock(), "{value}").map_err(|_| Error::new("execution-output-disconnected"))?;
+        return Ok(0);
     }
-    if ["denied", "rejected", "expired", "cancelled"].contains(&response["state"].as_str().unwrap_or_default()) {
-        diagnostic(
-            &json!({"source":"cloudlink","checked":true,"requestId":id,"state":response["state"],"reasonId":response["reasonId"]}),
-        );
-        return Ok(125);
+    let session = ready(root)?;
+    let id = runtime::nonce()?;
+    let manifest = routes::load(root)?;
+    let route = resolve(&manifest, &parsed.input)?;
+    let mut suggested = None;
+    let mut reason = None;
+    let action = execution::decide(&route["policy"], &parsed.input);
+    // Never read a transfer source or start a metadata client for a red line,
+    // a wrong entry, or an operation with no available consent channel.
+    if action == Decision::Allow {
+        prepare(&manifest, &route, &mut parsed)?;
     }
-    let mut receipt = wait_for_claim(
-        &session,
-        &id,
-        &token,
-        parsed.input["envId"].as_str().unwrap_or_default(),
-    )?;
-    if receipt["state"] == "waiting" {
-        diagnostic(&json!({"source":"cloudlink","state":"waiting","requestId":format!("{id}.{token}")}));
-        return Ok(75);
+    let input = &parsed.input;
+    // PreToolUse is a request to the host. No standard CLI field attests a click.
+    let verified = Launch::authorize(&id, &session, &manifest, input, |_, _, _| Consent::Unverified);
+    let (decision, output) = match verified {
+        Ok(launch) => {
+            let request = Request {
+                root,
+                session: &session,
+                manifest: &manifest,
+                route: &route,
+                input,
+                id: &id,
+            };
+            ("allowed", request.perform(launch))
+        }
+        Err(block) => {
+            let mut state = "denied";
+            let code = match block {
+                Decision::WrongEntry(correct) => {
+                    suggested = Some(correct);
+                    "execution-entry-mismatch"
+                }
+                Decision::Confirm => {
+                    state = "paused";
+                    "execution-consent-unverified"
+                }
+                Decision::Deny(detail) => {
+                    reason = Some(detail);
+                    "execution-unavailable"
+                }
+                Decision::Allow => unreachable!(),
+            };
+            (
+                "denied",
+                process::Finished {
+                    state,
+                    reason: Some(code),
+                    ..Default::default()
+                },
+            )
+        }
+    };
+    let detail = reason.as_deref().or(output.reason);
+    audit(root, input, &id, epoch(&session), &output, decision, detail);
+    let mut report = json!({"source":"cloudlink","checked":true,"requestId":id,"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":detail});
+    if let Some(entry) = suggested {
+        report["suggestedEntry"] = entry.into();
     }
-    if !["dispatching", "approved"].contains(&receipt["state"].as_str().unwrap_or_default())
-        || (!receipt["route"].is_object() && !receipt["routeDigest"].is_string())
-        || receipt["input"] != parsed.input
-    {
-        diagnostic(
-            &json!({"source":"cloudlink","checked":true,"requestId":id,"state":receipt["state"],"reasonId":receipt["reasonId"]}),
-        );
-        return Ok(125);
+    if output.state == "paused" {
+        report["availableEntry"] = "query".into();
+        report["requiredCapability"] = "verified-one-time-consent".into();
+        report["started"] = false.into();
     }
-    if let Err(error) = hydrate_receipt(root, &mut receipt) {
-        let output = process::Finished {
-            state: "failed",
-            reason: Some(error.reason),
-            ..process::Finished::default()
-        };
-        return Ok(finish(root, &session, &parsed.input, &id, &token, output));
-    }
-    let output = perform(
-        root,
-        &session,
-        &receipt["route"],
-        &parsed.input,
-        Some(Permit {
-            id: &id,
-            owner_token: &token,
-            receipt: &receipt,
-        }),
-    );
-    Ok(finish(root, &session, &parsed.input, &id, &token, output))
+    diagnostic(&report);
+    Ok(if output.state == "succeeded" {
+        0
+    } else {
+        output.exit_code.filter(|code| *code != 0).unwrap_or(125)
+    })
 }
 
 pub(super) fn run(args: &[String], root: Option<&Path>) -> i32 {
@@ -761,9 +526,7 @@ pub(super) fn run(args: &[String], root: Option<&Path>) -> i32 {
     {
         Ok(code) => code,
         Err(error) => {
-            diagnostic(
-                &json!({"source":"cloudlink","reasonId":error.reason,"state":if error.reason=="execution-coordinator-unavailable" {"unknown"} else {"unavailable"}}),
-            );
+            diagnostic(&json!({"source":"cloudlink","reasonId":error.reason,"state":"unavailable"}));
             125
         }
     }
@@ -798,6 +561,30 @@ mod tests {
             vec!["exec", "--asset", "ast_1", "--", "uptime"],
             vec!["wait", "--env", "windows", "req_1.bad"],
             vec!["status", "--approved"],
+            vec![
+                "danger",
+                "--env",
+                "windows",
+                "--asset",
+                "a",
+                "--confirm-token",
+                "model",
+                "--",
+                "reboot",
+            ],
+            vec![
+                "auto",
+                "--env",
+                "windows",
+                "--asset",
+                "a",
+                "--timeout",
+                "3",
+                "--timeout",
+                "15",
+                "--",
+                "uptime",
+            ],
         ] {
             assert!(parse(&strings(&args)).is_err());
         }
@@ -881,7 +668,7 @@ mod tests {
             duration_ms: 42,
             ..Default::default()
         };
-        audit(&root, &input, "req_1", "fixture-epoch", &output, "allowed");
+        audit(&root, &input, "req_1", "fixture-epoch", &output, "allowed", None);
         let directory = root.join("guard/log");
         let log = fs::read_dir(&directory)
             .unwrap()
@@ -911,13 +698,5 @@ mod tests {
         fs::remove_dir(directory).unwrap();
         fs::remove_dir(root.join("guard")).unwrap();
         fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn wait_ticket_is_private_and_contains_no_command() {
-        let token = "a".repeat(64);
-        let ticket = format!("req_1.{token}");
-        assert_eq!(validate_ticket(&ticket).unwrap(), ("req_1", token.as_str()));
-        assert!(validate_ticket("req_1").is_err());
     }
 }

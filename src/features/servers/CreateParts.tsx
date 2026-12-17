@@ -10,7 +10,7 @@ import { ClosePanelButton } from "./InspectorParts"
 
 /** 添加弹窗的标题行：返回选择类型、标题、关闭 */
 /** `onBack`：覆盖默认的「返回选择类型」，例如连接过程里返回表单 */
-export function CreateHeader({ title, icon, back = true, onBack }: { title: string; icon?: ReactNode; back?: boolean; onBack?: { label: string; run: () => void } }) {
+export function CreateHeader({ title, icon, back = true, onBack, titleId = "detail-title" }: { title: string; icon?: ReactNode; back?: boolean; onBack?: { label: string; run: () => void }; titleId?: string }) {
   const backLabel = onBack?.label ?? copy.create.back
   return (
     <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2.5">
@@ -23,7 +23,7 @@ export function CreateHeader({ title, icon, back = true, onBack }: { title: stri
         </Tooltip>
       )}
       {icon}
-      <DialogTitle id="detail-title" className="min-w-0 truncate text-base font-semibold">
+      <DialogTitle id={titleId} className="min-w-0 truncate text-base font-semibold">
         {title}
       </DialogTitle>
       <span className="ml-auto" />

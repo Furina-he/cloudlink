@@ -29,19 +29,29 @@ import type {
   GithubScopeRequest,
   GithubScopeResult,
   GithubScopeSaveRequest,
-  CancelExecutionRequest,
-  ExecutionRequest,
-  RespondExecutionRequest,
   RuntimeStatus,
   ImportHost,
   Inclusion,
   IpcError,
   KeyCheck,
   KeyCheckRequest,
+  MemoryEntry,
+  MemoryEntryInput,
+  MemoryMaintenanceRequest,
+  MemoryOverview,
+  MemoryRevertRequest,
+  MemoryRevision,
   Mode,
   Operation,
   OperationQuery,
   PreviewRequest,
+  PromoteLegacyNoteRequest,
+  Project,
+  ProjectDeleteResult,
+  ProjectDiscoverRequest,
+  ProjectDiscoverResult,
+  ProjectInput,
+  ProjectSaveResult,
   Relation,
   SaveResult,
   Settings,
@@ -49,6 +59,11 @@ import type {
   SshConfigStatus,
   SshHostList,
   Target,
+  Task,
+  TaskDetail,
+  TaskInput,
+  TaskQuery,
+  TaskStatusUpdateRequest,
   TrayCopy,
   UpdateStatus,
   Theme,
@@ -61,6 +76,12 @@ export const ipc = {
   listSshHosts: (envId?: EnvId) =>
     invoke<SshHostList>("list_ssh_hosts", { envId }),
   listAssets: () => invoke<Asset[]>("list_assets"),
+  listProjects: () => invoke<Project[]>("list_projects"),
+  discoverProjectCandidates: (req: ProjectDiscoverRequest) =>
+    invoke<ProjectDiscoverResult>("discover_project_candidates", { req }),
+  saveProject: (input: ProjectInput) => invoke<ProjectSaveResult>("save_project", { input }),
+  verifyProject: (id: string) => invoke<ProjectSaveResult>("verify_project", { id }),
+  deleteProject: (id: string) => invoke<ProjectDeleteResult>("delete_project", { id }),
   saveAsset: (input: AssetInput) => invoke<SaveResult>("save_asset", { input }),
   /** removeGeneratedKey：一并删除 CloudLink 生成或复制的密钥（F-101 AC2，2026-10-31 补充） */
   deleteAsset: (id: string, opts: { removeGeneratedKey: boolean }) =>
@@ -121,9 +142,6 @@ export const ipc = {
   getGithubScope: (req: GithubScopeRequest) => invoke<GithubScopeResult>("get_github_scope", { req }),
   saveGithubScope: (req: GithubScopeSaveRequest) => invoke<SaveResult>("save_github_scope", { req }),
   getRuntimeStatus: () => invoke<RuntimeStatus>("get_runtime_status"),
-  listExecutionRequests: () => invoke<ExecutionRequest[]>("list_execution_requests"),
-  respondExecution: (req: RespondExecutionRequest) => invoke<ExecutionRequest>("respond_execution", { req }),
-  cancelExecution: (req: CancelExecutionRequest) => invoke<ExecutionRequest>("cancel_execution", { req }),
   startProbe: (assetId: string) =>
     invoke<{ runId: string }>("start_probe", { assetId }),
   cancelProbe: (runId: string) => invoke<void>("cancel_probe", { runId }),
@@ -174,6 +192,26 @@ export const ipc = {
   mergeNotes: (items: { id: string; text?: string }[]) =>
     invoke<SaveResult>("merge_notes", { items }),
   dismissNotes: (ids: string[]) => invoke<void>("dismiss_notes", { ids }),
+  /** P11c：共享记忆与任务交接（全部免重编译 Skill） */
+  getMemoryOverview: () => invoke<MemoryOverview>("get_memory_overview"),
+  listMemoryRevisions: (entryId: string) =>
+    invoke<MemoryRevision[]>("list_memory_revisions", { entryId }),
+  saveMemoryEntry: (input: MemoryEntryInput) =>
+    invoke<MemoryEntry>("save_memory_entry", { input }),
+  revertMemoryEntry: (req: MemoryRevertRequest) =>
+    invoke<MemoryEntry>("revert_memory_entry", { req }),
+  deleteMemoryEntry: (id: string, expectedRevision?: number) =>
+    invoke<void>("delete_memory_entry", { id, expectedRevision }),
+  runMemoryMaintenance: (req?: MemoryMaintenanceRequest) =>
+    invoke<MemoryOverview>("run_memory_maintenance", { req }),
+  promoteLegacyNote: (req: PromoteLegacyNoteRequest) =>
+    invoke<MemoryEntry>("promote_legacy_note", { req }),
+  listTasks: (q?: TaskQuery) => invoke<Task[]>("list_tasks", { q }),
+  getTaskDetail: (id: string) => invoke<TaskDetail>("get_task_detail", { id }),
+  saveTask: (input: TaskInput) => invoke<Task>("save_task", { input }),
+  updateTaskStatus: (req: TaskStatusUpdateRequest) =>
+    invoke<Task>("update_task_status", { req }),
+  deleteTask: (id: string) => invoke<void>("delete_task", { id }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),
   getSettings: () => invoke<Settings>("get_settings"),

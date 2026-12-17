@@ -36,25 +36,27 @@ test.describe("资源视图：PRD 6.10 状态", () => {
   test("列表为空：居中引导、不含虚构别名或复制按钮的示例、添加和导入；顶栏不显示 +", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await page.goto("/?mock=empty")
-    await expect(page.getByRole("heading", { name: "添加第一台服务器" })).toBeVisible()
-    await expect(page.getByText("看看服务器的磁盘还剩多少", { exact: true })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "添加第一项资源或项目" })).toBeVisible()
+    await expect(page.getByText("看看服务器的磁盘还剩多少，或检查这个项目的线上部署状态", { exact: true })).toBeVisible()
     await expect(page.getByText("看看 hk-edge 的磁盘还剩多少")).toHaveCount(0)
     await expect(page.getByRole("button", { name: "复制示例" })).toHaveCount(0)
     await expect(page.getByRole("button", { name: "从 ~/.ssh/config 导入 · 3 台" })).toBeVisible()
     // 列的是 Agent 品牌，不列「通用目录」这样的目录名（PRD 6.9）
-    const detected = page.getByText(/检测到.*添加后会自动同步给它们/)
+    const detected = page.getByText(/检测到.*资源启用后会自动同步给它们/)
     await expect(detected).toBeVisible()
     await expect(detected).toContainText("Claude Code")
     await expect(detected).not.toContainText("通用目录")
-    await expect(page.getByRole("button", { name: "添加资源" })).toHaveCount(0)
+    await expect(page.getByRole("banner").getByRole("button", { name: "添加", exact: true })).toHaveCount(0)
     // 没有资源时导航上的「资源」不显示 0
     await expect(page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: /^资源/ })).toHaveText("资源")
     // 内容在可视高度里上下居中
     const viewport = (await page.locator("main [data-slot=scroll-area-viewport]").first().boundingBox())!
-    const block = (await page.getByRole("heading", { name: "添加第一台服务器" }).locator("xpath=../..").boundingBox())!
+    const block = (await page.getByRole("heading", { name: "添加第一项资源或项目" }).locator("xpath=../..").boundingBox())!
     expect(Math.abs(block.y + block.height / 2 - (viewport.y + viewport.height / 2))).toBeLessThan(24)
     await shot(page, "state-02-empty")
-    await page.getByRole("button", { name: "添加服务器" }).click()
+    await page.getByRole("button", { name: "添加资源", exact: true }).click()
+    await expect(page.getByRole("dialog", { name: "添加资源" })).toBeVisible()
+    await page.getByRole("button", { name: /^SSH 服务器/ }).click()
     await expect(sshForm(page)).toBeVisible()
     expect(errors).toEqual([])
   })
@@ -144,10 +146,12 @@ test.describe("资源视图：PRD 6.10 状态", () => {
     const panel = inspector(page)
     await expect(panel.getByText("WSL Ubuntu-24.04 里的 Claude Code 还用不了这台服务器")).toBeVisible()
     await expect(panel.getByRole("button", { name: "配置私钥" })).toBeVisible()
-    await expect(panel.getByText("这里的红线写给 Agent 看。CloudLink 运行中，所有资源经执行入口按模式检查；Claude Code 护栏也会引导可识别直连。能防手滑，不是安全沙箱。")).toBeVisible()
+    await expect(panel.getByText("这里的红线写给 Agent 看。本机执行入口按资源模式检查。Claude Code 护栏会检查可识别的直连命令。")).toBeVisible()
     await shot(page, "state-06-detail-hk-edge")
     await expect(panel.getByRole("button", { name: /条 Agent 笔记等你确认/ })).toBeVisible()
-    await expect(panel.getByRole("list", { name: "最近的操作记录" })).toBeVisible()
+    const recent = panel.getByRole("list", { name: "最近的操作记录" })
+    await expect(recent).toBeVisible()
+    await recent.scrollIntoViewIfNeeded()
     await shot(page, "state-07-detail-activity")
 
     await back(page)
@@ -173,11 +177,11 @@ test.describe("资源视图：PRD 6.10 状态", () => {
     await blocked.click()
     const dialog = page.getByRole("dialog", { name: "预览 Skill" })
     await expect(dialog).toBeVisible()
-    await shot(page, "state-11-preview-lint")
     // P10d：直接定位到出问题的 hk-edge.md，顶部带直达修复按钮和次要「查看位置」
     const tree = dialog.getByRole("navigation", { name: "文件" })
     await expect(tree.getByRole("button", { name: /^hk-edge\.md/ })).toHaveAttribute("aria-current", "page")
     await expect(dialog.getByRole("button", { name: "去编辑资料" })).toBeVisible()
+    await shot(page, "state-11-preview-lint")
     // 切到 SKILL.md 时不跨文件霸屏
     await tree.getByRole("button", { name: /^SKILL\.md/ }).click()
     await expect(tree.getByRole("button", { name: /^SKILL\.md/ })).toHaveAttribute("aria-current", "page")

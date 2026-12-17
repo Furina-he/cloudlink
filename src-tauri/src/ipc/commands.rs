@@ -18,11 +18,19 @@ use crate::model::compile::{CompilePreview, CompileStatus, PreviewRequest, Relat
 use crate::model::connection::{ConnectionTestRequest, KeyCheck, KeyCheckRequest};
 use crate::model::delivery::{AddCustomTargetRequest, Delivery, Inclusion, Target};
 use crate::model::env::{EnvId, Environment, SshConfigStatus, SshHostList};
-use crate::model::execution::{CancelExecutionRequest, ExecutionRequest, RespondExecutionRequest, RuntimeStatus};
+use crate::model::execution::RuntimeStatus;
 use crate::model::github::{GithubScopeRequest, GithubScopeResult, GithubScopeSaveRequest};
 use crate::model::guard::{GuardRules, GuardStatus, Operation, OperationQuery};
+use crate::model::memory::{
+    MemoryEntry, MemoryEntryInput, MemoryMaintenanceRequest, MemoryOverview, MemoryRevertRequest, MemoryRevision,
+    PromoteLegacyNoteRequest,
+};
 use crate::model::misc::{ActivityItem, ActivityQuery, DeleteResult, SaveResult, Settings, UpdateStatus};
 use crate::model::notes::AgentNote;
+use crate::model::project::{
+    Project, ProjectDeleteResult, ProjectDiscoverRequest, ProjectDiscoverResult, ProjectInput, ProjectSaveResult,
+};
+use crate::model::task::{Task, TaskDetail, TaskInput, TaskQuery, TaskStatusUpdateRequest};
 
 /// 冷启动时先等后台的启动工作做完（`startup.rs`）：环境检测、Agent 目标、第一次对账和修改锁都在它后面。
 /// 等待发生在阻塞线程池里，不占 async 运行时的工作线程
@@ -102,6 +110,34 @@ pub async fn delete_asset(state: State<'_, Arc<Backend>>, id: String, opts: Dele
         backend.delete_asset(&id, opts.remove_generated_key)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn list_projects(state: State<'_, Arc<Backend>>) -> Result<Vec<Project>> {
+    early(state, |backend| backend.list_projects()).await
+}
+
+#[tauri::command]
+pub async fn discover_project_candidates(
+    state: State<'_, Arc<Backend>>,
+    req: ProjectDiscoverRequest,
+) -> Result<ProjectDiscoverResult> {
+    blocking(state, move |backend| backend.discover_project_candidates(req)).await
+}
+
+#[tauri::command]
+pub async fn save_project(state: State<'_, Arc<Backend>>, input: ProjectInput) -> Result<ProjectSaveResult> {
+    blocking(state, move |backend| backend.save_project(input)).await
+}
+
+#[tauri::command]
+pub async fn verify_project(state: State<'_, Arc<Backend>>, id: String) -> Result<ProjectSaveResult> {
+    blocking(state, move |backend| backend.verify_project(&id)).await
+}
+
+#[tauri::command]
+pub async fn delete_project(state: State<'_, Arc<Backend>>, id: String) -> Result<ProjectDeleteResult> {
+    blocking(state, move |backend| backend.delete_project(&id)).await
 }
 
 #[tauri::command]
@@ -262,35 +298,6 @@ pub async fn save_github_scope(state: State<'_, Arc<Backend>>, req: GithubScopeS
 #[tauri::command]
 pub async fn get_runtime_status(state: State<'_, Arc<Backend>>) -> Result<RuntimeStatus> {
     early(state, |backend| backend.get_runtime_status()).await
-}
-
-#[tauri::command]
-pub async fn list_execution_requests(state: State<'_, Arc<Backend>>) -> Result<Vec<ExecutionRequest>> {
-    blocking(state, |backend| backend.list_execution_requests()).await
-}
-
-#[tauri::command]
-pub async fn respond_execution(
-    window: tauri::WebviewWindow,
-    state: State<'_, Arc<Backend>>,
-    req: RespondExecutionRequest,
-) -> Result<ExecutionRequest> {
-    if window.label() != "main" {
-        return Err(AppError::ipc(crate::model::misc::IpcErrorId::ExecutionUnavailable));
-    }
-    blocking(state, move |backend| backend.respond_execution(req)).await
-}
-
-#[tauri::command]
-pub async fn cancel_execution(
-    window: tauri::WebviewWindow,
-    state: State<'_, Arc<Backend>>,
-    req: CancelExecutionRequest,
-) -> Result<ExecutionRequest> {
-    if window.label() != "main" {
-        return Err(AppError::ipc(crate::model::misc::IpcErrorId::ExecutionUnavailable));
-    }
-    blocking(state, move |backend| backend.cancel_execution(req)).await
 }
 
 #[tauri::command]
@@ -465,6 +472,76 @@ pub async fn merge_notes(state: State<'_, Arc<Backend>>, items: Vec<MergeNote>) 
 #[tauri::command]
 pub async fn dismiss_notes(state: State<'_, Arc<Backend>>, ids: Vec<String>) -> Result<()> {
     blocking(state, move |backend| backend.dismiss_notes(&ids)).await
+}
+
+#[tauri::command]
+pub async fn get_memory_overview(state: State<'_, Arc<Backend>>) -> Result<MemoryOverview> {
+    blocking(state, |backend| backend.get_memory_overview()).await
+}
+
+#[tauri::command]
+pub async fn list_memory_revisions(state: State<'_, Arc<Backend>>, entry_id: String) -> Result<Vec<MemoryRevision>> {
+    blocking(state, move |backend| backend.list_memory_revisions(&entry_id)).await
+}
+
+#[tauri::command]
+pub async fn save_memory_entry(state: State<'_, Arc<Backend>>, input: MemoryEntryInput) -> Result<MemoryEntry> {
+    blocking(state, move |backend| backend.save_memory_entry(input)).await
+}
+
+#[tauri::command]
+pub async fn revert_memory_entry(state: State<'_, Arc<Backend>>, req: MemoryRevertRequest) -> Result<MemoryEntry> {
+    blocking(state, move |backend| backend.revert_memory_entry(req)).await
+}
+
+#[tauri::command]
+pub async fn delete_memory_entry(
+    state: State<'_, Arc<Backend>>,
+    id: String,
+    expected_revision: Option<u64>,
+) -> Result<()> {
+    blocking(state, move |backend| {
+        backend.delete_memory_entry(&id, expected_revision)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn run_memory_maintenance(
+    state: State<'_, Arc<Backend>>,
+    req: Option<MemoryMaintenanceRequest>,
+) -> Result<MemoryOverview> {
+    blocking(state, move |backend| backend.run_memory_maintenance(req)).await
+}
+
+#[tauri::command]
+pub async fn promote_legacy_note(state: State<'_, Arc<Backend>>, req: PromoteLegacyNoteRequest) -> Result<MemoryEntry> {
+    blocking(state, move |backend| backend.promote_legacy_note(req)).await
+}
+
+#[tauri::command]
+pub async fn list_tasks(state: State<'_, Arc<Backend>>, q: Option<TaskQuery>) -> Result<Vec<Task>> {
+    blocking(state, move |backend| backend.list_tasks(q)).await
+}
+
+#[tauri::command]
+pub async fn get_task_detail(state: State<'_, Arc<Backend>>, id: String) -> Result<TaskDetail> {
+    blocking(state, move |backend| backend.get_task_detail(&id)).await
+}
+
+#[tauri::command]
+pub async fn save_task(state: State<'_, Arc<Backend>>, input: TaskInput) -> Result<Task> {
+    blocking(state, move |backend| backend.save_task(input)).await
+}
+
+#[tauri::command]
+pub async fn update_task_status(state: State<'_, Arc<Backend>>, req: TaskStatusUpdateRequest) -> Result<Task> {
+    blocking(state, move |backend| backend.update_task_status(req)).await
+}
+
+#[tauri::command]
+pub async fn delete_task(state: State<'_, Arc<Backend>>, id: String) -> Result<()> {
+    blocking(state, move |backend| backend.delete_task(&id)).await
 }
 
 #[tauri::command]

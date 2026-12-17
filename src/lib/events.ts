@@ -8,8 +8,6 @@ import type {
   CliSetupChangedEvent,
   ConnectionTestedEvent,
   Delivery,
-  ExecutionChangedEvent,
-  RuntimeStatus,
   GuardStatus,
   Inclusion,
   ProbeFinishedEvent,
@@ -24,12 +22,12 @@ import { onBackedUp, onTrayConfirmMode } from "@/stores/backups"
 import { useConnectionStore } from "@/stores/connection"
 import { useDeliveryStore } from "@/stores/deliveries"
 import { useGuardStore } from "@/stores/guard"
-import { useExecutionStore } from "@/stores/execution"
-import { useUIStore } from "@/stores/ui"
+import { useMemoryStore } from "@/stores/memory"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
 import { useProbeStore } from "@/stores/probe"
 import { useSkillStore } from "@/stores/skills"
+import { useTaskStore } from "@/stores/tasks"
 import { useUpdateStore } from "@/stores/update"
 
 export async function subscribeBackendEvents(): Promise<UnlistenFn> {
@@ -63,6 +61,12 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
     listen<{ assetId: string; count: number }>("notes://new", (e) =>
       useNotesStore.getState()._onNew(e.payload.assetId)
     ),
+    listen("memory://changed", () => {
+      void useMemoryStore.getState().refresh()
+    }),
+    listen<{ taskId?: string }>("tasks://changed", (e) => {
+      void useTaskStore.getState().refresh(e.payload?.taskId)
+    }),
     listen<{ item: ActivityItem }>("activity://new", (e) => {
       useActivityStore.getState()._onNew(e.payload.item)
       // 托盘里切换的档位（F-407）不经过前端，资源列表跟着刷新
@@ -73,12 +77,6 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
       onTrayConfirmMode(e.payload.assetId)
     ),
     listen<CliSetupChangedEvent>("cli-setup://changed", (e) => useCliStore.getState()._onSetupChanged(e.payload)),
-    listen<ExecutionChangedEvent>("execution://changed", (e) => useExecutionStore.getState()._onChanged(e.payload)),
-    listen<{ status: RuntimeStatus }>("runtime://changed", (e) => useExecutionStore.getState()._onRuntime(e.payload.status)),
-    listen<{ requestId: string }>("execution://focus", (e) => {
-      useExecutionStore.getState().focus(e.payload.requestId)
-      useUIStore.getState().setView("activity")
-    }),
     listen<{ status: UpdateStatus }>("update://changed", (e) =>
       useUpdateStore.getState()._onChanged(e.payload.status)
     ),

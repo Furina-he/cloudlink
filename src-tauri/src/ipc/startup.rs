@@ -123,6 +123,9 @@ impl Backend {
         if self.refresh_feedback().is_err() {
             log::warn!("CloudLink feedback import remains pending");
         }
+        if let Err(err) = self.migrate_memory_on_startup() {
+            log::warn!("CloudLink memory migration/maintenance did not finish: {err}");
+        }
         Ok(())
     }
 

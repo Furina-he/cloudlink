@@ -8,7 +8,23 @@ import type { LoadStatus } from "./assets"
  * 活动日志只记 CloudLink 自己做的事（F-402，2026-11-10）：Agent 执行的命令（agent-op）只在「动态」页。
  * 「全部类型」就是这一组；查询时总是带上，后端不用改
  */
-export const OWN_ACTIVITY_KINDS: ActivityKind[] = ["connection", "probe", "compile", "deliver", "remove", "repair", "ssh-config", "guard", "mode", "cli", "note", "update"]
+export const OWN_ACTIVITY_KINDS: ActivityKind[] = [
+  "connection",
+  "probe",
+  "compile",
+  "deliver",
+  "remove",
+  "repair",
+  "ssh-config",
+  "guard",
+  "mode",
+  "cli",
+  "note",
+  "project",
+  "memory",
+  "task",
+  "update",
+]
 
 const ownKinds = (kinds: ActivityKind[] | null | undefined): ActivityKind[] => {
   const own = (kinds ?? []).filter((k) => OWN_ACTIVITY_KINDS.includes(k))

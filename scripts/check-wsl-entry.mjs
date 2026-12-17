@@ -1,6 +1,5 @@
 // Real WSL -> Windows sidecar -> registered WSL SSH/SFTP processes. Uses no GUI,
-// real HOME, user Skills or credentials. This proves stopped-state forwarding,
-// NOT active coordinator approvals or a model-driven Agent session.
+// real HOME, user Skills or credentials. This verifies stopped-state checks.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { constants } from "node:fs"
@@ -27,7 +26,7 @@ const system = process.env.SystemRoot || "C:\\Windows", wsl = join(system, "Syst
 const env = { SystemRoot: system, WINDIR: system, PATH: [join(system, "System32"), join(system, "System32/OpenSSH")].join(";"),
   HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData/Roaming"), LOCALAPPDATA: join(home, "AppData/Local"),
   ProgramData: join(root, "ProgramData"), TEMP: join(root, "tmp"), TMP: join(root, "tmp"), CLOUDLINK_HOME: data, CLOUDLINK_USER_HOME: home }
-const results = [], report = { root, checks: [], boundary: "Confirmed-stopped forwarding only; no active approvals or real Agent claim" }
+const results = [], report = { root, checks: [], boundary: "Checked WSL execution with a stopped desktop and isolated test target" }
 let target, nativeHome
 const run = (program, args, timeout = 30_000) => new Promise((done, reject) => {
   const child = spawn(program, args, { cwd: home, env, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] })
@@ -70,12 +69,38 @@ try {
   const configPath = join(data, "routes/ssh.conf")
   await writeFile(configPath, config, { flag: "wx" })
   const envId = `wsl:${distro}`, assetId = "ast_wsl_fixture"
-  const policy = { id: assetId, kind: "vps", handle: alias, mode: "confirm-changes", production: true, envIds: [envId], hosts: ["127.0.0.1"] }
-  const route = { assetId, envId, kind: "vps", enabled: true, production: true, mode: "confirm-changes", distro,
-    sshPath: "/usr/bin/ssh", alias, configPath: winPath(configPath), configHash: hash(Buffer.from(config)), policy }
-  await writeFile(join(data, "routes/.cloudlink.json"), JSON.stringify({ managedBy: "cloudlink", kind: "execution-routes", files: { "ssh.conf": route.configHash } }), { flag: "wx" })
-  await writeFile(join(data, "routes/manifest.json"), JSON.stringify({ managedBy: "cloudlink", kind: "execution-routes", version: 1,
-    installationId: runtime.installationId, revision: 1, isolated: true, userHome: home, allowedRoots: [home, data], resources: [route] }), { flag: "wx" })
+  const policy = { id: assetId, kind: "vps", handle: alias, mode: "auto-ops", envIds: [envId, "windows"], hosts: ["127.0.0.1"] }
+  const protectedPaths = ["runtime.json", "guard/policy.json", "routes"].map((name) => winPath(join(data, name)))
+  const policyText = JSON.stringify({ managedBy: "cloudlink", kind: "guard-policy", version: 1, resources: [policy], protectedPaths, runtimePid: process.pid })
+  await mkdir(join(data, "guard"))
+  await writeFile(join(data, "guard/.cloudlink.json"), JSON.stringify({ managedBy: "cloudlink", kind: "guard", policyOwned: true }), { flag: "wx" })
+  await writeFile(join(data, "guard/policy.json"), policyText, { flag: "wx" })
+  const route = { assetId, envId, kind: "vps", enabled: true, handle: alias, mode: "auto-ops", distro,
+    sshPath: "/usr/bin/ssh", alias, configPath: winPath(configPath), configHash: hash(Buffer.from(config)), policy: { ...policy, envId, protectedPaths, runtimePid: process.pid } }
+  const windowsConfig = await readFile(target.sshConfig)
+  const windowsPath = join(data, "routes/ssh-windows.conf")
+  await writeFile(windowsPath, windowsConfig, { flag: "wx" })
+  const windowsRoute = { ...route, envId: "windows", distro: undefined, sshPath: winPath(join(system, "System32/OpenSSH/ssh.exe")),
+    configPath: winPath(windowsPath), configHash: hash(windowsConfig), policy: { ...route.policy, envId: "windows" } }
+  const manifest = JSON.stringify({ managedBy: "cloudlink", kind: "execution-routes", version: runtime.version, policyHash: hash(Buffer.from(policyText)),
+    installationId: runtime.installationId, revision: 1, isolated: true, userHome: home, allowedRoots: [home, data], resources: [route, windowsRoute] })
+  await writeFile(join(data, "routes/.cloudlink.json"), JSON.stringify({ managedBy: "cloudlink", kind: "execution-routes", manifestOwned: true, manifestHash: hash(manifest), files: { "ssh.conf": route.configHash, "ssh-windows.conf": windowsRoute.configHash } }), { flag: "wx" })
+  await writeFile(join(data, "routes/manifest.json"), manifest, { flag: "wx" })
+  for (const [action, command, state] of [
+    ["query", "uname -s", "succeeded"], ["auto", "printf cloudlink-test", "succeeded"],
+    ["query", "printf cloudlink-test", "denied"], ["exec", "uname -s", "denied"],
+    ["danger", "docker compose down -v", "paused"], ["auto", "cat .env", "denied"],
+  ]) {
+    const args = [action, "--env", "windows", "--asset", assetId, "--", command]
+    const result = await run(binary, args)
+    results.push({ args, ...result })
+    const diagnostic = JSON.parse(result.stderr.trim().split(/\r?\n/u).at(-1))
+    assert.equal(diagnostic.checked, true, result.stderr)
+    assert.equal(diagnostic.state, state, result.stderr)
+    assert.equal(result.code, state === "succeeded" ? 0 : 125)
+    if (state === "succeeded") assert.equal(result.stdout.trim(), action === "query" ? "Linux" : "cloudlink-test")
+  }
+  report.checks.push("Windows OpenSSH uses the private route for query and auto. Mismatches, unverified changes and hard denials never start.")
   const entryPath = await nativePath(binary), working = await nativePath(home)
   const entry = async (args) => {
     const result = await run(wsl, ["-d", distro, "--cd", working, "-e", "/usr/bin/env", `HOME=${nativeHome}`,
@@ -83,11 +108,11 @@ try {
     results.push({ args, ...result })
     return result
   }
-  const query = await entry(["exec", "--env", envId, "--asset", assetId, "--", "uname -s"])
+  const query = await entry(["query", "--env", envId, "--asset", assetId, "--", "uname -s"])
   assert.equal(query.code, 0, query.stderr)
   assert.match(query.stdout, /Linux/u)
-  assert.ok(query.stderr.split(/\r?\n/u).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line)).some((item) => item.checked === false && item.state === "succeeded"))
-  report.checks.push("WSL invokes the same Windows entry and the registered distro executes real SSH; stopped result is unchecked")
+  assert.ok(query.stderr.split(/\r?\n/u).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line)).some((item) => item.checked === true && item.state === "succeeded"))
+  report.checks.push("WSL invokes the same Windows entry and the registered distro executes real SSH; stopped result is checked")
   const input = join(home, "input [literal].txt"), bytes = Buffer.from("CloudLink isolated WSL SFTP\n")
   await writeFile(input, bytes, { flag: "wx" })
   for (const [index, name] of ["remote [literal].txt", "remote {a,b} *?.txt", `remote 'single' "double".txt`, "remote back\\slash.txt"].entries()) {
@@ -101,8 +126,8 @@ try {
     assert.equal((await entry(["get", "--env", envId, "--asset", assetId, "--", remote, await nativePath(output)])).code, 125)
   }
   report.checks.push("WSL SFTP preserves spaces, glob characters, braces, quotes and backslashes, and refuses both overwrite directions")
-  assert.equal((await entry(["exec", "--env", "wsl:NotRegistered", "--asset", assetId, "--", "uname -s"])).code, 125)
-  assert.equal((await readdir(data)).includes("guard"), false, "Unchecked forwarding must not fabricate an audit log")
+  assert.equal((await entry(["query", "--env", "wsl:NotRegistered", "--asset", assetId, "--", "uname -s"])).code, 125)
+  assert.ok((await readdir(join(data, "guard/log"))).some((name) => name.endsWith(".jsonl")))
   report.passed = true
   console.log("PASS real WSL entry, isolated SSH/SFTP literal paths and honest stopped-state forwarding")
 } finally {

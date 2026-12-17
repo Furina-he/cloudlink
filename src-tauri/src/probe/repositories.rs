@@ -16,7 +16,7 @@ fn path(directory: &str) -> AssetPath {
 }
 
 fn observed(raw: &str, paths: &[AssetPath]) -> ProbeData {
-    parse::parse_for_paths(
+    parse_for_paths(
         &format!("{UBUNTU}\n@@git\n{raw}\n@@status git 0\n"),
         paths,
         &["github.com".into()],

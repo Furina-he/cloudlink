@@ -59,7 +59,7 @@ export async function setSshAlias(form: Locator, alias: string) {
 
 /** 详情视图的「‹ 资源」 */
 export async function back(page: Page) {
-  await page.getByRole("button", { name: "资源", exact: true }).click()
+  await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
   await expect(detailTitle(page)).toHaveCount(0)
 }
 

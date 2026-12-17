@@ -1,5 +1,5 @@
-//! Runtime identity shared by the hook, independent runner and desktop coordinator.
-//! An unreachable coordinator, damaged record or inaccessible process is never an exit.
+//! Runtime identity shared by the hook, independent runner and desktop.
+//! Policy and route checks apply even after the desktop exits.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -8,6 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// v1 runners bypassed policy on exit. Never expose v2 snapshots as a v1 route.
+pub const VERSION: u64 = 2;
 pub const MAX_RUNTIME: u64 = 16 * 1024;
 pub const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
 
@@ -181,7 +183,7 @@ impl RuntimeOwner {
             handoff_until: std::sync::atomic::AtomicI64::new(0),
             _lease: lease,
         };
-        owner.publish("starting", None, None)?;
+        owner.publish("starting")?;
         Ok(owner)
     }
 
@@ -200,22 +202,12 @@ impl RuntimeOwner {
         }
         self.handoff_until
             .store(until_secs, std::sync::atomic::Ordering::SeqCst);
-        self.publish("starting", None, None)
+        self.publish("starting")
     }
 
-    pub fn publish(&self, state: &str, endpoint: Option<&str>, capability: Option<&str>) -> io::Result<()> {
+    pub fn publish(&self, state: &str) -> io::Result<()> {
         if !["starting", "active", "stopping", "stopped"].contains(&state) {
             return Err(invalid());
-        }
-        if state == "active" {
-            let endpoint = endpoint.ok_or_else(invalid)?;
-            let address: std::net::SocketAddr = endpoint.parse().map_err(|_| invalid())?;
-            if address.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                || address.port() == 0
-                || !capability.is_some_and(valid_token)
-            {
-                return Err(invalid());
-            }
         }
         let marker = read_owned_json(&self.root.join(".cloudlink.json"), "data", MAX_RUNTIME)?;
         if marker["runtimeOwned"] != true || installation_id(&self.root)? != self.installation {
@@ -227,10 +219,10 @@ impl RuntimeOwner {
         let until = self.handoff_until.load(std::sync::atomic::Ordering::SeqCst);
         let handoff = until > unix_secs() && until <= unix_secs().saturating_add(300);
         let mut value = json!({
-            "managedBy":"cloudlink", "kind":"runtime", "version":crate::protocol::VERSION,
+            "managedBy":"cloudlink", "kind":"runtime", "version":VERSION,
             "installationId":self.installation, "epoch":self.epoch,
             "pid":std::process::id(), "processCreated":self.created,
-            "state":if handoff { "starting" } else { state }, "endpoint":endpoint, "capability":capability,
+            "state":if handoff { "starting" } else { state },
         });
         if handoff {
             value["handoffUntilSecs"] = json!(until);
@@ -257,7 +249,7 @@ pub fn snapshot(root: &Path) -> io::Result<Value> {
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             if value["managedBy"] != "cloudlink"
                 || value["kind"] != "runtime"
-                || value["version"].as_u64() != Some(crate::protocol::VERSION)
+                || value["version"].as_u64() != Some(VERSION)
                 || value["installationId"].as_str() != Some(&installation)
                 || !value["epoch"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
                 || !matches!(
@@ -281,7 +273,7 @@ pub fn snapshot(root: &Path) -> io::Result<Value> {
         if held {
             return Err(not_ready());
         }
-        return Ok(json!({"version":crate::protocol::VERSION,"installationId":installation,"state":"stopped"}));
+        return Ok(json!({"version":VERSION,"installationId":installation,"state":"stopped"}));
     };
     let pid = record["pid"]
         .as_u64()
@@ -301,13 +293,9 @@ pub fn snapshot(root: &Path) -> io::Result<Value> {
                 .as_i64()
                 .is_some_and(|until| until > unix_secs() && until <= unix_secs().saturating_add(300))
         {
-            record["endpoint"] = Value::Null;
-            record["capability"] = Value::Null;
             return Ok(record);
         }
         record["state"] = Value::String("stopped".into());
-        record["endpoint"] = Value::Null;
-        record["capability"] = Value::Null;
         return Ok(record);
     }
     if !held {
@@ -316,16 +304,6 @@ pub fn snapshot(root: &Path) -> io::Result<Value> {
     // stopped is a durable intent, not proof that the process has exited.
     if record["state"] == "stopped" {
         record["state"] = Value::String("stopping".into());
-    }
-    if record["state"] == "active" {
-        let endpoint = record["endpoint"].as_str().ok_or_else(invalid)?;
-        let address: std::net::SocketAddr = endpoint.parse().map_err(|_| invalid())?;
-        if address.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-            || address.port() == 0
-            || !record["capability"].as_str().is_some_and(valid_token)
-        {
-            return Err(invalid());
-        }
     }
     Ok(record)
 }
@@ -703,11 +681,9 @@ mod tests {
         assert_eq!(snapshot(&a.0).unwrap()["state"], "starting");
         assert_eq!(snapshot(&b.0).unwrap()["state"], "stopped");
         assert!(RuntimeOwner::start(&a.0, "epoch-other").is_err());
-        owner
-            .publish("active", Some("127.0.0.1:40000"), Some(&nonce().unwrap()))
-            .unwrap();
+        owner.publish("active").unwrap();
         assert_eq!(snapshot(&a.0).unwrap()["state"], "active");
-        owner.publish("stopped", None, None).unwrap();
+        owner.publish("stopped").unwrap();
         assert_eq!(snapshot(&a.0).unwrap()["state"], "stopping");
     }
 
@@ -724,7 +700,7 @@ mod tests {
     #[test]
     fn bounded_update_handoff_is_not_an_exit_after_old_process_disappears() {
         let directory = Directory::new();
-        let value = json!({"managedBy":"cloudlink","kind":"runtime","version":1,
+        let value = json!({"managedBy":"cloudlink","kind":"runtime","version":VERSION,
             "installationId":installation_id(&directory.0).unwrap(),"epoch":"updating",
             "pid":u32::MAX,"processCreated":"0","state":"starting","handoffUntilSecs":unix_secs()+60});
         fs::write(directory.0.join("runtime.json"), serde_json::to_vec(&value).unwrap()).unwrap();
@@ -741,7 +717,7 @@ mod tests {
     #[test]
     fn dead_process_record_requires_no_new_instance_and_matching_installation() {
         let directory = Directory::new();
-        let value = json!({"managedBy":"cloudlink","kind":"runtime","version":1,
+        let value = json!({"managedBy":"cloudlink","kind":"runtime","version":VERSION,
             "installationId":installation_id(&directory.0).unwrap(),"epoch":"old",
             "pid":u32::MAX,"processCreated":"0","state":"active"});
         fs::write(directory.0.join("runtime.json"), serde_json::to_vec(&value).unwrap()).unwrap();

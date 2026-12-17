@@ -3,13 +3,13 @@
 > Mode: auto-ops
 
 ## Connect
-Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:
 
-    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB3QDEVB' -- '<command>'
+    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB3QDEVB' -- '<command>'
 
 PowerShell:
 
-    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB3QDEVB' -- '<command>'
+    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB3QDEVB' -- '<command>'
 - Role: Development machine
 
 ## Single-file transfer

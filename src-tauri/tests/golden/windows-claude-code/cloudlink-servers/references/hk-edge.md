@@ -3,13 +3,13 @@
 > Mode: confirm-changes | Snapshot: 2026-10-27
 
 ## Connect
-Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:
 
-    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<command>'
+    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<command>'
 
 PowerShell:
 
-    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<command>'
+    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<command>'
 - System: Ubuntu 24.04 LTS | 2 vCPU / 2 GB RAM | managed by 1Panel (/opt/1panel)
 - Role: Public reverse proxy for api.example.com and blog.example.com, and host for the backend API containers
 

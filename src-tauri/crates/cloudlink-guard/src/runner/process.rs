@@ -796,7 +796,13 @@ fn verify_github_identity(route: &Value, identity: &Value) -> Result<String> {
     Ok(actual)
 }
 
-fn verify_github_target(route: &Value, input: &Value, identity: &Value, identity_id: &str, target: &Value) -> Result<Value> {
+fn verify_github_target(
+    route: &Value,
+    input: &Value,
+    identity: &Value,
+    identity_id: &str,
+    target: &Value,
+) -> Result<Value> {
     let repo_id = github_repo_id(target).ok_or_else(|| Error::new("cli-scope"))?;
     if input["tool"] == "git"
         && force_targets_default(

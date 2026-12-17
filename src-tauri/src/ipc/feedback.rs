@@ -54,7 +54,7 @@ impl Backend {
         operations.and(notes)
     }
 
-    fn import_operations_locked(&self) -> Result<()> {
+    pub(super) fn import_operations_locked(&self) -> Result<()> {
         let now = crate::time::now_secs();
         let env_ids: Vec<_> = self.contexts(false)?.into_iter().map(|e| e.id).collect();
         let ops = {
@@ -217,7 +217,9 @@ impl Backend {
             true,
         )?;
         let statuses = self.publish_locked()?;
+        let _ = crate::memory::migrate_legacy_notes(&self.paths, &*self.database()?, crate::time::now_secs());
         self.emit("notes://new", &serde_json::json!({ "assetId": asset.id(), "count": 0 }));
+        self.emit("memory://changed", &serde_json::json!({}));
         self.save_result(asset, statuses)
     }
 

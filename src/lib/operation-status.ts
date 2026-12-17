@@ -9,7 +9,7 @@ export function operationStatus(operation: Operation): { text: string; tone: Dot
     const state = operation.executionState
     if (state === "succeeded" && operation.exitCode !== 0) return { text: copy.execution.state.unknown, tone: "warn" }
     if (state === "failed" && operation.exitCode === undefined) return { text: copy.execution.startFailed, tone: "err" }
-    const tone: DotTone = state === "succeeded" ? "ok" : ["failed", "denied", "rejected"].includes(state) ? "err" : ["expired", "unknown"].includes(state) ? "warn" : "off"
+    const tone: DotTone = state === "succeeded" ? "ok" : ["failed", "denied", "rejected"].includes(state) ? "err" : ["paused", "expired", "unknown", "running", "dispatching"].includes(state) ? "warn" : "off"
     return { text: copy.execution.state[state], tone }
   }
   if (operation.decision === "denied") return { text: copy.feed.denied, tone: "err" }

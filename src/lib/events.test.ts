@@ -5,8 +5,9 @@ const fake = vi.hoisted(() => ({
   connection: vi.fn(),
   setup: vi.fn(),
   guard: vi.fn(),
+  memory: vi.fn(),
+  tasks: vi.fn(),
   update: vi.fn(),
-  execution: vi.fn(), runtime: vi.fn(), focus: vi.fn(), view: vi.fn(),
 }))
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: fake.listen }))
@@ -28,6 +29,12 @@ vi.mock("@/stores/cli", () => ({
 vi.mock("@/stores/notes", () => ({
   useNotesStore: { getState: () => ({ _onNew: vi.fn() }) },
 }))
+vi.mock("@/stores/memory", () => ({
+  useMemoryStore: { getState: () => ({ refresh: fake.memory }) },
+}))
+vi.mock("@/stores/tasks", () => ({
+  useTaskStore: { getState: () => ({ refresh: fake.tasks }) },
+}))
 vi.mock("@/stores/operations", () => ({
   useOperationStore: { getState: () => ({ _onNew: vi.fn() }) },
 }))
@@ -42,10 +49,6 @@ vi.mock("@/stores/skills", () => ({
 vi.mock("@/stores/update", () => ({
   useUpdateStore: { getState: () => ({ _onChanged: fake.update }) },
 }))
-vi.mock("@/stores/execution", () => ({
-  useExecutionStore: { getState: () => ({ _onChanged: fake.execution, _onRuntime: fake.runtime, focus: fake.focus }) },
-}))
-vi.mock("@/stores/ui", () => ({ useUIStore: { getState: () => ({ setView: fake.view }) } }))
 
 import { subscribeBackendEvents } from "./events"
 
@@ -111,20 +114,17 @@ describe("后端事件订阅", () => {
     handlers.get("update://changed")!({ payload: { status } })
     const setup = { id: "setup_fixture", provider: "cloudflare", envId: "windows", state: "waiting-login" }
     handlers.get("cli-setup://changed")!({ payload: setup })
+    handlers.get("memory://changed")!({ payload: {} })
+    handlers.get("tasks://changed")!({ payload: { taskId: "tsk_1" } })
     expect(fake.connection).toHaveBeenCalledExactlyOnceWith(connection)
     expect(fake.guard).toHaveBeenCalledExactlyOnceWith(statuses)
     expect(fake.update).toHaveBeenCalledExactlyOnceWith(status)
     expect(fake.setup).toHaveBeenCalledExactlyOnceWith(setup)
-    const execution = { epoch: "fixture", revision: 1, requests: [] }
-    const runtime = { epoch: "fixture", revision: 1, state: "active", checkedAt: "2026-11-15T00:00:00Z" }
-    handlers.get("execution://changed")!({ payload: execution })
-    handlers.get("runtime://changed")!({ payload: { status: runtime } })
-    handlers.get("execution://focus")!({ payload: { requestId: "req_fixture" } })
-    expect(fake.execution).toHaveBeenCalledExactlyOnceWith(execution)
-    expect(fake.runtime).toHaveBeenCalledExactlyOnceWith(runtime)
-    expect(fake.focus).toHaveBeenCalledExactlyOnceWith("req_fixture")
-    expect(fake.view).toHaveBeenCalledExactlyOnceWith("activity")
-    expect(activeOffs).toHaveLength(16)
+    expect(fake.memory).toHaveBeenCalledTimes(1)
+    expect(fake.tasks).toHaveBeenCalledExactlyOnceWith("tsk_1")
+    expect(handlers.has("execution://changed")).toBe(false)
+    expect(handlers.has("execution://focus")).toBe(false)
+    expect(activeOffs).toHaveLength(15)
     unsubscribe()
     for (const off of [...failedOffs, ...activeOffs])
       expect(off).toHaveBeenCalledTimes(1)

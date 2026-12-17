@@ -28,7 +28,7 @@ export function OperationLine({ op }: { op: Operation }) {
   return (
     <TraceCollapsible role="listitem">
       <TraceCollapsibleTrigger aria-label={`${copy.operations.expand}：${op.command}`} className="max-w-full">
-        <TraceLine status={op.decision === "denied" ? "error" : undefined} className="max-w-full">
+        <TraceLine status={status.tone === "err" ? "error" : undefined} className="max-w-full">
           <TraceIcon>
             <Icon className={className} />
           </TraceIcon>
@@ -40,7 +40,7 @@ export function OperationLine({ op }: { op: Operation }) {
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="flex flex-col gap-1 text-xs">
         <code className="font-mono break-all text-foreground">{op.command}</code>
-        <span className={cn(op.decision === "denied" && "text-destructive")}>
+        <span className={cn(status.tone === "err" && "text-destructive")}>
           {/* 标准运维资源上解析不了的命令：放行并在记录中标注（F-306 AC3） */}
           {reason ? `${status.text}：${reason}` : status.text}
         </span>

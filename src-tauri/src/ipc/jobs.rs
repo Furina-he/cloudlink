@@ -1180,6 +1180,7 @@ impl Backend {
             },
         );
         self.publish_locked()?;
+        self.maintain_memory_locked();
         self.activity(
             ActivityKind::Probe,
             if !merged.held.is_empty() {
@@ -1297,6 +1298,7 @@ impl Backend {
             &serde_json::to_value(&merged)?,
         )?;
         let statuses = self.publish_locked()?;
+        self.maintain_memory_locked();
         self.save_result(asset, statuses)
     }
 
@@ -1320,6 +1322,7 @@ impl Backend {
         ));
         self.database()?.undo_probe_snapshot(run_id, &restored)?;
         let statuses = self.publish_locked()?;
+        self.maintain_memory_locked();
         self.activity(
             ActivityKind::Probe,
             ActivityMessageId::ProbeUndone,

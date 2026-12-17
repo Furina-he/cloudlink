@@ -13,6 +13,8 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { AssetMemoryGroup } from "@/features/activity/AssetMemoryGroup"
+import { AssetProjectsGroup } from "@/features/projects/AssetProjectsGroup"
 import { copy } from "@/lib/copy"
 import { detailFileOf } from "@/lib/paths"
 import { cliFormSchema, type CliFormValues } from "@/lib/schemas"
@@ -207,6 +209,7 @@ export function CliDetail({ asset }: { asset: CliAsset }) {
             </>
           }
         />
+        <AssetProjectsGroup assetId={asset.id} />
         {asset.cliProvider === "github" ? <>
           <GithubAccountGroup asset={asset} onScope={() => setScopeOpen(true)} />
           <GithubSnapshotNote config={asset.github} error={github.error} loading={github.loading} />
@@ -234,6 +237,7 @@ export function CliDetail({ asset }: { asset: CliAsset }) {
           <SummaryRow summary={asset.summary} />
           <NotesRow notes={asset.notes} />
         </ListGroup>
+        <AssetMemoryGroup assetId={asset.id} />
         <RulesGroup rules={asset.guardrails.rules} />
         <RecentActivityGroup assetId={asset.id} />
       </DetailPage>

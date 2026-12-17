@@ -21,6 +21,7 @@ import type {
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import { useDeliveryStore } from "./deliveries"
+import { useProjectStore } from "./projects"
 import { useSkillStore } from "./skills"
 
 export type LoadStatus = "idle" | "loading" | "ready" | "error"
@@ -143,6 +144,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
         return { byId, ids: s.ids.filter((x) => x !== id) }
       })
       useSkillStore.getState()._onCompiled(result.statuses)
+      void useProjectStore.getState().refresh()
       return result
     }),
 
@@ -236,6 +238,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
       get()._upsert(result.asset)
       useSkillStore.getState()._onCompiled(result.statuses)
       useDeliveryStore.getState()._onChanged(result)
+      void useProjectStore.getState().refresh()
     }),
 
     saveCloudScope: (req) => enqueue(req.assetId, async () => {
@@ -245,6 +248,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
         get()._upsert(result.asset)
         useSkillStore.getState()._onCompiled(result.statuses)
         useDeliveryStore.getState()._onChanged(result)
+        void useProjectStore.getState().refresh()
         return result
       } catch (e) {
         throw toIpcError(e)
@@ -258,6 +262,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
         get()._upsert(result.asset)
         useSkillStore.getState()._onCompiled(result.statuses)
         useDeliveryStore.getState()._onChanged(result)
+        void useProjectStore.getState().refresh()
         return result
       } catch (e) {
         throw toIpcError(e)

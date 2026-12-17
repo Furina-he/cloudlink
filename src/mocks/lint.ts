@@ -1,5 +1,5 @@
 // Mock 的 Lint（PRD 5.4）与编译入口。每条结果带服务器 id，界面据此定位到出问题的服务器
-import type { Asset, CompilePreview, CompileStatus, EnvId, LintItem, Settings, SkillConfig } from "@/bindings"
+import type { Asset, CompilePreview, CompileStatus, EnvId, LintItem, Project, Settings, SkillConfig } from "@/bindings"
 import { handleOf } from "@/stores/assets"
 import { renderSkill } from "./render"
 
@@ -31,8 +31,15 @@ function skillSectionAt(content: string, lineIdx: number): "relations" | "conven
 }
 
 /** 编译一份总 Skill：某个运行环境里某个 Agent 的那一份，assets 是分发给它的服务器 */
-export function compileSkill(envId: EnvId, agentKey: string, assets: Asset[], config: SkillConfig, settings: Settings): CompilePreview {
-  const r = renderSkill(envId, assets, config, settings)
+export function compileSkill(
+  envId: EnvId,
+  agentKey: string,
+  assets: Asset[],
+  config: SkillConfig,
+  settings: Settings,
+  projects: Project[] = []
+): CompilePreview {
+  const r = renderSkill(envId, assets, config, settings, projects, agentKey)
   const lint: LintItem[] = []
   const skill = r.files[0]?.content ?? ""
   for (const a of assets) {

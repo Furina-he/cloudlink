@@ -141,11 +141,11 @@ impl Backend {
                 let db = self.database()?;
                 notes::preflight_cleanup(&self.paths, &db)?;
                 operations::preflight_cleanup(&self.paths, &db)?;
+                crate::memory::fs::preflight_cleanup(&self.paths)?;
                 db.begin_reset()?;
             }
             self.reset_epoch.fetch_add(1, Ordering::SeqCst);
-            self.execution()?.routes_current = false;
-            self.cancel_unstarted_execution_locked("execution-reset")?;
+            self.invalidate_execution_routes_locked()?;
             self.clear_execution_routes_locked()?;
             self.cancel_jobs_for_reset();
             // A vault write may be waiting for a native prompt with no state lock held.
@@ -174,9 +174,9 @@ impl Backend {
                 let db = self.database()?;
                 notes::cleanup(&self.paths, &db)?;
                 operations::cleanup(&self.paths, &db)?;
+                crate::memory::fs::cleanup(&self.paths)?;
                 db.reset_domain()?;
             }
-            self.forget_execution_requests_locked()?;
             self.shared_mismatches
                 .lock()
                 .map_err(|_| AppError::internal("sharing state unavailable"))?
@@ -204,6 +204,8 @@ impl Backend {
                 &serde_json::json!({ "deliveries": [], "inclusions": [] }),
             );
             self.emit("guard://changed", &serde_json::json!({ "statuses": [] }));
+            self.emit("memory://changed", &serde_json::json!({}));
+            self.emit("tasks://changed", &serde_json::json!({}));
             Ok(())
         })();
         match reset_result {

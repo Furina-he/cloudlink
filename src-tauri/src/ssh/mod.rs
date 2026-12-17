@@ -8,7 +8,7 @@ pub mod diagnostic;
 pub mod keycheck;
 pub mod keyconv;
 pub mod managed;
-pub mod validate;
+pub use cloudlink_core::ssh::validate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

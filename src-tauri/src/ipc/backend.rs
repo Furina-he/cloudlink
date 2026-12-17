@@ -99,7 +99,7 @@ pub struct Backend {
     /// 开机启动的开关（tauri-plugin-autostart）。隔离模式和单元测试不注册，设置只记在数据库里
     pub(super) autostart: std::sync::OnceLock<AutostartHook>,
     /// Runtime lease and in-memory approval ledger; raw commands are never serialized to disk.
-    pub(super) execution: Mutex<super::execution::ExecutionService>,
+    pub(super) execution: Mutex<super::execution::DesktopRuntime>,
 }
 
 pub type AutostartHook = Box<dyn Fn(bool) -> bool + Send + Sync>;
@@ -177,9 +177,6 @@ impl Backend {
             guard_test,
             runtime,
         )?;
-        if !cfg!(test) {
-            backend.start_execution_service()?;
-        }
         if cfg!(test) {
             // Unit tests never copy the packaged guard helper and finish starting before they continue.
             backend.start(Start::Inline)?;
@@ -237,10 +234,10 @@ impl Backend {
         }
         fs::create_dir_all(&paths.data_dir)?;
         ensure_data_marker(&paths)?;
-        let execution = super::execution::ExecutionService::new(match runtime {
+        let execution = super::execution::DesktopRuntime::new(match runtime {
             Some(owner) => owner,
             None => super::execution::begin_runtime(&paths)?,
-        })?;
+        });
         for directory in [paths.log_dir(), paths.tmp_dir(), paths.inbox_dir()] {
             check_ancestors(&directory)?;
             fs::create_dir_all(directory)?;
@@ -992,6 +989,7 @@ impl Backend {
             })
             .collect();
         let config = req.config.unwrap_or(self.get_skill_config()?);
+        let projects = self.verified_projects_for_compile(&assets)?;
         let settings = self.get_settings()?;
         let inbox = env.windows_path_to_native(&self.paths.inbox_dir());
         let runner = env.windows_path_to_native(&crate::guard::executable_path(&self.paths));
@@ -1000,6 +998,7 @@ impl Backend {
             agent_key: &req.agent_key,
             assets: &included,
             all_assets: &assets,
+            projects: &projects,
             config: &config,
             inbox: &inbox,
             runner: &runner,

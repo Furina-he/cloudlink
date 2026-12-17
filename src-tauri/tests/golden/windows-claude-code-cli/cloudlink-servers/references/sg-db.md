@@ -3,13 +3,13 @@
 > Mode: auto-ops | Snapshot: 2026-10-28
 
 ## Connect
-Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Pass exactly one quoted remote command after `--`; the stable ID maps to the private SSH configuration. Do not replace this entry with a direct alias:
 
-    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB3QSGDB' -- '<command>'
+    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB3QSGDB' -- '<command>'
 
 PowerShell:
 
-    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' exec --env 'windows' --asset 'ast_01JB3QSGDB' -- '<command>'
+    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB3QSGDB' -- '<command>'
 - System: Debian 12 | 2 vCPU / 4 GB RAM
 - Role: PostgreSQL and Redis for the API
 

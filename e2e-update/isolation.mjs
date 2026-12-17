@@ -268,15 +268,12 @@ foreach ($path in ([Console]::In.ReadToEnd() | ConvertFrom-Json)) {
 }
 
 export async function isolatedTrayCopy() {
-  // Reuse centralized UI copy, but omit the optional notification body. Windows
-  // toast persistence is outside the fixture root and is not part of this update gate.
   const source = await readFile(join(PROJECT, "src/lib/copy.ts"), "utf8")
   const start = source.indexOf("  tray: {")
   const end = source.indexOf("} satisfies TrayCopy", start)
   assert.ok(start >= 0 && end > start, "Centralized tray copy changed")
   const copy = Object.fromEntries([...source.slice(start, end).matchAll(/^\s+([A-Za-z]+): ("(?:\\.|[^"\\])*"),?\s*$/gmu)].map((match) => [match[1], JSON.parse(match[2])]))
   for (const name of ["tooltip", "guardOn", "guardOff", "modesHeader", "readOnly", "standard", "allReadOnly", "prodInStandard", "open", "quit", "notifyTitle", "notifyAllReadOnly"]) assert.equal(typeof copy[name], "string", `Tray copy is not a string: ${name}`)
-  delete copy.notifyExecution
   return copy
 }
 

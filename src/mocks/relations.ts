@@ -1,4 +1,4 @@
-// mock 模式的资源关系推导，与 src-tauri/src/compile/relations.rs 保持一致（2026-11-07）
+// mock 模式的资源关系推导，与 src-tauri/crates/cloudlink-core/src/compile/relations.rs 保持一致（2026-11-07）
 import type { Asset, Relation, RelationKind, ServerAsset, SkillConfig } from "@/bindings"
 
 const code = (s: string) => `\`${[...s].filter((c) => c !== "`" && c >= " ").slice(0, 128).join("")}\``

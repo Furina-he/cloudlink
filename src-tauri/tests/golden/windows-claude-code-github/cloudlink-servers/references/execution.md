@@ -1,27 +1,23 @@
-# Waiting, timeouts and unknown results
+# Choosing an entry and checking results
 
-Every Connect entry in the details files calls the CloudLink runner. This file covers what follows a call: a request waiting for the user's approval, a timeout, or a result you cannot interpret.
+Keep the quoted runner, environment and asset ID from Connect. Change only the entry and the requested arguments.
+- `query` accepts recognized read-only commands in either mode.
+- `auto` runs ordinary changes only in auto-ops. Use `exec` for ordinary changes in confirm-changes.
+- `danger` requires fresh one-time approval for each high-risk change in either mode. Show the target, action and impact first.
+- If the runner rejects a wrong entry, review `suggestedEntry` and the scope before proceeding. Never switch modes to bypass a check.
 
-## Waiting for approval
-`exec` waits up to about 90 seconds for approval. A structured `waiting` result with a request ticket (exit 75) is not rejection or execution failure. Keep the original ticket private and continue the same request; never resubmit through another tool:
-
-    'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' wait --env 'windows' '<requestId.ownerToken>'
-
-PowerShell:
-
-    & 'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' wait --env 'windows' '<requestId.ownerToken>'
-
-- Do not add source/session options to `wait`: it retains the original request's source.
-- Approval expires 5 minutes after request creation. Only the original inline caller or `wait` consumes it, at most once.
-- “Approved” is not “executed”; expired/cancelled requests do not run. `wait` can return waiting again.
-- Restarting CloudLink never approves or resumes an old request.
+## One-time approval
+- The host must verify the user's choice for this exact action. Permanent permissions, skipped prompts and model-supplied tokens cannot authorize it.
+- Approval expires after 5 minutes and permits at most one start. A changed account, target, input or policy invalidates it.
+- A `paused` result means the change did not start. Explain why, keep authorized queries available and never resubmit it through another tool.
+- Cancellation and rejection leave the change unstarted. Restarting CloudLink never approves or resumes an old request.
 
 ## Timeouts and unknown results
 - A timeout may leave remote work running; inspect rather than retry. Never replay unknown results.
 - Output streams are bounded and not saved by default.
 
 ## When the runner refuses
-While CloudLink is starting or updating, or when its state is unreadable or it cannot be reached, the runner refuses instead of running the command. Report this to the user; it is not a reason to use another route. Inspect the runtime with the same quoted runner followed by `status` (no other arguments):
+The runner verifies local policy and routes even after the desktop exits. If checks are unavailable, report the issue and inspect the same runner with `status`:
 
     'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' status
 

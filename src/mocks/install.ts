@@ -6,9 +6,12 @@ import { cliHandlers } from "./handlers-cli"
 import { githubHandlers } from "./handlers-github"
 import { executionHandlers } from "./handlers-execution"
 import { connectionHandlers } from "./handlers-connection"
+import { memoryHandlers } from "./handlers-memory"
 import { miscHandlers } from "./handlers-misc"
 import { probeHandlers } from "./handlers-probe"
+import { projectHandlers } from "./handlers-projects"
 import { serverHandlers } from "./handlers-servers"
+import { taskHandlers } from "./handlers-tasks"
 import { updateHandlers } from "./handlers-update"
 import { db, fail, LATENCY, recompile, scenario, sleep } from "./state"
 
@@ -32,6 +35,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
   ...executionHandlers,
   ...connectionHandlers,
   ...probeHandlers,
+  ...projectHandlers,
+  ...memoryHandlers,
+  ...taskHandlers,
   ...agentHandlers,
   ...miscHandlers,
   ...updateHandlers,

@@ -51,7 +51,7 @@ fn command_corpus_has_no_false_allows_or_false_denials() {
 
 #[test]
 fn every_compiled_health_check_command_passes_in_read_only_mode() {
-    let template = include_str!("../../../src/compile/templates/health-check.md");
+    let template = include_str!("../../cloudlink-core/src/compile/templates/health-check.md");
     let mut count = 0;
     for line in template.lines().filter(|line| line.trim_start().starts_with("ssh ")) {
         let command = line

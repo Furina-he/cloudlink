@@ -7,7 +7,6 @@ import { connectionSignature } from "@/stores/connection"
 import { handleOf, selectCanDistribute } from "@/stores/assets"
 import { startProbe } from "./handlers-probe"
 import { prepareGithubCreate } from "./handlers-github"
-import { cancelMockExecutions } from "./handlers-execution"
 import { assetById, compileUnits, db, fail, logActivity, newId, now, recompile, saveSnapshot, serverById } from "./state"
 
 /** 已保存服务器的连接参数，与前端表单交给 save_asset 的形状一致（签名比对用） */
@@ -129,7 +128,6 @@ function saveServer(input: ServerAssetInput) {
   checkAlias(alias, saved?.id, input.connection)
   const rest = { ...input }
   delete rest.testId
-  if (saved && (connectionSignature(connInputOf(saved)) !== connectionSignature(input.connection) || JSON.stringify(saved.services.filter((s) => s.critical).map((s) => s.name).sort()) !== JSON.stringify(input.services.filter((s) => s.critical).map((s) => s.name).sort()))) cancelMockExecutions(saved.id)
   // Repository evidence belongs to the collector, never to an ordinary form request.
   rest.paths = input.paths.map((path) => ({ ...path, repoSource: saved?.paths.find((old) => old.key === path.key && old.path === path.path)?.repoSource }))
   const asset: ServerAsset = {
@@ -155,7 +153,6 @@ function saveServer(input: ServerAssetInput) {
 
 function deleteAsset(id: string, opts: { removeGeneratedKey: boolean }) {
   const asset = assetById(id)
-  cancelMockExecutions(id)
   db.assets = db.assets.filter((a) => a.id !== id)
   db.passwords.delete(id)
   db.notes = db.notes.filter((n) => n.assetId !== id)
@@ -221,7 +218,6 @@ function setDistributeMany(id: string, agentKeys: string[], on: boolean) {
   if (on && affectedAgentKeys.length > 0 && !can.ok) fail("cannot-distribute", { reason: can.reason })
   const rest = asset.agent.agents.filter((k) => !affectedAgentKeys.includes(k))
   const next = on ? [...rest, ...affectedAgentKeys] : rest
-  if (JSON.stringify([...asset.agent.agents].sort()) !== JSON.stringify([...next].sort())) cancelMockExecutions(id)
   asset.agent.agents = next
   return { ...saveSnapshot(asset), affectedAgentKeys }
 }
@@ -232,7 +228,6 @@ function setDistribute(id: string, agentKey: string, on: boolean) {
 
 function setMode(id: string, mode: Mode) {
   const asset = assetById(id)
-  if (asset.agent.mode !== mode) cancelMockExecutions(id)
   asset.agent.mode = mode
   asset.updatedAt = now()
   logActivity({ kind: "mode", assetId: id, messageId: "mode-changed", params: { alias: handleOf(asset), mode }, ok: true })
@@ -243,7 +238,6 @@ function setMode(id: string, mode: Mode) {
 function allReadOnly() {
   const list = db.assets.filter((a) => a.agent.mode === "auto-ops")
   for (const a of list) {
-    cancelMockExecutions(a.id)
     a.agent.mode = "confirm-changes"
     logActivity({ kind: "mode", assetId: a.id, messageId: "mode-changed", params: { alias: a.name, mode: "confirm-changes" }, ok: true })
   }

@@ -6,6 +6,8 @@ import { CommandChip } from "@/components/app/CommandChip"
 import { CopyValue, FoldRow, ListGroup, PrefRow } from "@/components/app/SettingsList"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
+import { AssetMemoryGroup } from "@/features/activity/AssetMemoryGroup"
+import { AssetProjectsGroup } from "@/features/projects/AssetProjectsGroup"
 import { copy } from "@/lib/copy"
 import { isProbing, useProbeStore } from "@/stores/probe"
 import { useUIStore } from "@/stores/ui"
@@ -100,8 +102,10 @@ export function ServerDetail({ asset }: { asset: ServerAsset }) {
         <TestResult className="empty:hidden" test={conn.test} current={conn.current} method={conn.method} assetId={asset.id} onConvert={convert} />
         <div className="empty:hidden"><CompileSummary asset={asset} dirty={form.formState.isDirty} /></div>
         <PermissionGroup asset={asset} problems={<ServerProblems asset={asset} onTest={runTest} onConvert={convert} onEdit={edit} />} />
+        <AssetProjectsGroup assetId={asset.id} />
         <ConnectionGroup asset={asset} onEdit={edit} />
         <KnowledgeGroup asset={asset} />
+        <AssetMemoryGroup assetId={asset.id} />
         <ProbedGroup asset={asset} />
         <RulesGroup rules={asset.guardrails.rules} />
         <RecentActivityGroup assetId={asset.id} />

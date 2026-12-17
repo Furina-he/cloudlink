@@ -1,52 +1,17 @@
 //! Standalone PreToolUse hook: no network, database, GUI, or native credential dependencies.
 
-use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cloudlink_core::audit::{self, safe_text};
+use guard_rules::runtime::{self, safe_path};
 use serde_json::{Value, json};
 
+mod memory_cli;
 mod runner;
 
 const MAX_INPUT: u64 = 131_072;
-const MAX_POLICY: u64 = 4 * 1024 * 1024;
-
-fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
-}
-
-fn safe_path(path: &Path) -> bool {
-    path.ancestors().all(|ancestor| match fs::symlink_metadata(ancestor) {
-        Ok(metadata) => !is_link(&metadata),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    })
-}
-
-fn bounded_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    if !safe_path(path) {
-        return None;
-    }
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= max_bytes).then_some(bytes)
-}
-
 fn root_dir() -> Option<PathBuf> {
     // Never consult HOME, USERPROFILE or CLOUDLINK_HOME. Every installed copy belongs
     // to the data root immediately above its bin directory, including WSL interop.
@@ -59,34 +24,7 @@ fn root_dir() -> Option<PathBuf> {
 }
 
 fn timestamp(seconds: u64) -> String {
-    // Gregorian civil date from Unix days (Howard Hinnant's civil_from_days).
-    let days = (seconds / 86_400) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = year + i64::from(month <= 2);
-    let time = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        time / 3600,
-        time / 60 % 60,
-        time % 60
-    )
-}
-
-fn safe_text(text: &str, limit: usize) -> String {
-    let redacted = guard_rules::redact(text);
-    let bounded: String = redacted
-        .chars()
-        .take(limit)
-        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-        .collect();
-    bounded
+    cloudlink_core::time::format_rfc3339(seconds as i64)
 }
 
 fn hook_caller(input: &Value) -> Option<Value> {
@@ -108,57 +46,8 @@ fn hook_caller(input: &Value) -> Option<Value> {
 }
 
 fn record(root: &Path, env_id: &str, input: &Value, command: &str, decisions: &[guard_rules::Decision]) {
-    let Some(marker) =
-        bounded_file(&root.join(".cloudlink.json"), 16_384).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    else {
-        return;
-    };
-    if marker["managedBy"] != "cloudlink" || marker["kind"] != "data" {
-        return;
-    }
-    let Some(guard_marker) = bounded_file(&root.join("guard").join(".cloudlink.json"), 16_384)
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    else {
-        return;
-    };
-    if guard_marker["managedBy"] != "cloudlink" || guard_marker["kind"] != "guard" {
-        return;
-    }
-    let directory = root.join("guard").join("log");
-    if !safe_path(&directory) || fs::create_dir_all(&directory).is_err() {
-        return;
-    }
-    let marker_path = directory.join(".cloudlink.json");
-    if !safe_path(&marker_path) {
-        return;
-    }
-    match bounded_file(&marker_path, 16_384).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
-        Some(marker) if marker["managedBy"] == "cloudlink" && marker["kind"] == "operation-log" => {}
-        None if !marker_path.exists() && fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) => {
-            let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&marker_path) else {
-                return;
-            };
-            if file
-                .write_all(b"{\"managedBy\":\"cloudlink\",\"kind\":\"operation-log\"}\n")
-                .is_err()
-                || file.sync_all().is_err()
-            {
-                return;
-            }
-        }
-        _ => return,
-    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = timestamp(now.as_secs());
-    let path = directory.join(format!("{}.jsonl", &at[..10]));
-    if !safe_path(&path) {
-        return;
-    }
-    if let Ok(metadata) = fs::symlink_metadata(&path)
-        && (!metadata.is_file() || metadata.len() > 32 * 1024 * 1024)
-    {
-        return;
-    }
     let command = safe_text(command, 16_384);
     let session = safe_text(input.get("session_id").and_then(Value::as_str).unwrap_or(""), 256);
     let cwd = safe_text(input.get("cwd").and_then(Value::as_str).unwrap_or(""), 4096);
@@ -187,9 +76,7 @@ fn record(root: &Path, env_id: &str, input: &Value, command: &str, decisions: &[
         bytes.extend(line);
         bytes.push(b'\n');
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = file.write_all(&bytes);
-    }
+    audit::append(root, &at, &bytes);
 }
 
 fn self_test(policy: &Value) -> bool {
@@ -206,12 +93,16 @@ fn self_test(policy: &Value) -> bool {
         && guard_rules::deny_output(&deny).is_some_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
 }
 
+fn read_policy(root: &Path) -> std::io::Result<Value> {
+    runtime::read_owned_json(&root.join("guard/policy.json"), "guard-policy", runtime::MAX_MANIFEST)
+}
+
 fn run() -> i32 {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if arguments
-        .first()
-        .is_some_and(|arg| ["exec", "wait", "put", "get", "discover", "status"].contains(&arg.as_str()))
-    {
+    if matches!(arguments.first().map(String::as_str), Some("memory" | "handoff")) {
+        return memory_cli::run(&arguments, root_dir().as_deref());
+    }
+    if arguments.first().is_some_and(|arg| !arg.starts_with('-')) {
         return runner::run(&arguments, root_dir().as_deref());
     }
     let mut env_id = None;
@@ -230,11 +121,8 @@ fn run() -> i32 {
     let Some(root) = root_dir() else {
         return i32::from(check);
     };
-    let policy = bounded_file(&root.join("guard").join("policy.json"), MAX_POLICY)
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .unwrap_or(Value::Null);
     if check {
-        if self_test(&policy) {
+        if read_policy(&root).is_ok_and(|policy| self_test(&policy)) && guard_rules::routes::load(&root).is_ok() {
             let _ = std::io::stdout().write_all(b"cloudlink-guard:ok\n");
             return 0;
         }
@@ -260,74 +148,67 @@ fn run() -> i32 {
     let installed = std::env::current_exe()
         .ok()
         .and_then(|path| path.to_str().map(String::from));
-    if installed
+    if let Some(args) = installed
         .as_deref()
-        .is_some_and(|installed| guard_rules::managed_runner_invocation(command, installed))
+        .and_then(|installed| guard_rules::managed_runner_args(command, installed))
     {
+        if let Some(prompt) = runner::hook_prompt(&root, &args) {
+            let _ = writeln!(std::io::stdout().lock(), "{prompt}");
+        }
         return 0;
     }
-    let mut decisions = guard_rules::evaluate(&policy, &env_id, command);
+    let policy = read_policy(&root).unwrap_or(Value::Null);
     let protected = guard_rules::runtime_modification(&policy, command);
-    let invalid_policy = !guard_rules::policy_valid(&policy);
+    let invalid_policy = !guard_rules::policy_valid(&policy) || command.len() > 65_536;
+    // Even for Auto-Ops, direct changes must use the scoped runner. A hook
+    // cannot distinguish a click from an automatic grant after returning ask.
+    let mut strict = policy.clone();
+    if !invalid_policy && let Some(resources) = strict["resources"].as_array_mut() {
+        for resource in resources {
+            resource["mode"] = "confirm-changes".into();
+        }
+    }
+    let mut decisions = guard_rules::evaluate(&strict, &env_id, command);
     if decisions.is_empty() && !protected && !invalid_policy {
         return 0;
     }
     let snapshot = guard_rules::runtime::snapshot(&root);
-    if snapshot.as_ref().is_ok_and(|snapshot| snapshot["state"] == "stopped") {
-        return 0;
-    }
-    if invalid_policy {
-        // An unavailable policy cannot turn a live/unknown runtime into an unchecked exit.
-        decisions = vec![guard_rules::Decision {
+    let ready = snapshot
+        .as_ref()
+        .is_ok_and(|s| matches!(s["state"].as_str(), Some("active" | "stopped")));
+    let manifest = guard_rules::routes::load(&root);
+    let valid = ready
+        && !invalid_policy
+        && manifest.as_ref().is_ok_and(|m| {
+            serde_json::to_vec(&policy).is_ok_and(|bytes| m["policyHash"] == guard_rules::runtime::digest(&bytes))
+        });
+    if protected || !valid && decisions.is_empty() {
+        decisions.push(guard_rules::Decision {
             asset_id: "cloudlink-runtime".into(),
             handle: "CloudLink".into(),
             allowed: false,
-            reason_id: Some("runtime-invalid"),
-        }];
-    } else if snapshot.as_ref().is_ok_and(|snapshot| snapshot["state"] == "active") {
-        if protected {
-            decisions.push(guard_rules::Decision {
-                asset_id: "cloudlink-runtime".into(),
-                handle: "CloudLink".into(),
-                allowed: false,
-                reason_id: Some("runtime-protected"),
-            });
-        }
-        for decision in &mut decisions {
-            if policy["resources"]
-                .as_array()
-                .is_some_and(|resources| resources.iter().any(|resource| resource["id"] == decision.asset_id))
-                && !matches!(
-                    decision.reason_id,
-                    Some(
-                        "credential-read"
-                            | "cli-env-export"
-                            | "github-repo-delete"
-                            | "github-default-force"
-                            | "runtime-protected"
-                    )
-                )
-            {
-                decision.allowed = false;
-                decision.reason_id = Some("execution-channel");
-            }
-        }
-    } else {
-        if decisions.is_empty() {
-            decisions.push(guard_rules::Decision {
-                asset_id: "cloudlink-runtime".into(),
-                handle: "CloudLink".into(),
-                allowed: false,
-                reason_id: Some("runtime-invalid"),
-            });
-        }
-        for decision in &mut decisions {
-            decision.allowed = false;
-            decision.reason_id = Some(if snapshot.is_ok() {
-                "runtime-not-ready"
+            reason_id: Some(if protected {
+                "runtime-protected"
             } else {
                 "runtime-invalid"
-            });
+            }),
+        });
+    }
+    for d in &mut decisions {
+        if guard_rules::reason_priority(d.reason_id) == 3 {
+            continue;
+        }
+        if !valid
+            || manifest
+                .as_ref()
+                .ok()
+                .and_then(|m| guard_rules::routes::select(m, &d.asset_id, &env_id).ok())
+                .is_none()
+        {
+            d.allowed = false;
+            d.reason_id = Some("execution-unavailable");
+        } else if !d.allowed {
+            d.reason_id = Some("execution-channel");
         }
     }
     let mut recorded = input.clone();

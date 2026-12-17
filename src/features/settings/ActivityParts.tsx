@@ -1,9 +1,12 @@
 import {
+  BookMarkedIcon,
   CircleArrowUpIcon,
   FileCogIcon,
+  FolderGit2Icon,
   FolderMinusIcon,
   FolderSyncIcon,
   HammerIcon,
+  ListChecksIcon,
   NotebookPenIcon,
   PlugIcon,
   RadarIcon,
@@ -42,6 +45,9 @@ const KIND_ICON: Record<ActivityKind, LucideIcon> = {
   cli: SquareTerminalIcon,
   note: NotebookPenIcon,
   "agent-op": TerminalIcon,
+  project: FolderGit2Icon,
+  memory: BookMarkedIcon,
+  task: ListChecksIcon,
   update: CircleArrowUpIcon,
 }
 

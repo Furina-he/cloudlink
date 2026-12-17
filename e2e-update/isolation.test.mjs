@@ -108,7 +108,7 @@ test("runner processes start inside an allowed isolated working directory", asyn
   assert.ok(script.includes('spawn(copiedGuard, args, { cwd: fixture.userHome'), "The fixture parent is outside the runner's allowed roots")
 })
 
-test("approval samples use a shell wrapper that requires standard-mode approval", async () => {
+test("unverified changes pause and a verified Auto-Ops fixture spans the update", async () => {
   const script = await source("scripts/check-update.mjs")
   assert.ok(script.includes("`sh -c 'cloudlink-p8-task ${name}'`"), "An ordinary parseable custom command is allowed in standard mode")
   assert.ok(script.includes('item.command === taskCommand("running")'))
@@ -132,7 +132,7 @@ test("installer updates are owner/hash checked, reparse safe and use a clean dir
   assert.equal(/\b(?:GetFolderPath|ReadRegStr|WriteRegStr|DeleteRegKey)\b|\[IO\.(?:File|Directory)\]::Delete/u.test(script), false)
   const runner = await source("scripts/check-update.mjs")
   assert.match(runner, /invalid-installer\.bin/u)
-  assert.match(runner, /outcome\.code, 75/u)
+  assert.match(runner, /outcome\.diagnostic\?\.state, "paused"/u)
   assert.match(runner, /executionState === "succeeded"/u)
   assert.equal(/writeFile\([^\n]*runtime\.json|publish_handoff/u.test(runner), false, "The real updater must create handoff state, never the test")
 })

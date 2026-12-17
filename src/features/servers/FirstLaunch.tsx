@@ -61,9 +61,9 @@ export function FirstLaunch({ focusTitle }: { focusTitle: boolean }) {
         </div>
         <p className="w-full rounded-list border border-line bg-card px-4 py-2.5 text-left text-sm select-text">{example}</p>
         <div className="flex flex-wrap justify-center gap-2">
-          <Button onClick={() => ui().startCreate("ssh")}>
+          <Button onClick={() => ui().startCreate("pick")}>
             <PlusIcon data-icon="inline-start" />
-            {copy.onboarding.addSsh}
+            {copy.onboarding.addResource}
           </Button>
           {importable > 0 && (
             <Button variant="secondary" onClick={() => ui().setImportOpen(true)}>

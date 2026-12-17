@@ -4,9 +4,8 @@ import { emit } from "@tauri-apps/api/event"
 import type { ActivityItem, ActivityQuery, Operation, OperationQuery, Settings } from "@/bindings"
 import * as fx from "./fixtures"
 import { setAutoCheck } from "./handlers-update"
-import { resetMockExecutions } from "./handlers-execution"
 import { secretRule } from "./lint"
-import { aliasOf, assetById, db, fail, logActivity, now, recompile, saveSnapshot } from "./state"
+import { aliasOf, assetById, db, fail, logActivity, now, recompile, saveSnapshot, scenario } from "./state"
 
 function mergeNotes(items: { id: string; text?: string }[]) {
   if (items.length === 0 || items.length > 100 || new Set(items.map((i) => i.id)).size !== items.length) fail("settings-invalid")
@@ -67,11 +66,17 @@ function listActivity(q: ActivityQuery) {
 
 /** 清空数据：同时删除托管 ssh 配置、凭据库中的密码、护栏的 hook、笔记收件箱和操作记录；检测到的 Agent 目标保留 */
 function resetData() {
-  resetMockExecutions()
   db.assets = []
+  db.projects = []
+  db.changedWorkspaces.clear()
   db.cliMachine = structuredClone(fx.cliMachine)
   db.deliveries = []
   db.notes = []
+  db.memoryEntries = []
+  db.memoryRevisions = {}
+  db.memoryOrganizeMeta = { writesSinceOrganize: 0, lastOrganizedAt: undefined }
+  db.tasks = []
+  db.handoffRevisions = {}
   db.operations = []
   db.activity = []
   db.passwords.clear()
@@ -89,6 +94,8 @@ function resetData() {
   db.skillConfig = { relationNotes: [], hiddenRelations: [], conventions: [] }
   recompile({ silent: true })
   void emit("guard://changed", { statuses: db.guard })
+  void emit("memory://changed", {})
+  void emit("tasks://changed", {})
 }
 
 type Args = Record<string, unknown>
@@ -108,7 +115,12 @@ export const miscHandlers: Record<string, (a: Args) => unknown> = {
     return db.settings
   },
   reset_data: () => resetData(),
-  // plugin-dialog 的 open()：选目录时返回固定的目录，选文件时返回固定的私钥路径
-  "plugin:dialog|open": (a) => ((a.options as { directory?: boolean } | undefined)?.directory ? "D:\\tools\\agent-skills" : "C:\\Users\\me\\.ssh\\id_ed25519"),
+  // plugin-dialog 的 open()：选目录时返回固定的目录（website 场景下指向官网工作区），选文件时返回固定的私钥路径
+  "plugin:dialog|open": (a) =>
+    (a.options as { directory?: boolean } | undefined)?.directory
+      ? scenario === "website"
+        ? "D:\\desk\\Desktop\\cloudlink\\website"
+        : "D:\\tools\\agent-skills"
+      : "C:\\Users\\me\\.ssh\\id_ed25519",
   "plugin:opener|reveal_item_in_dir": () => null,
 }

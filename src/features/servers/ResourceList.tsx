@@ -6,10 +6,12 @@ import { useShallow } from "zustand/react/shallow"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
+import { ProjectRow } from "@/features/projects/ProjectRow"
 import { useDelayedFlag } from "@/hooks/use-delayed-flag"
 import { copy } from "@/lib/copy"
 import { handleGridKeyDown } from "@/lib/grid-nav"
 import { selectResourceGroups, useAssetStore } from "@/stores/assets"
+import { selectFilteredProjects, useProjectStore } from "@/stores/projects"
 import { useUIStore } from "@/stores/ui"
 import { CliRow, ServerRow } from "./ResourceRow"
 
@@ -54,15 +56,23 @@ export function ResourceList({
   const { byId, ids, freshIds, failed } = useAssetStore(
     useShallow((s) => ({ byId: s.byId, ids: s.ids, freshIds: s.freshIds, failed: s.status === "error" }))
   )
+  const { projectById, projectIds, freshProjectIds } = useProjectStore(
+    useShallow((s) => ({ projectById: s.byId, projectIds: s.ids, freshProjectIds: s.freshIds }))
+  )
   const { servers, clis } = useMemo(() => selectResourceGroups({ byId, ids }, query), [byId, ids, query])
+  const projects = useMemo(
+    () => selectFilteredProjects({ byId: projectById, ids: projectIds }, byId, query),
+    [projectById, projectIds, byId, query]
+  )
   const ui = useUIStore.getState
-  const nothing = servers.length === 0 && clis.length === 0
+  const nothing = projects.length === 0 && servers.length === 0 && clis.length === 0
 
   useEffect(() => {
-    const id = useUIStore.getState().returnFocusId
+    const { returnFocusId: id, returnFocusKind: kind } = useUIStore.getState()
     if (!id) return
     useUIStore.getState().clearReturnFocus()
-    document.querySelector<HTMLElement>(`[data-asset-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: false })
+    const attr = kind === "project" ? "data-project-id" : "data-asset-id"
+    document.querySelector<HTMLElement>(`[${attr}="${CSS.escape(id)}"]`)?.focus({ preventScroll: false })
   }, [])
 
   return (
@@ -92,6 +102,15 @@ export function ResourceList({
             </div>
           ) : (
             <>
+              {projects.length > 0 && (
+                <Group id="group-projects" title={copy.servers.groupProjects} count={projects.length} empty={null}>
+                  <AnimatePresence initial={false}>
+                    {projects.map((p) => (
+                      <ProjectRow key={p.id} project={p} fresh={freshProjectIds.includes(p.id)} />
+                    ))}
+                  </AnimatePresence>
+                </Group>
+              )}
               {(servers.length > 0 || !query) && (
                 <Group
                   id="group-servers"

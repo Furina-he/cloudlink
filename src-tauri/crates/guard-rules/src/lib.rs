@@ -4,14 +4,16 @@
 mod cli;
 mod execution;
 pub mod github;
-pub mod protocol;
 mod redact;
 pub mod routes;
 pub mod runtime;
 mod shell;
 mod ssh;
 
-pub use execution::{evaluate_execution, managed_runner_invocation, runtime_modification};
+pub use execution::{
+    evaluate_execution, managed_runner_args, managed_runner_invocation, priority as reason_priority,
+    runtime_modification,
+};
 
 /// Fixed check used by the runner to supply `--force` only to approved destructive
 /// Cloudflare commands, so non-interactive `cf` cannot stop at `Aborted.`.
@@ -116,7 +118,7 @@ fn push(out: &mut Vec<Decision>, resource: &Value, reason_id: Option<&'static st
     let asset_id = resource["id"].as_str().unwrap_or_default();
     if let Some(existing) = out.iter_mut().find(|d| d.asset_id == asset_id) {
         // One log per resource per Bash call. A denial wins over every allowance.
-        if !allowed || existing.allowed && reason_id.is_some() {
+        if !allowed && (existing.allowed || execution::priority(reason_id) > execution::priority(existing.reason_id)) {
             existing.allowed = allowed;
             existing.reason_id = reason_id;
         }
@@ -188,7 +190,7 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
                 );
                 // Forwarding, ProxyCommand/HostName and other unsupported client options
                 // are SSH configuration changes, not ordinary unparsed commands.
-                let reason = if invocation.unsupported && reason != Some("interactive") {
+                let reason = if invocation.unsupported && !matches!(reason, Some("interactive" | "credential-read")) {
                     Some("ssh-config")
                 } else {
                     reason
@@ -299,10 +301,10 @@ pub fn deny_output(decisions: &[Decision]) -> Option<Value> {
             "Changing CloudLink's running checks or stopping its process is forbidden while CloudLink is running."
         }
         "execution-channel" => {
-            "This resource uses CloudLink's execution channel while CloudLink is running, in both modes. Use the quoted runner and stable asset ID from the resource's Skill details."
+            "Use the CloudLink runner and stable asset ID in the resource details. Choose query for reads, auto for Auto-Ops changes, exec for routine confirmation or danger for high risk. A change pauses when one-time consent cannot be verified."
         }
         "runtime-invalid" | "runtime-not-ready" => {
-            "CloudLink's running checks are unavailable or could not be verified. Do not treat an unavailable coordinator or policy as an exit; retry after checking CloudLink's status."
+            "CloudLink could not verify the local policy and routes. Check the runner status before retrying."
         }
         "github-repo-delete" => "Deleting a managed GitHub repository is forbidden in every mode.",
         "github-default-force" => {

@@ -1,0 +1,112 @@
+# {{ heading }}
+
+> Mode: {{ mode }}
+
+## Connect
+{% if execution %}
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:
+
+    {{ execution }}
+{% if execution_ps %}
+
+PowerShell:
+
+    {{ execution_ps }}
+{% endif %}
+{% else %}
+- Run `{{ binary }} <command>` in the local shell; it is already logged in. Never print or export its credentials.
+{% endif %}
+{% if provider_note %}
+- {{ provider_note }}
+{% endif %}
+{% if github %}
+- Host: {{ github_host }}
+- Owner: {{ github_owner or "not verified; preserve the historical selection" }}
+- Effective `gh` login in this environment: {{ github_identity or "not verified" }}
+- Snapshot: {{ github_status or "not verified" }}. The owner is not the login identity; never switch accounts to expand access. A `gh` login does not identify SSH Git or custom Git credential helpers.
+{% elif account %}
+- Account: {{ account }}
+- {{ account_flag }}
+{% endif %}
+{% if role %}
+- Role: {{ role }}
+{% endif %}
+{% if rules %}
+
+## Guardrails (must follow)
+{% for r in rules %}
+{{ loop.index }}. {{ r }}
+{% endfor %}
+{% endif %}
+
+{% if github %}
+## Repositories
+{% if github_auto %}
+Auto scope follows the verified owner: current and future repositories this environment's login can access, including private repositories, except the excluded stable IDs below. Repository renames do not remove an exclusion; a repository transferred out of the owner is no longer in scope. This table is a known snapshot, not an exhaustive future list.
+{% if github_excluded %}
+Excluded stable repository IDs: {{ github_excluded | join(", ") }}.
+{% endif %}
+{% else %}
+Manual scope: only the selected stable repository IDs represented below. Historical selections never expand automatically; an unverified owner must be confirmed in CloudLink, not inferred from names.
+{% endif %}
+A valid login does not mean the repository scope was completely verified. Partial, offline or denied refreshes preserve known history and cannot enlarge authorization. Refresh through this read-only metadata entry before relying on a new repository, changed identity or deployment relation; failure is not permission to switch accounts or broaden scope:
+
+    {{ discover }}
+{% if discover_ps %}
+
+PowerShell:
+
+    {{ discover_ps }}
+{% endif %}
+
+| Repository | Default branch | Visibility |
+| --- | --- | --- |
+{% for r in repos %}
+| {{ r.name }} | {{ r.branch }} | {{ r.visibility }} |
+{% endfor %}
+
+Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch cannot be approved. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.
+{% if git %}
+For the specifically checked high-risk Git operations, use `--tool git` and explicit Git arguments/branch; the runner verifies the actual push remote and repository. This is not an arbitrary local-program runner:
+
+    {{ git }}
+{% if git_ps %}
+
+PowerShell:
+
+    {{ git_ps }}
+{% endif %}
+{% endif %}
+{% else %}
+{% if cloud_auto %}
+## Resources
+Auto scope follows this account: current and future resources this account can access (including products not listed below), except any excluded items.
+{% if cloud_excluded %}
+Excluded resources (do not touch): {{ cloud_excluded | join(", ") }}.
+{% endif %}
+{% if scope %}
+
+Known snapshot (not an exhaustive list):
+
+| Kind | Name | Linked server |
+| --- | --- | --- |
+{% for s in scope %}
+| {{ s.kind }} | {{ s.name }} | {{ s.linked }} |
+{% endfor %}
+{% endif %}
+{% else %}
+## Scope
+Only operate on these resources; ask the user before touching anything else in the account.
+
+| Kind | Name | Linked server |
+| --- | --- | --- |
+{% for s in scope %}
+| {{ s.kind }} | {{ s.name }} | {{ s.linked }} |
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if notes %}
+
+## Notes
+{{ notes }}
+{% endif %}

@@ -15,7 +15,6 @@ import type {
 import { CLI_BINARY, installMethods } from "@/lib/cliProviders"
 import { cliAccounts } from "./fixtures"
 import { githubHandlers } from "./handlers-github"
-import { cancelMockExecutions } from "./handlers-execution"
 import {
   cliById,
   compileUnits,
@@ -188,7 +187,6 @@ async function saveCloudScope(req: CloudScopeSaveRequest) {
     old.mode === req.mode &&
     JSON.stringify([...old.selectedIds].sort()) === JSON.stringify(selectedIds) &&
     JSON.stringify([...old.excludedIds].sort()) === JSON.stringify(excludedIds)
-  if (!same) cancelMockExecutions(req.assetId)
   const next: CloudScopeConfig = {
     ...old,
     mode: req.mode,
@@ -220,7 +218,6 @@ async function setScope(assetId: string, selectedIds: string[]) {
   }
   if (selectedIds.some((id) => !asset.cli.scope.some((item) => item.id === id)))
     fail("cli-scope-failed")
-  if (asset.cli.scope.some((item) => item.selected !== selectedIds.includes(item.id))) cancelMockExecutions(assetId)
   asset.cli.scope = asset.cli.scope.map((x) => ({
     ...x,
     selected: selectedIds.includes(x.id),

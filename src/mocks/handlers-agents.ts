@@ -4,7 +4,6 @@ import { emit } from "@tauri-apps/api/event"
 import type { AddCustomTargetRequest, BackupReason, Delivery, EnvId, PreviewRequest, SkillConfig, Target } from "@/bindings"
 import * as fx from "./fixtures"
 import { compileSkill } from "./lint"
-import { cancelMockExecutions } from "./handlers-execution"
 import { deriveRelations, withHidden } from "./relations"
 import { agentKeyOf, db, directoryMembers, draftToAsset, emitCompiled, emitDeliveries, fail, includedIn, logActivity, newId, now, physicalUnit, recompile, sleep } from "./state"
 
@@ -12,7 +11,7 @@ import { agentKeyOf, db, directoryMembers, draftToAsset, emitCompiled, emitDeliv
 function previewSkill(req: PreviewRequest) {
   const list = includedIn(req.envId, req.agentKey)
   const assets = req.asset ? [...list.filter((a) => a.id !== req.asset!.id), draftToAsset(req.asset)] : list
-  return compileSkill(req.envId, req.agentKey, assets, req.config ?? db.skillConfig, db.settings)
+  return compileSkill(req.envId, req.agentKey, assets, req.config ?? db.skillConfig, db.settings, db.projects)
 }
 
 function saveSkillConfig(input: SkillConfig) {
@@ -29,13 +28,10 @@ async function setTargetEnabled(id: string, enabled: boolean) {
 async function setTargetsEnabled(ids: string[], enabled: boolean) {
   const targets = ids.map(targetById)
   await sleep(300)
-  let changed = false
   for (const t of targets) {
-    if (t.enabled !== enabled) changed = true
     t.enabled = enabled
     t.detected = t.detected || enabled
   }
-  if (changed) cancelMockExecutions()
   for (const t of targets) {
     if (!enabled) {
       const members = directoryMembers(t)
@@ -73,7 +69,6 @@ function addCustomTarget(req: AddCustomTargetRequest) {
 
 function removeCustomTarget(id: string) {
   const t = targetById(id)
-  cancelMockExecutions()
   db.targets = db.targets.filter((x) => x.id !== id)
   // 目标没了，副本记录一并删除；冲突的目录不是 CloudLink 的，只是不再跟踪，文件不动
   db.deliveries = db.deliveries.filter((d) => d.targetId !== id)

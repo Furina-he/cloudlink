@@ -13,11 +13,11 @@ fn decision(action: &str, reason: Option<&str>) -> Value {
     result
 }
 
-fn result(reason: Option<&'static str>) -> Value {
+pub fn priority(reason: Option<&str>) -> u8 {
     match reason {
-        None => decision("allow", None),
+        None => 0,
         Some(
-            reason @ ("credential-read"
+            "credential-read"
             | "cli-env-export"
             | "cli-account"
             | "cli-scope"
@@ -25,9 +25,21 @@ fn result(reason: Option<&'static str>) -> Value {
             | "github-repo-delete"
             | "github-default-force"
             | "runtime-protected"
-            | "execution-input-invalid"),
-        ) => decision("deny", Some(reason)),
-        Some(reason) => decision("ask", Some(reason)),
+            | "execution-input-invalid",
+        ) => 3,
+        Some(
+            "volume-delete" | "data-delete" | "cli-destroy" | "github-delete" | "host-reboot" | "firewall"
+            | "ssh-config" | "critical-service" | "opaque-script",
+        ) => 2,
+        Some(_) => 1,
+    }
+}
+
+fn result(reason: Option<&'static str>) -> Value {
+    match priority(reason) {
+        0 => decision("allow", None),
+        3 => decision("deny", reason),
+        _ => decision("ask", reason),
     }
 }
 
@@ -138,18 +150,20 @@ fn runtime_modification_inner(policy: &Value, command: &str, depth: usize) -> bo
 /// Recognize this installed executable only, not another file with its basename.
 /// A chain containing another command is not skipped wholesale by the hook.
 pub fn managed_runner_invocation(command: &str, installed: &str) -> bool {
+    managed_runner_args(command, installed).is_some()
+}
+
+pub fn managed_runner_args(command: &str, installed: &str) -> Option<Vec<String>> {
     let parsed = shell::parse(command);
     if parsed.unparsed || parsed.expansion || parsed.commands.len() != 1 {
-        return false;
+        return None;
     }
     let simple = &parsed.commands[0];
     if shell::writes_redirect(simple) {
-        return false;
+        return None;
     }
     let i = shell::executable(&simple.words);
-    let Some(program) = simple.words.get(i) else {
-        return false;
-    };
+    let program = simple.words.get(i)?;
     let normalize = |text: &str| {
         let text = text.strip_prefix("\\\\?\\").unwrap_or(text).replace('\\', "/");
         if cfg!(windows) { text.to_lowercase() } else { text }
@@ -165,11 +179,14 @@ pub fn managed_runner_invocation(command: &str, installed: &str) -> bool {
     } else {
         None
     };
-    (program == installed || wsl.as_ref() == Some(&program))
-        && simple
-            .words
-            .get(i + 1)
-            .is_some_and(|word| ["exec", "wait", "put", "get", "discover", "status"].contains(&word.as_str()))
+    ((program == installed || wsl.as_ref() == Some(&program))
+        && simple.words.get(i + 1).is_some_and(|word| {
+            [
+                "query", "auto", "exec", "danger", "put", "get", "discover", "status", "memory", "handoff",
+            ]
+            .contains(&word.as_str())
+        }))
+    .then(|| simple.words[i + 1..].to_vec())
 }
 
 pub fn evaluate_execution(resource: &Value, kind: &str, args: &[String], tool: Option<&str>) -> Value {
@@ -472,6 +489,14 @@ mod tests {
     fn runner_recognition_requires_exact_installed_path_and_one_call() {
         assert!(managed_runner_invocation(
             "'D:/fixture/bin/cloudlink-guard.exe' exec --asset ast_1 -- uptime",
+            "D:/fixture/bin/cloudlink-guard.exe"
+        ));
+        assert!(managed_runner_invocation(
+            "'D:/fixture/bin/cloudlink-guard.exe' memory index --env 'windows' --target 'claude-code'",
+            "D:/fixture/bin/cloudlink-guard.exe"
+        ));
+        assert!(managed_runner_invocation(
+            "'D:/fixture/bin/cloudlink-guard.exe' handoff save --env 'windows' --target 'claude-code' --title 'Deploy' --next-step 'Verify ssh prod uptime'",
             "D:/fixture/bin/cloudlink-guard.exe"
         ));
         assert!(!managed_runner_invocation(

@@ -13,8 +13,9 @@ const VIEWS: { name: string; query?: string; empty?: boolean; open: (page: Page)
     query: "?mock=empty",
     empty: true,
     open: async (page) => {
+      await expect(page.getByRole("heading", { name: "添加第一项资源或项目" })).toBeVisible()
       await expect(page.getByRole("button", { name: "从 ~/.ssh/config 导入 · 3 台" })).toBeVisible()
-      await expect(page.getByText("看看服务器的磁盘还剩多少", { exact: true })).toBeVisible()
+      await expect(page.getByText("看看服务器的磁盘还剩多少，或检查这个项目的线上部署状态", { exact: true })).toBeVisible()
       await expect(page.getByRole("button", { name: "复制示例" })).toHaveCount(0)
     },
   },

@@ -1,4 +1,4 @@
-import { ChevronRightIcon, FileInputIcon, ServerIcon } from "lucide-react"
+import { ChevronRightIcon, FileInputIcon, FolderGit2Icon, ServerIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -9,11 +9,14 @@ import { BrandTile } from "@/components/app/StatusDot"
 import { useScrollRestore, useViewTitleFocus } from "@/components/app/ViewShell"
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { NewProjectForm } from "@/features/projects/NewProjectForm"
+import { ProjectDetail } from "@/features/projects/ProjectDetail"
 import { CLI_BINARY, CLI_PROVIDERS, CLOUD_PROVIDERS, CODE_HOSTS } from "@/lib/cliProviders"
 import { copy } from "@/lib/copy"
 import { cn } from "@/lib/utils"
 import { cliEnvStatus, useAssetStore } from "@/stores/assets"
 import { useCliStore } from "@/stores/cli"
+import { useProjectStore } from "@/stores/projects"
 import { useUIStore, type CreateKind } from "@/stores/ui"
 import { CliDetail } from "./CliDetail"
 import { CreateHeader } from "./CreateParts"
@@ -108,6 +111,16 @@ function TypePicker() {
       {/* 对话框这一步只限最大高度（按内容定高），视口的 100% 高度算不出来，改由 flex 分配，内容超出时才能滚动 */}
       <ScrollArea className="flex min-h-0 flex-1 flex-col *:data-[slot=scroll-area-viewport]:min-h-0 *:data-[slot=scroll-area-viewport]:flex-1">
         <div className="flex flex-col gap-5 p-4 pb-6">
+          <RowGroup id="pick-projects" title={copy.create.groups.projects}>
+            <TypeRow
+              icon={<FolderGit2Icon className="size-4" />}
+              title={copy.create.projectPick}
+              blurb={copy.create.projectPickBlurb}
+              status={copy.create.projectPickStatus}
+              tone="muted"
+              onPick={() => ui().startCreate("project")}
+            />
+          </RowGroup>
           <RowGroup id="pick-servers" title={copy.create.groups.servers}>
             <TypeRow icon={<ServerIcon className="size-4" />} title={copy.create.ssh} blurb={copy.create.sshPick} first onPick={() => ui().startCreate("ssh")} />
             {importable > 0 && (
@@ -138,6 +151,7 @@ function TypePicker() {
 
 function Creating({ kind }: { kind: CreateKind }) {
   if (kind === "pick") return <TypePicker />
+  if (kind === "project") return <NewProjectForm />
   if (kind === "ssh") return <NewServerForm />
   return <NewCliForm key={kind} provider={kind} />
 }
@@ -177,15 +191,23 @@ function CreateDialog() {
 export function ServersView({ focusTitle }: { focusTitle: boolean }) {
   const status = useAssetStore((s) => s.status)
   const count = useAssetStore((s) => s.ids.length)
-  const loading = (status === "idle" || status === "loading") && count === 0
-  const empty = !loading && count === 0 && status !== "error"
+  const projectStatus = useProjectStore((s) => s.status)
+  const projectCount = useProjectStore((s) => s.ids.length)
+  const loading = ((status === "idle" || status === "loading") && count === 0) || ((projectStatus === "idle" || projectStatus === "loading") && count === 0 && projectCount === 0)
+  const empty = !loading && count === 0 && projectCount === 0 && status !== "error" && projectStatus !== "error"
   const selectedAssetId = useUIStore((s) => s.selectedAssetId)
+  const selectedProjectId = useUIStore((s) => s.selectedProjectId)
   const asset = useAssetStore((s) => (selectedAssetId ? s.byId[selectedAssetId] : undefined))
+  const project = useProjectStore((s) => (selectedProjectId ? s.byId[selectedProjectId] : undefined))
 
   return (
     <>
       {empty ? (
         <FirstLaunch focusTitle={focusTitle} />
+      ) : project ? (
+        <div className="mx-auto flex min-h-0 w-full max-w-190 flex-1 flex-col">
+          <ProjectDetail key={project.id} project={project} />
+        </div>
       ) : asset ? (
         <div className="mx-auto flex min-h-0 w-full max-w-190 flex-1 flex-col">
           {asset.type === "vps" ? <ServerDetail key={asset.id} asset={asset} /> : <CliDetail key={asset.id} asset={asset} />}

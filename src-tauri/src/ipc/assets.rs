@@ -823,7 +823,9 @@ impl Backend {
             }
             self.database()?.delete_asset_with_password_cleanup(id)?;
             self.write_managed_configs()?;
-            self.publish_locked()?
+            let statuses = self.publish_locked()?;
+            self.maintain_memory_locked();
+            statuses
         };
         self.retry_credential_cleanup();
         Ok(DeleteResult { statuses })

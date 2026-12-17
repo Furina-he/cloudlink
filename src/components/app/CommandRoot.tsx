@@ -4,6 +4,7 @@ import {
   CircleArrowUpIcon,
   EyeIcon,
   FileInputIcon,
+  FolderGit2Icon,
   FolderMinusIcon,
   FolderSyncIcon,
   PackageIcon,
@@ -30,6 +31,7 @@ import { copy, type ViewId } from "@/lib/copy"
 import { KEY_HINT } from "@/lib/hotkeys"
 import { handleOf, useAssetStore } from "@/stores/assets"
 import { isProbing, useProbeStore } from "@/stores/probe"
+import { useProjectStore } from "@/stores/projects"
 import { openPreviewHere, useUIStore, VIEWS } from "@/stores/ui"
 import { showReminder, useUpdateStore } from "@/stores/update"
 import type { CommandPage } from "./CommandMenu"
@@ -47,6 +49,12 @@ function openServer(id: string) {
   const ui = useUIStore.getState()
   if (ui.view === "servers") ui.selectAsset(id)
   else ui.setView("servers", { then: () => useUIStore.getState().selectAsset(id, { force: true }) })
+}
+
+function openProject(id: string) {
+  const ui = useUIStore.getState()
+  if (ui.view === "servers") ui.selectProject(id)
+  else ui.setView("servers", { then: () => useUIStore.getState().selectProject(id, { force: true }) })
 }
 
 /**
@@ -97,6 +105,7 @@ function CurrentActions({ asset, probing, close }: { asset: Asset; probing: bool
 /** 命令面板的首页（PRD 6.9）。「当前资源」是资源视图里选中的那项 */
 export function RootPage({ close, goPage }: { close: () => void; goPage: (p: CommandPage) => void }) {
   const assets = useAssetStore(useShallow((s) => s.ids.map((id) => s.byId[id])))
+  const projects = useProjectStore(useShallow((s) => s.ids.map((id) => s.byId[id])))
   const selectedId = useUIStore((s) => (s.creating ? null : s.selectedAssetId))
   const current = useAssetStore((s) => (selectedId ? s.byId[selectedId] : undefined))
   const probing = useProbeStore((s) => (current ? isProbing(s, current.id) : false))
@@ -126,6 +135,12 @@ export function RootPage({ close, goPage }: { close: () => void; goPage: (p: Com
             </CommandItem>
           )
         })}
+        {projects.map((p) => (
+          <CommandItem key={p.id} value={`${p.name} ${p.summary} ${p.id}`} onSelect={run(() => openProject(p.id))}>
+            <FolderGit2Icon />
+            <span className="truncate">{p.name}</span>
+          </CommandItem>
+        ))}
         {assets.map((a) => (
           <CommandItem key={a.id} value={`${a.name} ${handleOf(a)} ${a.id}`} onSelect={run(() => openServer(a.id))}>
             {a.type === "cli" ? <ProviderMark provider={a.cliProvider} /> : <ServerIcon />}
@@ -134,6 +149,10 @@ export function RootPage({ close, goPage }: { close: () => void; goPage: (p: Com
         ))}
       </CommandGroup>
       <CommandGroup heading={copy.command.groups.servers}>
+        <CommandItem value={copy.command.actions.newProject} onSelect={run(() => ui().startCreate("project"))}>
+          <FolderGit2Icon />
+          {copy.command.actions.newProject}
+        </CommandItem>
         <CommandItem value={copy.command.actions.newServer} onSelect={run(() => ui().startCreate("ssh"))}>
           <PlusIcon />
           {copy.command.actions.newServer}

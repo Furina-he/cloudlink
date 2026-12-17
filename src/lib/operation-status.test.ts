@@ -11,8 +11,9 @@ describe("许可和执行结果分开", () => {
     expect(operationStatus(operation())).toEqual({ text: copy.feed.allowed, tone: "off" })
     expect(operationStatus(operation({ source: "hook", executionState: "succeeded", exitCode: 0 }))).toEqual({ text: copy.feed.allowed, tone: "off" })
   })
-  it("已允许、执行中都不显示绿色成功", () => {
-    for (const state of ["waiting", "approved", "dispatching", "running"] as const) expect(operationStatus(operation({ source: "runner", checked: true, executionState: state })).tone).toBe("off")
+  it("旧审批已失效，已派发的旧请求结果未知", () => {
+    for (const state of ["waiting", "approved"] as const) expect(operationStatus(operation({ source: "runner", checked: true, executionState: state })).tone).toBe("off")
+    for (const state of ["dispatching", "running"] as const) expect(operationStatus(operation({ source: "runner", checked: true, executionState: state })).tone).toBe("warn")
   })
   it("只有已受检且实际退出0的runner结果显示成功", () => {
     expect(operationStatus(operation({ source: "runner", checked: true, executionState: "succeeded", exitCode: 0 })).tone).toBe("ok")

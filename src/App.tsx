@@ -21,10 +21,11 @@ import { HOTKEY_OPTIONS, HOTKEYS, isModalOpen, SINGLE_KEY_OPTIONS, VIEW_BY_DIGIT
 import { cn } from "@/lib/utils"
 import { useDeliveryStore } from "@/stores/deliveries"
 import { useGuardStore } from "@/stores/guard"
+import { useMemoryStore } from "@/stores/memory"
 import { syncTrayCopy } from "@/stores/backups"
 import { loadAll, useLoadError } from "@/stores/load"
 import { useNotesStore } from "@/stores/notes"
-import { useExecutionStore } from "@/stores/execution"
+import { useTaskStore } from "@/stores/tasks"
 import { togglePreview, useUIStore } from "@/stores/ui"
 
 const VIEW_COMPONENT: Record<ViewId, ComponentType<{ focusTitle: boolean }>> = {
@@ -72,8 +73,13 @@ function useRecheckOnFocus() {
       if (refreshing || document.visibilityState !== "visible") return
       refreshing = true
       try {
-        // F-307/308: these reads import both the shared inbox and guard logs in the backend.
-        await Promise.allSettled([useNotesStore.getState().load(), useGuardStore.getState().load(), useExecutionStore.getState().load()])
+        // F-307/308 & P11c: refresh notes, guard logs, shared memory and tasks.
+        await Promise.allSettled([
+          useNotesStore.getState().load(),
+          useGuardStore.getState().load(),
+          useMemoryStore.getState().refresh(),
+          useTaskStore.getState().refresh(useUIStore.getState().selectedTaskId ?? undefined),
+        ])
       } finally {
         refreshing = false
       }
@@ -113,7 +119,15 @@ function useGlobalHotkeys() {
   useHotkeys(HOTKEYS.focusSearch, () => !isModalOpen() && ui().setSearchOpen(true), SINGLE_KEY_OPTIONS)
   useHotkeys(HOTKEYS.newServer, () => !isModalOpen() && ui().startCreate(), HOTKEY_OPTIONS)
   // Esc 从详情返回列表（PRD 6.9）；浮层打开时交给浮层，输入框里的 Esc 留给输入框
-  useHotkeys(HOTKEYS.escape, () => ui().view === "servers" && !isModalOpen() && ui().closeInspector(), SINGLE_KEY_OPTIONS)
+  useHotkeys(
+    HOTKEYS.escape,
+    () => {
+      if (isModalOpen()) return
+      if (ui().view === "servers") ui().closeInspector()
+      else if (ui().view === "activity" && ui().selectedTaskId) ui().closeTask()
+    },
+    SINGLE_KEY_OPTIONS
+  )
   // 预览开着时它就是最上层的浮层，Ctrl+\ 直接关掉；其余浮层打开时不响应
   useHotkeys(HOTKEYS.preview, () => (ui().previewOpen || !isModalOpen()) && togglePreview(), HOTKEY_OPTIONS)
 }

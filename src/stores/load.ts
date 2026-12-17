@@ -2,11 +2,13 @@
 import { useAssetStore } from "./assets"
 import { useDeliveryStore } from "./deliveries"
 import { useGuardStore } from "./guard"
+import { useMemoryStore } from "./memory"
 import { useNotesStore } from "./notes"
-import { useExecutionStore } from "./execution"
+import { useProjectStore } from "./projects"
 import { useSettingsStore } from "./settings"
 import { useSkillStore } from "./skills"
 import { useTargetStore } from "./targets"
+import { useTaskStore } from "./tasks"
 import { useUpdateStore } from "./update"
 
 export function loadAll() {
@@ -17,11 +19,13 @@ export function loadAll() {
     .detect()
     .then(() => useAssetStore.getState().refresh())
   void useAssetStore.getState().load()
+  void useProjectStore.getState().load()
   void useSkillStore.getState().load()
   void useDeliveryStore.getState().load()
   void useGuardStore.getState().load()
   void useNotesStore.getState().load()
-  void useExecutionStore.getState().load()
+  void useMemoryStore.getState().load()
+  void useTaskStore.getState().load()
   void useSettingsStore.getState().load()
   // 检查更新失败不打扰用户（F-406），不计入下面的加载错误
   void useUpdateStore.getState().load()
@@ -31,12 +35,14 @@ export function loadAll() {
 export function useLoadError() {
   const errors = [
     useAssetStore((s) => s.error),
+    useProjectStore((s) => s.error),
     useTargetStore((s) => s.error),
     useSkillStore((s) => s.error),
     useDeliveryStore((s) => s.error),
     useGuardStore((s) => s.error),
     useNotesStore((s) => s.error),
-    useExecutionStore((s) => s.error),
+    useMemoryStore((s) => s.error),
+    useTaskStore((s) => s.error),
     useSettingsStore((s) => s.error),
   ]
   return errors.find(Boolean) ?? null

@@ -1,30 +1,21 @@
 //! CloudLink 后端（PRD 第八章）
 
 pub mod cli;
-pub mod compile;
-pub mod db;
+pub use cloudlink_core::{
+    compile, db, env, error, fsx, guard, memory, model, new_id, notes, operations, params, paths, proc, projects, time,
+};
 pub mod deliver;
 mod desktop;
-pub mod env;
-pub mod error;
-pub mod fsx;
-pub mod guard;
 pub mod ipc;
-pub mod model;
-pub mod notes;
-pub mod operations;
-pub mod paths;
 pub mod probe;
-pub mod proc;
 pub mod secret;
 pub mod ssh;
-pub mod time;
 pub mod tray;
 pub mod update;
 mod window_chrome;
 
 #[cfg(test)]
-pub mod testkit;
+pub use cloudlink_core::testkit;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -104,7 +95,6 @@ pub fn run() {
             }
             app.manage(backend);
             app.manage(Arc::new(tray::TrayState::default()));
-            tray::register_execution_notifications(app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -113,6 +103,11 @@ pub fn run() {
             ipc::commands::list_assets,
             ipc::commands::save_asset,
             ipc::commands::delete_asset,
+            ipc::commands::list_projects,
+            ipc::commands::discover_project_candidates,
+            ipc::commands::save_project,
+            ipc::commands::verify_project,
+            ipc::commands::delete_project,
             ipc::commands::import_hosts,
             ipc::commands::test_connection,
             ipc::commands::cancel_connection_test,
@@ -136,9 +131,6 @@ pub fn run() {
             ipc::commands::get_github_scope,
             ipc::commands::save_github_scope,
             ipc::commands::get_runtime_status,
-            ipc::commands::list_execution_requests,
-            ipc::commands::respond_execution,
-            ipc::commands::cancel_execution,
             ipc::commands::open_env_terminal,
             ipc::commands::start_probe,
             ipc::commands::cancel_probe,
@@ -167,6 +159,18 @@ pub fn run() {
             ipc::commands::list_notes,
             ipc::commands::merge_notes,
             ipc::commands::dismiss_notes,
+            ipc::commands::get_memory_overview,
+            ipc::commands::list_memory_revisions,
+            ipc::commands::save_memory_entry,
+            ipc::commands::revert_memory_entry,
+            ipc::commands::delete_memory_entry,
+            ipc::commands::run_memory_maintenance,
+            ipc::commands::promote_legacy_note,
+            ipc::commands::list_tasks,
+            ipc::commands::get_task_detail,
+            ipc::commands::save_task,
+            ipc::commands::update_task_status,
+            ipc::commands::delete_task,
             ipc::commands::list_activity,
             ipc::commands::get_settings,
             ipc::commands::update_settings,
@@ -219,9 +223,4 @@ pub fn run() {
             backend.cancel_all_jobs();
         }
     });
-}
-
-/// 带前缀的 ULID，例如 `ast_01JB3Q8Z6W…`
-pub fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}", ulid::Ulid::generate())
 }

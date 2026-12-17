@@ -3,7 +3,7 @@
 // preview cannot drift from what CloudLink really writes.
 import { describe, expect, it } from "vitest"
 
-import type { Asset, CliAsset, ServerAsset } from "@/bindings"
+import type { Asset, CliAsset, Project, ServerAsset } from "@/bindings"
 import goldenExecution from "../../src-tauri/tests/golden/windows-claude-code-cli/cloudlink-servers/references/execution.md?raw"
 import goldenHealthCheck from "../../src-tauri/tests/golden/windows-claude-code-cli/cloudlink-servers/references/health-check.md?raw"
 import goldenSkill from "../../src-tauri/tests/golden/windows-claude-code-cli/cloudlink-servers/SKILL.md?raw"
@@ -29,14 +29,17 @@ describe("mock Skill renderer", () => {
 
   it("keeps the fixed sections identical to the compiler's golden SKILL.md", () => {
     const want = golden("SKILL.md")
-    for (const [from, to] of [["## Modes", "## Rules for every resource"], ["## Health check", "## Notes for next time"]]) {
+    for (const [from, to] of [["## Modes", "## Rules for every resource"], ["## Health check", "## Shared memory and handoff"]]) {
       expect(section(skill, from, to)).toBe(section(want, from, to))
     }
+    expect(anyRunner(skill.slice(skill.indexOf("## Shared memory and handoff")))).toBe(
+      anyRunner(want.slice(want.indexOf("## Shared memory and handoff")))
+    )
     expect(skill).toContain("\n## Rules for every resource\n1. Never read or print credential files")
     expect(skill).not.toMatch(/\| Mode \||\| Env \||full exit|While CloudLink runs|Production \|/)
   })
 
-  it("renders the waiting reference exactly like the compiler", () => {
+  it("renders the graded execution reference exactly like the compiler", () => {
     expect(anyRunner(file(rendered, "references/execution.md"))).toBe(anyRunner(golden("references/execution.md")))
     expect(rendered.files.at(-1)!.path).toBe("references/health-check.md")
     expect(file(rendered, "references/health-check.md")).toBe(golden("references/health-check.md"))
@@ -137,5 +140,97 @@ describe("mock Skill renderer", () => {
     expect(big.budget.descriptionChars).toBeLessThanOrEqual(1024)
     expect(big.budget.descriptionTrimmed).toBe(true)
     expect(big.lint.some((l) => l.id === "description-too-long" || l.id === "body-too-long")).toBe(false)
+  })
+
+  it("renders only confirmed authorized project links and never leaks local workspace paths (P11b)", () => {
+    const cf = assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")!
+    const project: Project = {
+      id: "prj_web",
+      name: "CloudLink 官网",
+      summary: "官网与下载服务",
+      revision: 1,
+      workspaces: [
+        {
+          id: "ws_web",
+          deviceId: "local",
+          deviceLabel: "本机",
+          envId: "windows",
+          path: "D:\\secret-local-workspace\\cloudlink\\website",
+          label: "website/",
+          mode: "confirm-changes",
+          remoteAccess: {
+            enabled: false,
+            readFiles: false,
+            editFiles: false,
+            runCommands: false,
+            delegateOnly: false,
+            summaryOnly: false,
+          },
+          status: "ok",
+          createdAt: "2026-12-17T00:00:00Z",
+          updatedAt: "2026-12-17T00:00:00Z",
+        },
+      ],
+      links: [
+        {
+          id: "lnk_ok",
+          assetId: cf.id,
+          scopeItemId: "worker_gateway",
+          scopeItemName: "api-gateway",
+          scopeItemKind: "worker",
+          role: "deployment",
+          source: "workspace-metadata",
+          evidence: { id: "workspace-cloudflare-worker", params: { file: "cloudflare.config.ts", name: "api-gateway" } },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: "2026-12-17T00:00:00Z",
+          updatedAt: "2026-12-17T00:00:00Z",
+        },
+        {
+          id: "lnk_excluded",
+          assetId: cf.id,
+          scopeItemId: "pages_docs",
+          scopeItemName: "docs-site",
+          scopeItemKind: "pages",
+          role: "deployment",
+          source: "manual",
+          evidence: { id: "manual" },
+          status: "confirmed",
+          verification: "valid",
+          createdAt: "2026-12-17T00:00:00Z",
+          updatedAt: "2026-12-17T00:00:00Z",
+        },
+        {
+          id: "lnk_cand",
+          assetId: cf.id,
+          scopeItemId: "zone_example",
+          scopeItemName: "example.com",
+          scopeItemKind: "zone",
+          domain: "example.com",
+          role: "domain",
+          source: "workspace-metadata",
+          evidence: { id: "workspace-cloudflare-domain", params: { file: "cloudflare.config.ts", domain: "example.com", zone: "example.com" } },
+          status: "candidate",
+          verification: "valid",
+          createdAt: "2026-12-17T00:00:00Z",
+          updatedAt: "2026-12-17T00:00:00Z",
+        },
+      ],
+      createdAt: "2026-12-17T00:00:00Z",
+      updatedAt: "2026-12-17T00:00:00Z",
+    }
+
+    const withPrj = renderSkill("windows", [cf], skillConfig, settings, [project])
+    const md = file(withPrj, "SKILL.md")
+    expect(md).toContain("## Projects")
+    expect(md).toContain("CloudLink 官网")
+    expect(md).toContain("`api-gateway`")
+    expect(md).not.toContain("docs-site")
+    expect(md).not.toContain("domain: `example.com`")
+    expect(md).not.toContain("secret-local-workspace")
+    expect(md).not.toContain("D:\\secret-local-workspace")
+
+    const withoutPrj = renderSkill("windows", [cf], skillConfig, settings, [])
+    expect(file(withoutPrj, "SKILL.md")).not.toContain("## Projects")
   })
 })

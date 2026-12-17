@@ -8,8 +8,8 @@ import { SHOTS } from "./helpers"
 test("P8 浏览器服务确实提供当前源码", async ({ request }) => {
   const files = [
     ["src/lib/operation-status.ts", "operation.checked !== true"],
-    ["src/mocks/render.ts", "requestId.ownerToken"],
-    ["src/mocks/handlers-execution.ts", "record(request, false)"],
+    ["src/mocks/render.ts", "suggestedEntry"],
+    ["src/mocks/handlers-execution.ts", "execution-consent-unverified"],
     ["src/lib/copy.ts", '"confirm-changes": "确认变更"'],
     ["src/features/servers/actions.ts", "CONFIRM_REQUIRED"],
     ["src/components/app/InvocationAvatar.tsx", "knownCaller"],
