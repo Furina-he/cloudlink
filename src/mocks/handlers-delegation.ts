@@ -228,7 +228,7 @@ function delegateTask(req: DelegateTaskRequest): Task {
   return task
 }
 
-function switchTaskExecutor(req: SwitchTaskExecutorRequest): Task {
+function switchTaskExecutor(req: SwitchTaskExecutorRequest, workspaceId?: string): Task {
   const task = db.tasks.find((t) => t.id === req.taskId) ?? fail("not-found")
   if (req.expectedRevision !== undefined && req.expectedRevision !== task.revision) {
     fail("task-stale", { revision: task.revision })
@@ -243,8 +243,14 @@ function switchTaskExecutor(req: SwitchTaskExecutorRequest): Task {
     if (!db.executionConfig.allowRemoteDelegation) fail("delegation-disabled")
     const ex = db.executors.find((e) => e.id === req.executorId) ?? fail("executor-unavailable")
     if (!ex.available || !ex.enabled) fail("executor-unavailable")
+    const resolvedWsId =
+      workspaceId ?? task.workspaceId ?? (project?.workspaces.length === 1 ? project.workspaces[0].id : undefined)
+    if (project && project.workspaces.length > 1 && !resolvedWsId) {
+      fail("workspace-invalid")
+    }
     task.executionMode = "delegate"
     task.executorId = ex.id
+    task.workspaceId = resolvedWsId
     task.currentExecutor = { agent: ex.agent, provenance: "delegated-executor" }
     task.deviceLabel = ex.deviceLabel
     task.envId = ex.envId
@@ -331,6 +337,7 @@ export const delegationHandlers: Record<string, (a: Args) => unknown> = {
   update_project_remote_access: (a) => updateProjectRemoteAccess(a.req as UpdateProjectRemoteAccessRequest),
   update_project_execution_pref: (a) => updateProjectExecutionPref(a.req as UpdateProjectExecutionPrefRequest),
   delegate_task: (a) => delegateTask(a.req as DelegateTaskRequest),
-  switch_task_executor: (a) => switchTaskExecutor(a.req as SwitchTaskExecutorRequest),
+  switch_task_executor: (a) =>
+    switchTaskExecutor(a.req as SwitchTaskExecutorRequest, a.workspaceId as string | undefined),
   cancel_task_run: (a) => cancelTaskRun(a.req as CancelTaskRunRequest),
 }

@@ -123,7 +123,7 @@ export type SetAssetRemoteGrantRequest = { clientId: string, assetId: string, ex
  */
 grant?: RemoteAssetGrant, confirmedScopeExpansion: boolean, };
 
-export type TestRemoteClientResult = { ok: boolean, statusCode?: number, latencyMs: number, capabilities: RemoteClientCapabilities, errorId?: string, checkedAt: string, };
+export type TestRemoteClientResult = { ok: boolean, localServerOk: boolean, tunnelRunning: boolean, clientHandshakeVerified: boolean, statusCode?: number, latencyMs: number, capabilities: RemoteClientCapabilities, errorId?: string, checkedAt: string, };
 
 export type UpdateRemoteClientGrantsRequest = { clientId: string, expectedRevision?: number, assetGrants: Array<RemoteAssetGrant>, projectGrants: Array<RemoteProjectGrant>, 
 /**

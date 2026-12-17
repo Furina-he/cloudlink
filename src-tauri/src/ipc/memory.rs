@@ -188,14 +188,16 @@ impl Backend {
         Ok(entry)
     }
 
-    /// 查询持久化任务列表（支持按项目、资源、是否含已结束/已归档筛选）。
+    /// 查询持久化任务列表（先同步后台委派状态与等待设备任务，支持按项目、资源、是否含已结束/已归档筛选）。
     pub fn list_tasks(&self, query: Option<TaskQuery>) -> Result<Vec<Task>> {
+        let _ = self.sync_delegated_runs();
         let db = self.database()?;
         tasks::list_tasks(&db, &VisibilityScope::desktop(), &query.unwrap_or_default())
     }
 
-    /// 查询任务详情（先同步本机操作日志，使关联审计记录即时可见）。
+    /// 查询任务详情（先同步后台委派状态与本机操作日志，使关联审计记录即时可见）。
     pub fn get_task_detail(&self, id: &str) -> Result<TaskDetail> {
+        let _ = self.sync_delegated_runs();
         let _edit = self.edit()?;
         let _ = self.import_operations_locked();
         let db = self.database()?;

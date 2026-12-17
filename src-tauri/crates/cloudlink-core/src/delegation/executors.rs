@@ -94,15 +94,17 @@ impl SystemExecutorProbe {
             .filter(|s| !s.is_empty());
         let help = Self::run_capture(&bin_str, &["exec", "--help"]).unwrap_or_default();
         let can_start = version.is_some() && !help.is_empty();
-        let can_resume = help.contains("resume") || Self::run_capture(&bin_str, &["--help"]).is_some_and(|h| h.contains("resume"));
+        let can_resume = help.contains("resume")
+            || Self::run_capture(&bin_str, &["--help"]).is_some_and(|h| h.contains("resume"));
         let enforces_scope = help.contains("--cd") || help.contains("-C") || help.contains("--sandbox");
+        let has_git = Self::find_windows_binary(&["git.exe", "git"]).is_some();
         let caps = ExecutorCapabilities {
             can_start,
             can_query: can_start,
             can_cancel: can_start,
             can_resume,
             enforces_scope,
-            returns_diff: can_start,
+            returns_diff: can_start && has_git,
             supports_summary_only: can_start,
         };
         let available = can_start && enforces_scope;
@@ -126,7 +128,11 @@ impl SystemExecutorProbe {
             }),
             verified_at: Some(now_iso.into()),
             evidence: Some(if available {
-                "Verified `codex exec` non-interactive & working-directory flags".into()
+                if has_git {
+                    "Verified `codex exec` non-interactive, working-directory flags & local git diff capture".into()
+                } else {
+                    "Verified `codex exec` non-interactive & working-directory flags (git not found; diff capture limited)".into()
+                }
             } else {
                 "Detected `codex` binary but required non-interactive/scope flags were not verified".into()
             }),
@@ -154,14 +160,16 @@ impl SystemExecutorProbe {
         let help = Self::run_capture(&bin_str, &["--help"]).unwrap_or_default();
         let can_start = version.is_some() && (help.contains("--print") || help.contains("-p"));
         let can_resume = help.contains("--resume");
-        let enforces_scope = help.contains("--allowedTools") || help.contains("--permission-mode") || help.contains("--add-dir");
+        let enforces_scope =
+            help.contains("--allowedTools") || help.contains("--permission-mode") || help.contains("--add-dir");
+        let has_git = Self::find_windows_binary(&["git.exe", "git"]).is_some();
         let caps = ExecutorCapabilities {
             can_start,
             can_query: can_start,
             can_cancel: can_start,
             can_resume,
             enforces_scope,
-            returns_diff: can_start,
+            returns_diff: can_start && has_git,
             supports_summary_only: can_start,
         };
         let available = can_start && enforces_scope;
@@ -185,7 +193,11 @@ impl SystemExecutorProbe {
             }),
             verified_at: Some(now_iso.into()),
             evidence: Some(if available {
-                "Verified `claude -p` headless & scoped permission flags".into()
+                if has_git {
+                    "Verified `claude -p` headless, scoped permission flags & local git diff capture".into()
+                } else {
+                    "Verified `claude -p` headless & scoped permission flags (git not found; diff capture limited)".into()
+                }
             } else {
                 "Detected `claude` binary but required print/scope flags were not verified".into()
             }),
@@ -201,9 +213,17 @@ impl SystemExecutorProbe {
     ) -> Executor {
         let id = executor_id(&env.id, agent);
         let distro = env.id.wsl_distro().unwrap_or("WSL");
-        let (bin_name, label, flag_probe) = match agent {
-            AgentBrand::Codex => ("codex", format!("Codex · WSL {distro}"), "codex --version && codex exec --help"),
-            _ => ("claude", format!("Claude Code · WSL {distro}"), "claude --version && claude --help"),
+        let (bin_name, label, help_cmd) = match agent {
+            AgentBrand::Codex => (
+                "codex",
+                format!("Codex · WSL {distro}"),
+                r#""$BIN" --version && printf '__CLOUDLINK_HELP__\n' && "$BIN" exec --help"#,
+            ),
+            _ => (
+                "claude",
+                format!("Claude Code · WSL {distro}"),
+                r#""$BIN" --version && printf '__CLOUDLINK_HELP__\n' && "$BIN" --help"#,
+            ),
         };
         if !env.available {
             return unavailable_executor(
@@ -217,17 +237,11 @@ impl SystemExecutorProbe {
                 now_iso,
             );
         }
-        let check = Self::run_capture(
-            "wsl.exe",
-            &[
-                "-d",
-                distro,
-                "--",
-                "bash",
-                "-lc",
-                &format!("command -v {bin_name} && ({flag_probe}) | head -n 40"),
-            ],
+        // 不截断前 40 行，避免尾部能力标志被误判为不支持；同时核实 git 是否可用
+        let script = format!(
+            r#"BIN=$(command -v {bin_name} 2>/dev/null) || exit 1; printf '%s\n' "$BIN"; if command -v git >/dev/null 2>&1; then printf '__CLOUDLINK_GIT=1__\n'; else printf '__CLOUDLINK_GIT=0__\n'; fi; ({help_cmd}) | head -n 300"#
         );
+        let check = Self::run_capture("wsl.exe", &["-d", distro, "--", "bash", "-lc", &script]);
         let Some(output) = check else {
             return unavailable_executor(
                 id,
@@ -242,13 +256,28 @@ impl SystemExecutorProbe {
         };
         let mut lines = output.lines();
         let bin_path = lines.next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty());
-        let version = lines.next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty());
-        let rest = output.as_str();
-        let enforces_scope = match agent {
-            AgentBrand::Codex => rest.contains("--cd") || rest.contains("--sandbox"),
-            _ => rest.contains("--allowedTools") || rest.contains("--permission-mode") || rest.contains("--print"),
+        let git_marker = lines.next().unwrap_or("");
+        let has_git = git_marker.contains("__CLOUDLINK_GIT=1__");
+        let version = lines
+            .next()
+            .map(|l| l.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "__CLOUDLINK_HELP__");
+        let help = output
+            .split_once("__CLOUDLINK_HELP__")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&output);
+        let can_start = match agent {
+            AgentBrand::Codex => bin_path.is_some() && version.is_some() && !help.trim().is_empty(),
+            _ => bin_path.is_some() && version.is_some() && (help.contains("--print") || help.contains("-p")),
         };
-        let can_start = bin_path.is_some() && version.is_some();
+        let enforces_scope = match agent {
+            AgentBrand::Codex => help.contains("--cd") || help.contains("-C") || help.contains("--sandbox"),
+            _ => {
+                help.contains("--allowedTools")
+                    || help.contains("--permission-mode")
+                    || help.contains("--add-dir")
+            }
+        };
         let available = can_start && enforces_scope;
         Executor {
             id,
@@ -266,14 +295,26 @@ impl SystemExecutorProbe {
                 can_start,
                 can_query: can_start,
                 can_cancel: can_start,
-                can_resume: rest.contains("resume"),
+                can_resume: help.contains("resume"),
                 enforces_scope,
-                returns_diff: can_start,
+                returns_diff: can_start && has_git,
                 supports_summary_only: can_start,
             },
-            unavailable_reason: (!available).then_some(ExecutorUnavailableReason::UnsupportedCli),
+            unavailable_reason: (!available).then_some(if !can_start {
+                ExecutorUnavailableReason::UnsupportedCli
+            } else {
+                ExecutorUnavailableReason::ScopeNotEnforceable
+            }),
             verified_at: Some(now_iso.into()),
-            evidence: Some(format!("Verified via WSL distro {distro}")),
+            evidence: Some(if available {
+                if has_git {
+                    format!("Verified in WSL distro {distro} (non-interactive, scope flags & git diff capture)")
+                } else {
+                    format!("Verified in WSL distro {distro} (non-interactive & scope flags; git unavailable)")
+                }
+            } else {
+                format!("Detected binary in WSL distro {distro} but required CLI/scope flags were not verified")
+            }),
         }
     }
 }

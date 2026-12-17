@@ -96,14 +96,70 @@ fn client_caller(client: &RemoteClient) -> InvocationSource {
     }
 }
 
+fn client_asset_ids(client: &RemoteClient) -> Vec<String> {
+    client
+        .asset_grants
+        .iter()
+        .filter(|g| g.has_any())
+        .map(|g| g.asset_id.clone())
+        .collect()
+}
+
 fn client_visibility(client: &RemoteClient) -> VisibilityScope {
-    VisibilityScope::restricted(
+    VisibilityScope::restricted_with_projects(
+        client_asset_ids(client),
         client
-            .asset_grants
+            .project_grants
             .iter()
             .filter(|g| g.has_any())
-            .map(|g| g.asset_id.clone()),
+            .map(|g| g.project_id.clone()),
     )
+}
+
+fn client_memory_visibility(client: &RemoteClient) -> VisibilityScope {
+    VisibilityScope::restricted_with_projects(
+        client_asset_ids(client),
+        client
+            .project_grants
+            .iter()
+            .filter(|g| g.allow_memory)
+            .map(|g| g.project_id.clone()),
+    )
+}
+
+fn client_handoff_visibility(client: &RemoteClient) -> VisibilityScope {
+    VisibilityScope::restricted_with_projects(
+        client_asset_ids(client),
+        client
+            .project_grants
+            .iter()
+            .filter(|g| g.allow_handoff)
+            .map(|g| g.project_id.clone()),
+    )
+}
+
+/// 将已记录的审计操作关联回指定持久化任务（幂等去重，重试不重复计入）
+fn link_operation_to_task(db: &Db, task_id: Option<&str>, op: &Operation) {
+    let Some(tid) = task_id else {
+        return;
+    };
+    let Ok(Some(mut task)) = db.get_task(tid) else {
+        return;
+    };
+    let mut changed = false;
+    if !task.operation_ids.contains(&op.id) {
+        task.operation_ids.push(op.id.clone());
+        changed = true;
+    }
+    if let Some(last_run) = task.runs.last_mut()
+        && !last_run.operation_ids.contains(&op.id)
+    {
+        last_run.operation_ids.push(op.id.clone());
+        changed = true;
+    }
+    if changed {
+        let _ = db.upsert_task(&task);
+    }
 }
 
 fn project_allows_direct_ws(
@@ -505,6 +561,7 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
                 "expectedRevision": {"type": "integer"},
                 "mode": {"type": "string", "enum": ["direct", "delegate"]},
                 "executorId": {"type": "string"},
+                "workspaceId": {"type": "string"},
                 "reason": {"type": "string"},
                 "idempotencyKey": {"type": "string"}
             },
@@ -726,13 +783,9 @@ pub fn dispatch_tool_call(
         return err_result("remote_unauthorized", "Client connection has been revoked", None);
     }
 
-    let visible_asset_ids: Vec<String> = client
-        .asset_grants
-        .iter()
-        .filter(|g| g.has_any())
-        .map(|g| g.asset_id.clone())
-        .collect();
-    let scope = client_visibility(&client);
+    let visible_asset_ids = client_asset_ids(&client);
+    let memory_scope = client_memory_visibility(&client);
+    let handoff_scope = client_handoff_visibility(&client);
 
     match name {
         "infra_overview" => {
@@ -859,7 +912,7 @@ pub fn dispatch_tool_call(
             }
             let assets = db_guard.list_assets().unwrap_or_default();
             let projects = db_guard.list_projects().unwrap_or_default();
-            match memory::build_index(&db_guard, &scope, project_filter, &assets, &projects, now_secs) {
+            match memory::build_index(&db_guard, &memory_scope, project_filter, &assets, &projects, now_secs) {
                 Ok(idx) => ok_result(serde_json::to_value(idx).unwrap_or(json!({}))),
                 Err(e) => err_result("memory_error", &e.to_string(), None),
             }
@@ -874,7 +927,7 @@ pub fn dispatch_tool_call(
                 return err_result("remote_scope_restricted", "Project memory is not authorized", None);
             }
             let projects = db_guard.list_projects().unwrap_or_default();
-            match memory::read_entries(&db_guard, &scope, id, None, None, pid, topic) {
+            match memory::read_entries(&db_guard, &memory_scope, id, None, None, pid, topic) {
                 Ok(entries) => {
                     let filtered: Vec<Value> = entries
                         .into_iter()
@@ -955,7 +1008,7 @@ pub fn dispatch_tool_call(
                 input,
                 crate::model::memory::MemorySource::Agent,
                 Some(client_caller(&client)),
-                &scope,
+                &memory_scope,
                 now_secs,
             ) {
                 Ok(entry) => ok_result(serde_json::to_value(entry).unwrap_or(json!({}))),
@@ -975,7 +1028,7 @@ pub fn dispatch_tool_call(
                 include_ended: args.get("includeEnded").and_then(Value::as_bool),
                 include_archived: Some(false),
             };
-            match tasks::list_tasks(&db_guard, &scope, &query) {
+            match tasks::list_tasks(&db_guard, &handoff_scope, &query) {
                 Ok(list) => {
                     let projects = db_guard.list_projects().unwrap_or_default();
                     let safe: Vec<Task> = list
@@ -1004,7 +1057,7 @@ pub fn dispatch_tool_call(
             {
                 return err_result("remote_scope_restricted", "Project handoffs are not authorized", None);
             }
-            match tasks::load_handoff(&db_guard, &scope, task_id, pid, aid, false) {
+            match tasks::load_handoff(&db_guard, &handoff_scope, task_id, pid, aid, false) {
                 Ok(mut outcome) => {
                     let projects = db_guard.list_projects().unwrap_or_default();
                     if let Some(t) = outcome.task.as_ref() {
@@ -1078,16 +1131,20 @@ pub fn dispatch_tool_call(
                 executor: Some(client_caller(&client)),
                 channel: Some(TaskChannel::RemoteMcp),
             };
-            match tasks::save_task(&ctx.paths, &db_guard, input, &scope, now_secs) {
+            match tasks::save_task(&ctx.paths, &db_guard, input, &handoff_scope, now_secs) {
                 Ok((task, _)) => ok_result(serde_json::to_value(task).unwrap_or(json!({}))),
                 Err(e) => err_result("handoff_error", &e.to_string(), None),
             }
         }
         "infra_query" | "infra_auto" | "infra_exec" | "infra_exec_dangerous" => {
-            handle_infra_tool(ctx, &db_guard, &client, name, args, supports_elicitation, now_secs)
+            // 释放桌面共享数据库锁，避免确认等待与外部慢查询阻塞其他桌面操作
+            drop(db_guard);
+            handle_infra_tool(ctx, &client, name, args, supports_elicitation, now_secs)
         }
         "ws_list_files" | "ws_read_file" | "ws_search" | "ws_git_inspect" | "ws_edit_file" | "ws_exec" => {
-            handle_workspace_tool(ctx, &db_guard, &client, name, args, supports_elicitation, now_secs)
+            // 释放桌面共享数据库锁，避免确认等待与外部工作区读写/构建命令阻塞其他桌面操作
+            drop(db_guard);
+            handle_workspace_tool(ctx, &client, name, args, supports_elicitation, now_secs)
         }
         "execution_options" => handle_execution_options(&db_guard, &client, args),
         "execution_remember_preference" => handle_remember_preference(&db_guard, &client, args, now_secs),
@@ -1134,7 +1191,6 @@ fn effective_task_return_scope(
 
 fn handle_infra_tool(
     ctx: &McpToolContext,
-    db: &Db,
     client: &RemoteClient,
     tool_name: &str,
     args: &Value,
@@ -1162,7 +1218,7 @@ fn handle_infra_tool(
         return err_result("invalid_params", "args cannot be empty", None);
     }
 
-    let Some(grant) = client.asset_grant(asset_id) else {
+    let Some(grant) = client.asset_grant(asset_id).cloned() else {
         return err_result("remote_scope_restricted", "Resource is not authorized for this client", None);
     };
     let perm_ok = match entry {
@@ -1178,38 +1234,46 @@ fn handle_infra_tool(
             None,
         );
     }
-    let Ok(Some(asset)) = db.get_asset(asset_id) else {
-        return err_result("not_found", "Resource not found", None);
-    };
 
-    // 若关联了处于 read_only_phase 的任务（「先查，改之前问我」），即使资源在 auto-ops 也禁止自动变更
     let task_id = args.get("taskId").and_then(Value::as_str).map(String::from);
-    if entry != "query"
-        && let Some(tid) = &task_id
-        && let Ok(Some(t)) = db.get_task(tid)
-        && t.read_only_phase
-    {
-        return err_result(
-            "read_only_phase_paused",
-            "Task is locked to read-only investigation phase; ask user before starting changes.",
-            Some(json!({ "taskId": tid, "readOnlyPhase": true })),
-        );
-    }
-
     let env_id = args
         .get("envId")
         .and_then(Value::as_str)
         .unwrap_or("windows")
         .to_string();
     let tool = args.get("tool").and_then(Value::as_str).map(String::from);
-    let policy = asset_policy_json(&asset, &env_id);
-    let policy_fp = hash_secret(&serde_json::to_string(&policy).unwrap_or_default());
-    let eval_input = json!({
-        "kind": "exec",
-        "entry": entry,
-        "args": cmd_args,
-        "tool": tool
-    });
+
+    // 1. 短暂持锁读取资产、任务只读阶段限制并做护栏预判；随后立刻释放数据库锁
+    let (asset_name, policy_fp, eval_input, decision) = {
+        let Ok(db) = ctx.db.lock() else {
+            return err_result("internal_error", "Database unavailable", None);
+        };
+        let Ok(Some(asset)) = db.get_asset(asset_id) else {
+            return err_result("not_found", "Resource not found", None);
+        };
+        // 若关联了处于 read_only_phase 的任务（「先查，改之前问我」），即使资源在 auto-ops 也禁止自动变更
+        if entry != "query"
+            && let Some(tid) = &task_id
+            && let Ok(Some(t)) = db.get_task(tid)
+            && t.read_only_phase
+        {
+            return err_result(
+                "read_only_phase_paused",
+                "Task is locked to read-only investigation phase; ask user before starting changes.",
+                Some(json!({ "taskId": tid, "readOnlyPhase": true })),
+            );
+        }
+        let policy = asset_policy_json(&asset, &env_id);
+        let policy_fp = hash_secret(&serde_json::to_string(&policy).unwrap_or_default());
+        let eval_input = json!({
+            "kind": "exec",
+            "entry": entry,
+            "args": cmd_args,
+            "tool": tool
+        });
+        let decision = decide(&policy, &eval_input);
+        (asset.name().to_string(), policy_fp, eval_input, decision)
+    };
 
     let command_display = sanitize_public_text(&cmd_args.join(" "), 512);
     let now_iso = crate::time::format_rfc3339(now_secs);
@@ -1246,10 +1310,12 @@ fn handle_infra_tool(
             diff: None,
             return_scope: Some(grant.return_scope),
         };
-        let _ = db.add_operation(&op);
+        if let Ok(db) = ctx.db.lock() {
+            let _ = db.add_operation(&op);
+            link_operation_to_task(&db, task_id.as_deref(), &op);
+        }
     };
 
-    let decision = decide(&policy, &eval_input);
     match decision {
         Decision::Deny(reason) => {
             record_op(
@@ -1259,7 +1325,11 @@ fn handle_infra_tool(
                 None,
                 None,
             );
-            return err_result("guard_denied", &format!("Operation blocked by CloudLink guard: {reason}"), Some(json!({"reasonId": reason})));
+            return err_result(
+                "guard_denied",
+                &format!("Operation blocked by CloudLink guard: {reason}"),
+                Some(json!({"reasonId": reason})),
+            );
         }
         Decision::WrongEntry(required) => {
             record_op(
@@ -1284,13 +1354,13 @@ fn handle_infra_tool(
         }
         Decision::Allow => {}
         Decision::Confirm => {
-            // 严禁接受模型传入的 confirm_token / approved 字段作为批准证明
+            // 2. 在无数据库锁状态下等待远程客户端单次确认（绝不采信模型参数或 confirm_token）
             let input_digest = hash_secret(&serde_json::to_string(&eval_input).unwrap_or_default());
             let prompt = RemoteConsentPrompt {
                 request_id: request_id.clone(),
                 client_id: client.id.clone(),
                 risk_level: entry.into(),
-                target_name: asset.name().to_string(),
+                target_name: asset_name,
                 action_summary: command_display.clone(),
                 impact_summary: if entry == "danger" {
                     "High-risk operation requires explicit fresh confirmation".into()
@@ -1328,48 +1398,60 @@ fn handle_infra_tool(
                 }
             };
 
-            // 消费许可前重读数据库：核实客户端未撤销、授权修订未漂移、资源模式未收紧
-            let Ok(Some(fresh_client)) = db.get_remote_client(&client.id) else {
-                return err_result("remote_unauthorized", "Client no longer exists", None);
+            // 3. 消费许可前短暂加锁重读数据库：核实客户端未撤销、授权修订未漂移、资源模式未收紧
+            let recheck = {
+                let Ok(db) = ctx.db.lock() else {
+                    return err_result("internal_error", "Database unavailable", None);
+                };
+                let Ok(Some(fresh_client)) = db.get_remote_client(&client.id) else {
+                    return err_result("remote_unauthorized", "Client no longer exists", None);
+                };
+                let Ok(Some(fresh_asset)) = db.get_asset(asset_id) else {
+                    return err_result("not_found", "Resource no longer exists", None);
+                };
+                if fresh_client.revoked || fresh_client.asset_grant(asset_id).is_none() {
+                    Err(("remote_unauthorized", GuardReasonId::RemoteUnauthorized, "Authorization was revoked before execution", None))
+                } else {
+                    let fresh_fp = hash_secret(
+                        &serde_json::to_string(&asset_policy_json(&fresh_asset, &env_id)).unwrap_or_default(),
+                    );
+                    permit
+                        .consume(
+                            &request_id,
+                            &fresh_client.id,
+                            fresh_client.revision,
+                            &fresh_fp,
+                            asset_id,
+                            &input_digest,
+                        )
+                        .map_err(|err| {
+                            (
+                                "permit_invalidated",
+                                GuardReasonId::ExecutionConsentUnverified,
+                                "Resource mode or grant changed during confirmation; re-confirm before retrying.",
+                                Some(err.reason_id()),
+                            )
+                        })
+                }
             };
-            let Ok(Some(fresh_asset)) = db.get_asset(asset_id) else {
-                return err_result("not_found", "Resource no longer exists", None);
-            };
-            if fresh_client.revoked || fresh_client.asset_grant(asset_id).is_none() {
+            if let Err((code, reason_id, msg, err_reason)) = recheck {
                 record_op(
                     OperationDecision::Denied,
-                    Some(GuardReasonId::RemoteUnauthorized),
-                    ExecutionState::Denied,
-                    None,
-                    None,
-                );
-                return err_result("remote_unauthorized", "Authorization was revoked before execution", None);
-            }
-            let fresh_fp = hash_secret(&serde_json::to_string(&asset_policy_json(&fresh_asset, &env_id)).unwrap_or_default());
-            if let Err(err) = permit.consume(
-                &request_id,
-                &fresh_client.id,
-                fresh_client.revision,
-                &fresh_fp,
-                asset_id,
-                &input_digest,
-            ) {
-                record_op(
-                    OperationDecision::Denied,
-                    Some(GuardReasonId::ExecutionConsentUnverified),
+                    Some(reason_id),
                     ExecutionState::Denied,
                     None,
                     None,
                 );
                 return err_result(
-                    "permit_invalidated",
-                    "Resource mode or grant changed during confirmation; re-confirm before retrying.",
-                    Some(json!({"reasonId": err.reason_id()})),
+                    code,
+                    msg,
+                    err_reason.map(|r| json!({"reasonId": r})),
                 );
             }
         }
     }
 
+    // 4. 在完全不持有数据库锁的情况下执行外部 SSH / CLI 命令
     let exec_req = InfraExecRequest {
         asset_id: asset_id.to_string(),
         env_id: env_id.clone(),
@@ -1420,7 +1502,6 @@ fn handle_infra_tool(
 
 fn handle_workspace_tool(
     ctx: &McpToolContext,
-    db: &Db,
     client: &RemoteClient,
     tool_name: &str,
     args: &Value,
@@ -1433,15 +1514,29 @@ fn handle_workspace_tool(
     let Some(workspace_id) = args.get("workspaceId").and_then(Value::as_str) else {
         return err_result("invalid_params", "workspaceId is required", None);
     };
-    let Some(grant) = client.project_grant(project_id) else {
+    let Some(grant) = client.project_grant(project_id).cloned() else {
         return err_result("remote_scope_restricted", "Project is not authorized for this client", None);
     };
-    let Ok(Some(project)) = db.get_project(project_id) else {
-        return err_result("not_found", "Project not found", None);
+    let task_id = args.get("taskId").and_then(Value::as_str).map(String::from);
+
+    // 1. 短暂持锁读取项目、工作区权限与任务只读阶段，随后释放数据库锁
+    let (project, ws, task_read_only_phase) = {
+        let Ok(db) = ctx.db.lock() else {
+            return err_result("internal_error", "Database unavailable", None);
+        };
+        let Ok(Some(project)) = db.get_project(project_id) else {
+            return err_result("not_found", "Project not found", None);
+        };
+        let Some(ws) = project.workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
+            return err_result("not_found", "Workspace not found", None);
+        };
+        let ro_phase = task_id
+            .as_deref()
+            .and_then(|tid| db.get_task(tid).ok().flatten())
+            .is_some_and(|t| t.read_only_phase);
+        (project, ws, ro_phase)
     };
-    let Some(ws) = project.workspaces.iter().find(|w| w.id == workspace_id) else {
-        return err_result("not_found", "Workspace not found", None);
-    };
+
     if project.remote_access.delegate_only || grant.delegate_only || ws.remote_access.delegate_only {
         return err_result(
             "delegate_only_blocked",
@@ -1449,7 +1544,7 @@ fn handle_workspace_tool(
             Some(json!({"reasonId": "delegate-only-blocked"})),
         );
     }
-    let (can_read, can_edit, can_exec) = project_allows_direct_ws(&project, grant, ws);
+    let (can_read, can_edit, can_exec) = project_allows_direct_ws(&project, &grant, &ws);
     let summary_only = project.remote_access.summary_only
         || grant.return_scope == RemoteReturnScope::SummaryOnly
         || ws.remote_access.summary_only;
@@ -1461,7 +1556,7 @@ fn handle_workspace_tool(
             }
             let subpath = args.get("subpath").and_then(Value::as_str);
             let depth = args.get("maxDepth").and_then(Value::as_u64).unwrap_or(3) as usize;
-            match workspace::ws_list_files(ws, subpath, depth) {
+            match workspace::ws_list_files_in(Some(&ctx.paths), &ws, subpath, depth) {
                 Ok(out) => ok_result(serde_json::to_value(out).unwrap_or(json!({}))),
                 Err(e) => err_result("workspace_error", &e.to_string(), None),
             }
@@ -1482,7 +1577,7 @@ fn handle_workspace_tool(
             };
             let start = args.get("startLine").and_then(Value::as_u64).map(|v| v as usize);
             let end = args.get("endLine").and_then(Value::as_u64).map(|v| v as usize);
-            match workspace::ws_read_file(ws, path, start, end) {
+            match workspace::ws_read_file_in(Some(&ctx.paths), &ws, path, start, end) {
                 Ok(out) => ok_result(serde_json::to_value(out).unwrap_or(json!({}))),
                 Err(e) => err_result("workspace_blocked", &e.to_string(), None),
             }
@@ -1496,7 +1591,7 @@ fn handle_workspace_tool(
             };
             let subpath = args.get("subpath").and_then(Value::as_str);
             let regex = args.get("regex").and_then(Value::as_bool).unwrap_or(false);
-            match workspace::ws_search(ws, query, subpath, regex) {
+            match workspace::ws_search_in(Some(&ctx.paths), &ws, query, subpath, regex) {
                 Ok(mut out) => {
                     if summary_only {
                         for hit in &mut out.hits {
@@ -1512,7 +1607,7 @@ fn handle_workspace_tool(
             if !can_read {
                 return err_result("remote_scope_restricted", "Workspace read access is not enabled", None);
             }
-            match workspace::ws_git_inspect(ws) {
+            match workspace::ws_git_inspect_in(Some(&ctx.paths), &ws) {
                 Ok(out) => ok_result(serde_json::to_value(out).unwrap_or(json!({}))),
                 Err(e) => err_result("workspace_error", &e.to_string(), None),
             }
@@ -1528,22 +1623,18 @@ fn handle_workspace_tool(
                 return err_result("invalid_params", "newContent is required", None);
             };
             let dry_run = args.get("dryRunPatchOnly").and_then(Value::as_bool).unwrap_or(false);
-            let task_id = args.get("taskId").and_then(Value::as_str).map(String::from);
-            if !dry_run
-                && let Some(tid) = &task_id
-                && let Ok(Some(t)) = db.get_task(tid)
-                && t.read_only_phase
-            {
+            if !dry_run && task_read_only_phase {
                 return err_result(
                     "read_only_phase_paused",
                     "Task is in read-only phase; confirm before editing workspace files.",
                     None,
                 );
             }
-            // confirm-changes 档位的实际写入必须取得单次确认
+            // confirm-changes 档位的实际写入必须取得单次确认（不持数据库锁等待确认，执行前重验最新授权）
             if !dry_run && ws.mode == Mode::ConfirmChanges {
                 let req_id = crate::new_id("wreq");
-                let input_digest = hash_secret(&format!("{project_id}|{workspace_id}|{path}|{}", new_content.len()));
+                let content_hash = workspace::sha256_hex(new_content.as_bytes());
+                let input_digest = hash_secret(&format!("{project_id}|{workspace_id}|{path}|{content_hash}"));
                 let prompt = RemoteConsentPrompt {
                     request_id: req_id.clone(),
                     client_id: client.id.clone(),
@@ -1570,11 +1661,40 @@ fn handle_workspace_tool(
                         );
                     }
                 };
-                if permit
-                    .consume(&req_id, &client.id, client.revision, "ws-confirm", workspace_id, &input_digest)
-                    .is_err()
-                {
-                    return err_result("permit_invalidated", "Confirmation expired or changed", None);
+                let recheck = {
+                    let Ok(db) = ctx.db.lock() else {
+                        return err_result("internal_error", "Database unavailable", None);
+                    };
+                    let Ok(Some(fresh_client)) = db.get_remote_client(&client.id) else {
+                        return err_result("remote_unauthorized", "Client no longer exists", None);
+                    };
+                    let Ok(Some(fresh_prj)) = db.get_project(project_id) else {
+                        return err_result("not_found", "Project no longer exists", None);
+                    };
+                    let Some(fresh_ws) = fresh_prj.workspaces.iter().find(|w| w.id == workspace_id) else {
+                        return err_result("not_found", "Workspace no longer exists", None);
+                    };
+                    let Some(fresh_grant) = fresh_client.project_grant(project_id) else {
+                        return err_result("remote_unauthorized", "Project authorization was revoked", None);
+                    };
+                    let (_, still_edit, _) = project_allows_direct_ws(&fresh_prj, fresh_grant, fresh_ws);
+                    if fresh_client.revoked || !still_edit {
+                        Err("remote_unauthorized")
+                    } else {
+                        permit
+                            .consume(
+                                &req_id,
+                                &fresh_client.id,
+                                fresh_client.revision,
+                                "ws-confirm",
+                                workspace_id,
+                                &input_digest,
+                            )
+                            .map_err(|_| "permit_invalidated")
+                    }
+                };
+                if let Err(code) = recheck {
+                    return err_result(code, "Confirmation expired or authorization changed", None);
                 }
             }
             let edit_req = WorkspaceEditRequest {
@@ -1583,7 +1703,7 @@ fn handle_workspace_tool(
                 new_content: new_content.to_string(),
                 dry_run_patch_only: dry_run,
             };
-            match workspace::ws_edit_file(ws, &edit_req) {
+            match workspace::ws_edit_file_in(Some(&ctx.paths), &ws, &edit_req) {
                 Ok(out) => {
                     let now_iso = crate::time::format_rfc3339(now_secs);
                     let op = Operation {
@@ -1616,32 +1736,38 @@ fn handle_workspace_tool(
                             RemoteReturnScope::Full
                         }),
                     };
-                    let _ = db.add_operation(&op);
-                    if let Some(tid) = &task_id
-                        && let Ok(Some(mut t)) = db.get_task(tid)
-                    {
-                        t.workspace_diffs.push(TaskFileDiff {
-                            id: crate::new_id("diff"),
-                            workspace_id: ws.id.clone(),
-                            file_path: out.path.clone(),
-                            unified_diff: out.unified_diff.clone(),
-                            patch_state: out.patch_state,
-                            lines_added: out.lines_added,
-                            lines_removed: out.lines_removed,
-                            verified_hash: Some(out.after_hash.clone()),
-                            run_id: None,
-                            created_at: now_iso.clone(),
-                        });
-                        if out.patch_state == crate::model::task::PatchApplyState::WorkspaceApplied {
-                            t.delivery.code_change = crate::model::task::TaskDeliveryStep {
-                                status: crate::model::task::DeliveryStepStatus::Passed,
-                                summary: Some(format!("Applied edit to {} (+{}/-{})", out.path, out.lines_added, out.lines_removed)),
-                                evidence: Some(out.after_hash.clone()),
-                                verified_at: Some(now_iso),
-                            };
+                    if let Ok(db) = ctx.db.lock() {
+                        let _ = db.add_operation(&op);
+                        link_operation_to_task(&db, task_id.as_deref(), &op);
+                        if let Some(tid) = &task_id
+                            && let Ok(Some(mut t)) = db.get_task(tid)
+                        {
+                            t.workspace_diffs.push(TaskFileDiff {
+                                id: crate::new_id("diff"),
+                                workspace_id: ws.id.clone(),
+                                file_path: out.path.clone(),
+                                unified_diff: out.unified_diff.clone(),
+                                patch_state: out.patch_state,
+                                lines_added: out.lines_added,
+                                lines_removed: out.lines_removed,
+                                verified_hash: Some(out.after_hash.clone()),
+                                run_id: None,
+                                created_at: now_iso.clone(),
+                            });
+                            if out.patch_state == crate::model::task::PatchApplyState::WorkspaceApplied {
+                                t.delivery.code_change = crate::model::task::TaskDeliveryStep {
+                                    status: crate::model::task::DeliveryStepStatus::Passed,
+                                    summary: Some(format!(
+                                        "Applied edit to {} (+{}/-{})",
+                                        out.path, out.lines_added, out.lines_removed
+                                    )),
+                                    evidence: Some(out.after_hash.clone()),
+                                    verified_at: Some(now_iso),
+                                };
+                            }
+                            t.revision += 1;
+                            let _ = db.upsert_task(&t);
                         }
-                        t.revision += 1;
-                        let _ = db.upsert_task(&t);
                     }
                     let mut resp = serde_json::to_value(&out).unwrap_or(json!({}));
                     if summary_only {
@@ -1668,6 +1794,13 @@ fn handle_workspace_tool(
             if class == WorkspaceExecClass::RedlineDenied {
                 return err_result("workspace_command_denied", "Command is not permitted in workspace sandbox", None);
             }
+            if class == WorkspaceExecClass::Mutation && task_read_only_phase {
+                return err_result(
+                    "read_only_phase_paused",
+                    "Task is in read-only phase; confirm before running mutating workspace commands.",
+                    None,
+                );
+            }
             if class == WorkspaceExecClass::Mutation && ws.mode == Mode::ConfirmChanges {
                 let req_id = crate::new_id("wexec");
                 let input_digest = hash_secret(&format!("{project_id}|{workspace_id}|{program}|{}", cmd_args.join(" ")));
@@ -1681,40 +1814,118 @@ fn handle_workspace_tool(
                     grant_revision: client.revision,
                     input_digest: input_digest.clone(),
                 };
-                if let Err(e) = RemoteLaunchPermit::authorize(
+                let permit = match RemoteLaunchPermit::authorize(
                     &prompt,
                     "ws-exec",
                     workspace_id,
                     supports_elicitation,
                     ctx.consent_verifier.as_ref(),
                 ) {
-                    return err_result(
-                        "confirmation_required",
-                        "Workspace command requires verified one-time user confirmation.",
-                        Some(json!({"reasonId": e.reason_id(), "paused": true})),
-                    );
+                    Ok(p) => p,
+                    Err(e) => {
+                        return err_result(
+                            "confirmation_required",
+                            "Workspace command requires verified one-time user confirmation.",
+                            Some(json!({"reasonId": e.reason_id(), "paused": true})),
+                        );
+                    }
+                };
+                let recheck = {
+                    let Ok(db) = ctx.db.lock() else {
+                        return err_result("internal_error", "Database unavailable", None);
+                    };
+                    let Ok(Some(fresh_client)) = db.get_remote_client(&client.id) else {
+                        return err_result("remote_unauthorized", "Client no longer exists", None);
+                    };
+                    let Ok(Some(fresh_prj)) = db.get_project(project_id) else {
+                        return err_result("not_found", "Project no longer exists", None);
+                    };
+                    let Some(fresh_ws) = fresh_prj.workspaces.iter().find(|w| w.id == workspace_id) else {
+                        return err_result("not_found", "Workspace no longer exists", None);
+                    };
+                    let Some(fresh_grant) = fresh_client.project_grant(project_id) else {
+                        return err_result("remote_unauthorized", "Project authorization was revoked", None);
+                    };
+                    let (_, _, still_exec) = project_allows_direct_ws(&fresh_prj, fresh_grant, fresh_ws);
+                    if fresh_client.revoked || !still_exec {
+                        Err("remote_unauthorized")
+                    } else {
+                        permit
+                            .consume(
+                                &req_id,
+                                &fresh_client.id,
+                                fresh_client.revision,
+                                "ws-exec",
+                                workspace_id,
+                                &input_digest,
+                            )
+                            .map_err(|_| "permit_invalidated")
+                    }
+                };
+                if let Err(code) = recheck {
+                    return err_result(code, "Confirmation expired or authorization changed", None);
                 }
             }
-            match workspace::ws_exec(ws, program, &cmd_args) {
+            match workspace::ws_exec_in(Some(&ctx.paths), &ws, program, &cmd_args) {
                 Ok(mut out) => {
                     let now_iso = crate::time::format_rfc3339(now_secs);
-                    let task_id = args.get("taskId").and_then(Value::as_str).map(String::from);
-                    if let Some(tid) = &task_id
-                        && let Ok(Some(mut t)) = db.get_task(tid)
-                    {
-                        let passed = out.exit_code == Some(0);
-                        t.delivery.test_build = crate::model::task::TaskDeliveryStep {
-                            status: if passed {
-                                crate::model::task::DeliveryStepStatus::Passed
-                            } else {
-                                crate::model::task::DeliveryStepStatus::Failed
-                            },
-                            summary: Some(format!("{program} exited with {:?}", out.exit_code)),
-                            evidence: None,
-                            verified_at: Some(now_iso),
-                        };
-                        t.revision += 1;
-                        let _ = db.upsert_task(&t);
+                    let cmd_display = sanitize_public_text(&format!("{program} {}", cmd_args.join(" ")), 512);
+                    let op = Operation {
+                        id: crate::new_id("op"),
+                        asset_id: format!("project:{project_id}"),
+                        env_id: ws.env_id.clone(),
+                        at: now_iso.clone(),
+                        session_id: format!("mcp:{}", client.id),
+                        cwd: ws.label.clone().unwrap_or_else(|| ws.id.clone()),
+                        command: cmd_display.clone(),
+                        decision: OperationDecision::Allowed,
+                        reason_id: None,
+                        source: Some(OperationSource::RemoteMcp),
+                        caller: Some(client_caller(client)),
+                        checked: Some(true),
+                        execution_state: Some(if out.exit_code == Some(0) {
+                            ExecutionState::Succeeded
+                        } else {
+                            ExecutionState::Failed
+                        }),
+                        request_id: None,
+                        epoch: None,
+                        exit_code: out.exit_code,
+                        duration_ms: Some(out.duration_ms),
+                        client_id: Some(client.id.clone()),
+                        client_name: Some(client.name.clone()),
+                        task_id: task_id.clone(),
+                        run_id: None,
+                        workspace_id: Some(ws.id.clone()),
+                        diff: None,
+                        return_scope: Some(if summary_only {
+                            RemoteReturnScope::SummaryOnly
+                        } else {
+                            RemoteReturnScope::Full
+                        }),
+                    };
+                    if let Ok(db) = ctx.db.lock() {
+                        let _ = db.add_operation(&op);
+                        link_operation_to_task(&db, task_id.as_deref(), &op);
+                        // 仅当运行的是实际测试/构建/检查命令时才写入 test_build 交付证据（排除 git status 等普通命令）
+                        if workspace::is_test_or_build_command(program, &cmd_args)
+                            && let Some(tid) = &task_id
+                            && let Ok(Some(mut t)) = db.get_task(tid)
+                        {
+                            let passed = out.exit_code == Some(0);
+                            t.delivery.test_build = crate::model::task::TaskDeliveryStep {
+                                status: if passed {
+                                    crate::model::task::DeliveryStepStatus::Passed
+                                } else {
+                                    crate::model::task::DeliveryStepStatus::Failed
+                                },
+                                summary: Some(format!("{cmd_display} exited with {:?}", out.exit_code)),
+                                evidence: Some(format!("op:{} ({}ms)", op.id, out.duration_ms)),
+                                verified_at: Some(now_iso),
+                            };
+                            t.revision += 1;
+                            let _ = db.upsert_task(&t);
+                        }
                     }
                     if summary_only {
                         out.stdout = "[omitted under summary-only scope]".into();
@@ -1909,7 +2120,10 @@ fn handle_task_status(
     let Some(task_id) = args.get("taskId").and_then(Value::as_str) else {
         return err_result("invalid_params", "taskId is required", None);
     };
-    let task = match ctx.delegation.refresh_task_run(db, task_id, now_secs) {
+    let task = match ctx
+        .delegation
+        .refresh_task_run_with_paths(Some(&ctx.paths), db, task_id, now_secs)
+    {
         Ok(t) => t,
         Err(e) => return err_result("not_found", &e.to_string(), None),
     };
@@ -1944,6 +2158,28 @@ fn handle_task_switch(
         Some("delegate") => ExecutionModeChoice::Delegate,
         _ => return err_result("invalid_params", "mode must be direct or delegate", None),
     };
+    let projects = db.list_projects().unwrap_or_default();
+    let Ok(existing) = db.require_task(task_id) else {
+        return err_result("not_found", "Task not found", None);
+    };
+    let scope = client_visibility(client);
+    if !tasks::task_visible(&existing, &scope, &projects)
+        && existing.client_id.as_deref() != Some(client.id.as_str())
+    {
+        return err_result("remote_scope_restricted", "Task is outside authorized scope", None);
+    }
+    if let Some(pid) = &existing.project_id {
+        let Some(grant) = client.project_grant(pid) else {
+            return err_result("remote_scope_restricted", "Task project is no longer authorized", None);
+        };
+        if mode == ExecutionModeChoice::Delegate && !grant.allow_delegate {
+            return err_result("delegation_disabled", "Delegation is not authorized on this project", None);
+        }
+        if mode == ExecutionModeChoice::Direct && grant.delegate_only {
+            return err_result("remote_scope_restricted", "Project grant is delegate-only", None);
+        }
+    }
+    let workspace_id = args.get("workspaceId").and_then(Value::as_str).map(String::from);
     let req = SwitchTaskExecutorRequest {
         task_id: task_id.to_string(),
         expected_revision: args.get("expectedRevision").and_then(Value::as_u64),
@@ -1952,9 +2188,11 @@ fn handle_task_switch(
         reason: args.get("reason").and_then(Value::as_str).map(String::from),
         idempotency_key: args.get("idempotencyKey").and_then(Value::as_str).map(String::from),
     };
-    match ctx.delegation.switch_task_executor(&ctx.paths, db, req, now_secs) {
+    match ctx
+        .delegation
+        .switch_task_executor_in_workspace(&ctx.paths, db, req, workspace_id, now_secs)
+    {
         Ok(task) => {
-            let projects = db.list_projects().unwrap_or_default();
             let eff = effective_task_return_scope(client, &projects, &task);
             ok_result(serde_json::to_value(sanitize_task_for_return_scope(&task, eff)).unwrap_or(json!({})))
         }
@@ -1972,14 +2210,31 @@ fn handle_task_cancel(
     let Some(task_id) = args.get("taskId").and_then(Value::as_str) else {
         return err_result("invalid_params", "taskId is required", None);
     };
+    let projects = db.list_projects().unwrap_or_default();
+    let Ok(existing) = db.require_task(task_id) else {
+        return err_result("not_found", "Task not found", None);
+    };
+    let scope = client_visibility(client);
+    if !tasks::task_visible(&existing, &scope, &projects)
+        && existing.client_id.as_deref() != Some(client.id.as_str())
+    {
+        return err_result("remote_scope_restricted", "Task is outside authorized scope", None);
+    }
+    if let Some(pid) = &existing.project_id
+        && client.project_grant(pid).is_none()
+    {
+        return err_result("remote_scope_restricted", "Task project is no longer authorized", None);
+    }
     let req = CancelTaskRunRequest {
         task_id: task_id.to_string(),
         expected_revision: args.get("expectedRevision").and_then(Value::as_u64),
         reason: args.get("reason").and_then(Value::as_str).map(String::from),
     };
-    match ctx.delegation.cancel_task_run(db, req, now_secs) {
+    match ctx
+        .delegation
+        .cancel_task_run_with_paths(Some(&ctx.paths), db, req, now_secs)
+    {
         Ok(task) => {
-            let projects = db.list_projects().unwrap_or_default();
             let eff = effective_task_return_scope(client, &projects, &task);
             ok_result(serde_json::to_value(sanitize_task_for_return_scope(&task, eff)).unwrap_or(json!({})))
         }

@@ -89,6 +89,63 @@ pub fn handoff_revision_visible(
     task_visible(task, scope, projects) && scope.allows_all_assets(&rev.asset_ids)
 }
 
+fn operation_visible_for_task(op: &Operation, task: &Task, scope: &VisibilityScope) -> bool {
+    if let Some(pid) = &task.project_id
+        && op.asset_id == format!("project:{pid}")
+    {
+        return true;
+    }
+    scope.allows_asset(&op.asset_id)
+}
+
+/// 将已更新的 `Task` 连同最新不可变交接修订快照一并持久化（供后台委派状态推进、取消核实与切换共用）。
+pub fn persist_task_snapshot(
+    paths: Option<&Paths>,
+    db: &Db,
+    task: &mut Task,
+    now_secs: i64,
+) -> Result<HandoffRevision> {
+    let assets = db.list_assets()?;
+    let projects = db.list_projects()?;
+    let next_handoff_rev = task.latest_handoff_revision + 1;
+    task.latest_handoff_revision = next_handoff_rev;
+    let handoff_path = task
+        .handoff_path
+        .clone()
+        .unwrap_or_else(|| format!("handoffs/{}.md", task.task_key));
+    task.handoff_path = Some(handoff_path.clone());
+    let markdown = render_handoff_markdown(task, next_handoff_rev, &assets, &projects, now_secs);
+    let rev_id = crate::new_id("hrev");
+    let snapshot_path = format!(
+        ".revisions/handoff_{}/rev_{next_handoff_rev:04}_{rev_id}.md",
+        task.id
+    );
+    let now_iso = time::format_rfc3339(now_secs);
+    let handoff_rev = HandoffRevision {
+        id: rev_id,
+        task_id: task.id.clone(),
+        revision: next_handoff_rev,
+        status: task.status,
+        executor: task.current_executor,
+        env_id: task.env_id.clone(),
+        asset_ids: task.asset_ids.clone(),
+        byte_count: markdown.len() as u32,
+        markdown: markdown.clone(),
+        snapshot_path: snapshot_path.clone(),
+        created_at: now_iso,
+    };
+    if let Some(paths) = paths {
+        let tx = db.memory_transaction()?;
+        db.upsert_task_with_handoff(task, Some(&handoff_rev))?;
+        db.queue_memory_file(&handoff_path, Some(&markdown))?;
+        db.queue_memory_file(&snapshot_path, Some(&markdown))?;
+        commit_changes(paths, db, tx, now_secs)?;
+    } else {
+        db.upsert_task_with_handoff(task, Some(&handoff_rev))?;
+    }
+    Ok(handoff_rev)
+}
+
 fn clean_list(items: Vec<String>, max_items: usize, max_chars: usize) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in items.into_iter().take(max_items) {
@@ -529,10 +586,15 @@ fn persist_task(
     if asset_ids_set.is_empty()
         && let Some(allowed) = &scope_guard.allowed_asset_ids
     {
-        if allowed.len() != 1 || project_id.is_some() {
-            return Err(AppError::ipc(IpcErrorId::TaskScopeRequired));
+        let explicit_project_ok = project_id
+            .as_deref()
+            .is_some_and(|pid| scope_guard.allows_explicit_project(pid));
+        if !explicit_project_ok {
+            if allowed.len() != 1 || project_id.is_some() {
+                return Err(AppError::ipc(IpcErrorId::TaskScopeRequired));
+            }
+            asset_ids_set.extend(allowed.iter().cloned());
         }
-        asset_ids_set.extend(allowed.iter().cloned());
     }
     if let Some(old) = &existing {
         // A narrower update must not expose earlier results for other resources.
@@ -922,7 +984,11 @@ pub fn get_task_detail(db: &Db, scope: &VisibilityScope, id: &str) -> Result<Tas
         .into_iter()
         .filter(|rev| handoff_revision_visible(&task, rev, scope, &projects))
         .collect();
-    let operations = db.task_operations(&task)?;
+    let operations = db
+        .task_operations(&task)?
+        .into_iter()
+        .filter(|op| operation_visible_for_task(op, &task, scope))
+        .collect();
     let related_memory = db
         .list_memory_entries()?
         .into_iter()
@@ -1025,7 +1091,11 @@ pub fn load_handoff(
         .filter(|rev| handoff_revision_visible(&target, rev, scope, &projects))
         .collect();
     let latest_handoff = all_revs.first().cloned();
-    let recent_operations = db.task_operations(&target)?;
+    let recent_operations = db
+        .task_operations(&target)?
+        .into_iter()
+        .filter(|op| operation_visible_for_task(op, &target, scope))
+        .collect();
     let verification_required = target.result_unknown || target.status == TaskStatus::NeedsVerification;
     let warning = verification_required.then(|| {
         "Previous execution outcome is unknown. Verify actual state with read-only queries before modifying resources or replaying actions."

@@ -27,15 +27,33 @@ fn find_executor<'a>(
     device_id: Option<&str>,
 ) -> Option<&'a Executor> {
     if let Some(id) = executor_id {
+        if let Some(dev) = device_id
+            && let Some(exact) = executors.iter().find(|e| e.id == id && e.device_id == dev)
+        {
+            return Some(exact);
+        }
         return executors.iter().find(|e| e.id == id);
     }
     if let Some(dev) = device_id {
-        return executors
+        let ready_on_dev: Vec<&Executor> = executors
             .iter()
-            .find(|e| e.device_id == dev && e.ready_for_delegation())
-            .or_else(|| executors.iter().find(|e| e.device_id == dev));
+            .filter(|e| e.device_id == dev && e.ready_for_delegation())
+            .collect();
+        if ready_on_dev.len() == 1 {
+            return Some(ready_on_dev[0]);
+        }
+        if ready_on_dev.len() > 1 {
+            // 同一设备存在多个就绪执行端时，不静默猜第一个，交由调用方列出候选
+            return None;
+        }
+        let any_on_dev: Vec<&Executor> = executors.iter().filter(|e| e.device_id == dev).collect();
+        if any_on_dev.len() == 1 {
+            return Some(any_on_dev[0]);
+        }
+        return None;
     }
-    executors.iter().find(|e| e.ready_for_delegation())
+    // 未显式指定执行端或设备、且无默认执行端时，绝不静默挑第一个执行端
+    None
 }
 
 fn effective_preference(
@@ -276,6 +294,19 @@ pub fn resolve_execution(
                         summary_only,
                         ctx.read_only_phase,
                         &ready_executors,
+                    );
+                }
+                if target_id.is_none() && !ready_executors.is_empty() {
+                    return build_choice_resolution(
+                        eff_pref,
+                        ExecutionPreferenceSource::Explicit,
+                        false,
+                        delegate_only,
+                        summary_only,
+                        ctx.read_only_phase,
+                        &ready_executors,
+                        can_remember,
+                        "Multiple delegated executors are available. Choose which executor to use:",
                     );
                 }
                 return ExecutionResolution {

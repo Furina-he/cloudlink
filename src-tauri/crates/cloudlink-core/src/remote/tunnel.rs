@@ -444,6 +444,7 @@ impl TunnelStateMachine {
         self.state = RemoteTunnelState::Reconnecting;
         self.next_retry_sec = Some(wait);
         self.error_id = Some(error_id.into());
+        self.public_url = None;
         wait
     }
 

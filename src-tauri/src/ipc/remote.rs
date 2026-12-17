@@ -1,18 +1,19 @@
 //! P12a–b 远程接入桌面管理与运行协调（`PublicServer` + 托管 `cloudflared` + 凭据库隔离 Named Token）。
 //! 管理面仍严格保留在 Tauri IPC 中，绝不暴露到 `PublicServer` 端口。
 
+use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::Backend;
 use crate::error::{AppError, Result};
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::remote::*;
 use crate::params;
-use crate::remote::consent::{FailClosedConsentVerifier, SharedConsentVerifier};
+use crate::remote::consent::{ElicitationBroker, LiveElicitationVerifier, SharedConsentVerifier};
 use crate::remote::oauth;
 use crate::remote::server::{PublicServerHandle, start_public_server};
 use crate::remote::tools::McpToolContext;
@@ -24,9 +25,187 @@ use crate::remote::{InfraCommandExecutor, InfraExecOutput, InfraExecRequest, is_
 const NAMED_TUNNEL_SECRET_KEY: &str = "remote:named-tunnel-token";
 
 /// 桌面端执行适配器：转发至受管 `cloudlink-guard`（真实环境）或隔离假执行器（测试/隔离模式）
+/// - `query` / `auto` 走普通 `cloudlink-guard` CLI 入口（无需单次确认）；
+/// - `exec` / `danger` 仅在远程 MCP 实时 Elicitation 单次确认消费后调用，经由父进程受校验的
+///   `cloudlink-guard desktop-consent-stdio` 私有通道完成单次确认衔接。
 struct DesktopInfraExecutor {
     isolated: bool,
     guard_bin: std::path::PathBuf,
+    user_home: std::path::PathBuf,
+}
+
+impl DesktopInfraExecutor {
+    fn execute_confirmed_via_guard(&self, req: &InfraExecRequest) -> std::result::Result<InfraExecOutput, String> {
+        let started = Instant::now();
+        let mut cmd = std::process::Command::new(&self.guard_bin);
+        cmd.arg("desktop-consent-stdio")
+            .current_dir(&self.user_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("spawn-failed: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "guard-stdin-unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "guard-stdout-unavailable".to_string())?;
+        let mut reader = BufReader::new(stdout);
+
+        let write_msg = |writer: &mut std::process::ChildStdin, msg: &Value| -> std::result::Result<(), String> {
+            writeln!(writer, "{msg}").map_err(|e| format!("guard-write-failed: {e}"))?;
+            writer.flush().map_err(|e| format!("guard-flush-failed: {e}"))
+        };
+        let read_msg = |rdr: &mut BufReader<std::process::ChildStdout>| -> std::result::Result<Value, String> {
+            let mut line = String::new();
+            let n = rdr
+                .read_line(&mut line)
+                .map_err(|e| format!("guard-read-failed: {e}"))?;
+            if n == 0 {
+                return Err("guard-closed-unexpectedly".into());
+            }
+            serde_json::from_str::<Value>(&line).map_err(|e| format!("guard-invalid-json: {e}"))
+        };
+
+        // 1. MCP stdio initialize
+        write_msg(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "init_1",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "cloudlink-desktop", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"elicitation": {"form": {}}}
+                }
+            }),
+        )?;
+        let init_resp = read_msg(&mut reader)?;
+        if init_resp.get("error").is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("guard-consent-channel-rejected".into());
+        }
+
+        // 2. notifications/initialized
+        write_msg(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )?;
+
+        // 3. tools/call (`change`)
+        let mut arguments = json!({
+            "entry": req.entry,
+            "envId": req.env_id,
+            "assetId": req.asset_id,
+            "args": req.args,
+            "timeoutSec": req.timeout_sec
+        });
+        if let Some(tool) = &req.tool {
+            arguments["tool"] = json!(tool);
+        }
+        write_msg(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "call_1",
+                "method": "tools/call",
+                "params": {"name": "change", "arguments": arguments}
+            }),
+        )?;
+
+        // 4. 接收 guard 发起的单次 `elicitation/create` 并仅答复一次已由远程用户核实的同意，随后等待执行结果
+        let mut approved_once = false;
+        let final_msg = loop {
+            let msg = read_msg(&mut reader)?;
+            if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                let elicit_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let answer = if !approved_once {
+                    approved_once = true;
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": elicit_id,
+                        "result": {"action": "accept", "content": {"approve": true}}
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": elicit_id,
+                        "result": {"action": "decline"}
+                    })
+                };
+                write_msg(&mut stdin, &answer)?;
+                continue;
+            }
+            if msg.get("id").and_then(Value::as_str) == Some("call_1") {
+                break msg;
+            }
+        };
+
+        drop(stdin);
+        let _ = child.wait();
+        let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+
+        if let Some(err) = final_msg.get("error") {
+            return Err(err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("guard-execution-failed")
+                .to_string());
+        }
+        let report_text = final_msg
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let report: Value = serde_json::from_str(report_text).unwrap_or_else(|_| json!({}));
+        let state = report.get("state").and_then(Value::as_str).unwrap_or("failed");
+        if matches!(state, "denied" | "paused" | "unavailable") {
+            let reason = report
+                .get("reasonId")
+                .and_then(Value::as_str)
+                .unwrap_or("execution-unavailable");
+            return Err(reason.to_string());
+        }
+        let timed_out =
+            state == "unknown" || report.get("reasonId").and_then(Value::as_str) == Some("execution-timed-out");
+        let exit_code = report
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .map(|c| c as i32)
+            .or_else(|| (state == "succeeded").then_some(0));
+        let duration_ms = report
+            .get("durationMs")
+            .and_then(Value::as_u64)
+            .map(|d| d.min(u32::MAX as u64) as u32)
+            .unwrap_or(elapsed_ms);
+        Ok(InfraExecOutput {
+            exit_code,
+            stdout: report
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            stderr: report
+                .get("stderr")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            duration_ms,
+            timed_out,
+        })
+    }
 }
 
 impl InfraCommandExecutor for DesktopInfraExecutor {
@@ -43,6 +222,9 @@ impl InfraCommandExecutor for DesktopInfraExecutor {
         if !self.guard_bin.is_file() {
             return Err("execution-unavailable".into());
         }
+        if matches!(req.entry.as_str(), "exec" | "danger") {
+            return self.execute_confirmed_via_guard(req);
+        }
         let started = Instant::now();
         let mut cmd = std::process::Command::new(&self.guard_bin);
         cmd.arg(&req.entry)
@@ -51,7 +233,8 @@ impl InfraCommandExecutor for DesktopInfraExecutor {
             .arg("--asset")
             .arg(&req.asset_id)
             .arg("--timeout")
-            .arg(req.timeout_sec.to_string());
+            .arg(req.timeout_sec.to_string())
+            .current_dir(&self.user_home);
         if let Some(tool) = &req.tool {
             cmd.arg("--tool").arg(tool);
         }
@@ -77,13 +260,15 @@ impl InfraCommandExecutor for DesktopInfraExecutor {
 }
 
 pub(super) struct RemoteService {
-    tunnel_runtime: Arc<dyn TunnelRuntime>,
+    tunnel_runtime: Mutex<Arc<dyn TunnelRuntime>>,
     infra_executor: Arc<dyn InfraCommandExecutor>,
     consent_verifier: SharedConsentVerifier,
     tokio_rt: Mutex<Option<tokio::runtime::Runtime>>,
     server: Mutex<Option<PublicServerHandle>>,
     tunnel: Mutex<Option<Box<dyn RunningTunnel>>>,
     tunnel_sm: Mutex<TunnelStateMachine>,
+    tunnel_generation: AtomicU64,
+    tunnel_backoff_unit_ms: AtomicU64,
     issuer_override: Arc<Mutex<Option<String>>>,
     status_revision: AtomicU64,
     downloading: AtomicBool,
@@ -101,19 +286,28 @@ impl RemoteService {
         let infra_executor: Arc<dyn InfraCommandExecutor> = Arc::new(DesktopInfraExecutor {
             isolated,
             guard_bin: crate::guard::executable_path(paths),
+            user_home: paths.user_home.clone(),
         });
+        let broker = Arc::new(ElicitationBroker::default());
+        let consent_verifier: SharedConsentVerifier = Arc::new(LiveElicitationVerifier::new(broker));
         Self {
-            tunnel_runtime,
+            tunnel_runtime: Mutex::new(tunnel_runtime),
             infra_executor,
-            consent_verifier: Arc::new(FailClosedConsentVerifier),
+            consent_verifier,
             tokio_rt: Mutex::new(None),
             server: Mutex::new(None),
             tunnel: Mutex::new(None),
             tunnel_sm: Mutex::new(TunnelStateMachine::default()),
+            tunnel_generation: AtomicU64::new(0),
+            tunnel_backoff_unit_ms: AtomicU64::new(1000),
             issuer_override: Arc::new(Mutex::new(None)),
             status_revision: AtomicU64::new(1),
             downloading: AtomicBool::new(false),
         }
+    }
+
+    fn runtime_arc(&self) -> Arc<dyn TunnelRuntime> {
+        Arc::clone(&self.tunnel_runtime.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn ensure_runtime(&self) -> Result<tokio::runtime::Handle> {
@@ -148,8 +342,57 @@ pub(super) fn local_device_identity(isolated: bool) -> (String, String) {
 }
 
 impl Backend {
+    #[cfg(test)]
+    pub(super) fn set_tunnel_runtime_for_test(&self, runtime: Arc<dyn TunnelRuntime>, backoff_unit_ms: u64) {
+        *self.remote.tunnel_runtime.lock().unwrap() = runtime;
+        self.remote
+            .tunnel_backoff_unit_ms
+            .store(backoff_unit_ms.max(1), Ordering::SeqCst);
+    }
+
+    /// 刷新一次托管隧道存活态与动态 URL；返回是否发生状态或 URL 变化。
+    fn poll_tunnel_once(&self) -> bool {
+        let mut changed = false;
+        let mut connected_url: Option<String> = None;
+        {
+            let mut sm = self.remote.tunnel_sm.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut t_guard) = self.remote.tunnel.lock()
+                && let Some(tun) = t_guard.as_mut()
+            {
+                // 必须先核验进程存活，绝不能因缓存的公网 URL 掩盖隧道已退出
+                if !tun.poll_alive() {
+                    sm.mark_disconnected("tunnel-exited");
+                    *t_guard = None;
+                    if let Ok(mut ov) = self.remote.issuer_override.lock() {
+                        *ov = None;
+                    }
+                    changed = true;
+                } else if let Some(url) = tun.public_url() {
+                    if sm.state != RemoteTunnelState::Running || sm.public_url.as_deref() != Some(url.as_str()) {
+                        sm.mark_running(Some(url.clone()));
+                        if let Ok(mut ov) = self.remote.issuer_override.lock() {
+                            *ov = Some(url.clone());
+                        }
+                        connected_url = Some(url);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(url) = connected_url {
+            let _ = self.activity(
+                ActivityKind::Remote,
+                ActivityMessageId::TunnelConnected,
+                None,
+                params! {"url" => url},
+                true,
+            );
+        }
+        changed
+    }
+
     fn remote_status_snapshot(&self) -> RemoteServerStatus {
-        let mut cf = self.remote.tunnel_runtime.detect(&self.paths);
+        let mut cf = self.remote.runtime_arc().detect(&self.paths);
         cf.downloading = self.remote.downloading.load(Ordering::SeqCst);
         let listen_addr = self
             .remote
@@ -159,21 +402,8 @@ impl Backend {
             .and_then(|g| g.as_ref().map(|h| h.addr.to_string()));
         let running = listen_addr.is_some();
 
-        // 若隧道进程已启动则刷新最新 URL 或断线重连状态
-        let mut sm = self.remote.tunnel_sm.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mut t_guard) = self.remote.tunnel.lock()
-            && let Some(tun) = t_guard.as_mut()
-        {
-            if let Some(url) = tun.public_url() {
-                sm.mark_running(Some(url.clone()));
-                if let Ok(mut ov) = self.remote.issuer_override.lock() {
-                    *ov = Some(url);
-                }
-            } else if !tun.poll_alive() {
-                sm.mark_disconnected("tunnel-exited");
-                *t_guard = None;
-            }
-        }
+        let _ = self.poll_tunnel_once();
+        let sm = self.remote.tunnel_sm.lock().unwrap_or_else(|e| e.into_inner());
         RemoteServerStatus {
             running,
             listen_addr,
@@ -195,6 +425,140 @@ impl Backend {
         }
     }
 
+    /// 启动后台托管隧道监控与 2/4/8/16/30 秒指数退避重连调度器（随 generation 变化、用户关闭或 Backend 释放立即停止）
+    fn spawn_tunnel_supervisor(self: &Arc<Self>, generation: u64, port: u16) {
+        let Ok(handle) = self.remote.ensure_runtime() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        handle.spawn(async move {
+            loop {
+                let Some(backend) = weak.upgrade() else {
+                    break;
+                };
+                if backend.remote.tunnel_generation.load(Ordering::SeqCst) != generation {
+                    break;
+                }
+                let unit_ms = backend.remote.tunnel_backoff_unit_ms.load(Ordering::SeqCst).max(1);
+                let poll_ms = (unit_ms / 4).clamp(5, 250);
+
+                // 1. 若隧道正在运行/启动，轮询存活态与 Quick URL 异步发现并主动推送
+                let has_tunnel = backend.remote.tunnel.lock().is_ok_and(|g| g.is_some());
+                if has_tunnel {
+                    if backend.poll_tunnel_once() {
+                        backend.emit_remote_changed();
+                    }
+                    let still_has = backend.remote.tunnel.lock().is_ok_and(|g| g.is_some());
+                    drop(backend);
+                    if still_has {
+                        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                        continue;
+                    }
+                    let Some(reacquired) = weak.upgrade() else {
+                        break;
+                    };
+                    if reacquired.remote.tunnel_generation.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
+                    drop(reacquired);
+                } else {
+                    drop(backend);
+                }
+
+                // 2. 隧道已退出进入 Reconnecting 状态：按 2/4/8/16/30 秒退避等待并实际重启进程
+                let wait_sec = {
+                    let Some(backend) = weak.upgrade() else {
+                        break;
+                    };
+                    let sm = backend.remote.tunnel_sm.lock().unwrap_or_else(|e| e.into_inner());
+                    if sm.state != RemoteTunnelState::Reconnecting {
+                        break;
+                    }
+                    sm.next_retry_sec.unwrap_or(2)
+                };
+
+                // 分片等待，确保用户关闭远程或点击停止时立即终止重连
+                let total_wait_ms = u64::from(wait_sec).saturating_mul(unit_ms);
+                let step_ms = (unit_ms / 5).clamp(5, 200);
+                let mut slept = 0u64;
+                while slept < total_wait_ms {
+                    let Some(backend) = weak.upgrade() else {
+                        return;
+                    };
+                    if backend.remote.tunnel_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    drop(backend);
+                    let chunk = (total_wait_ms - slept).min(step_ms);
+                    tokio::time::sleep(Duration::from_millis(chunk)).await;
+                    slept = slept.saturating_add(chunk);
+                }
+
+                let Some(backend) = weak.upgrade() else {
+                    break;
+                };
+                if backend.remote.tunnel_generation.load(Ordering::SeqCst) != generation {
+                    break;
+                }
+
+                // 3. 重新核对配置与凭据，尝试重启托管隧道
+                let cfg = match backend.database().and_then(|db| db.get_remote_config()) {
+                    Ok(c) if c.enabled => c,
+                    _ => break,
+                };
+                let named_token = if cfg.tunnel_mode == RemoteTunnelMode::Named {
+                    backend.credentials.get(NAMED_TUNNEL_SECRET_KEY).ok().flatten()
+                } else {
+                    None
+                };
+                let runtime = backend.remote.runtime_arc();
+                let cf = runtime.detect(&backend.paths);
+                let Some(bin) = cf.path.as_deref() else {
+                    if let Ok(mut sm) = backend.remote.tunnel_sm.lock() {
+                        sm.mark_error("tunnel-binary-missing");
+                    }
+                    backend.emit_remote_changed();
+                    break;
+                };
+                match runtime.spawn_tunnel(
+                    std::path::Path::new(bin),
+                    port,
+                    cfg.tunnel_mode,
+                    named_token.as_ref().map(|s| s.expose()),
+                    cfg.named_tunnel_hostname.as_deref(),
+                ) {
+                    Ok(mut tun) => {
+                        if backend.remote.tunnel_generation.load(Ordering::SeqCst) != generation {
+                            tun.stop();
+                            break;
+                        }
+                        let url = tun.public_url();
+                        if let Ok(mut guard) = backend.remote.tunnel.lock() {
+                            *guard = Some(tun);
+                        }
+                        if let Ok(mut ov) = backend.remote.issuer_override.lock() {
+                            *ov = url.clone();
+                        }
+                        if let Ok(mut sm) = backend.remote.tunnel_sm.lock() {
+                            if url.is_some() {
+                                sm.mark_running(url);
+                            } else {
+                                sm.mark_starting();
+                            }
+                        }
+                        backend.emit_remote_changed();
+                    }
+                    Err(err_id) => {
+                        if let Ok(mut sm) = backend.remote.tunnel_sm.lock() {
+                            sm.mark_disconnected(err_id);
+                        }
+                        backend.emit_remote_changed();
+                    }
+                }
+            }
+        });
+    }
+
     pub fn get_remote_overview(&self) -> Result<RemoteOverview> {
         let db = self.database()?;
         let config = db.get_remote_config()?;
@@ -211,9 +575,50 @@ impl Backend {
         })
     }
 
-    pub fn update_remote_config(&self, patch: RemoteConfigPatch) -> Result<RemoteOverview> {
-        // Named Tunnel Token 绝不持锁访问系统凭据库（CC-SWITCH §3.1）
+    pub fn update_remote_config(self: &Arc<Self>, patch: RemoteConfigPatch) -> Result<RemoteOverview> {
+        // 先读取当前配置并在写入系统凭据库之前完成完整合法性校验（避免无效域名却污染凭据库）
+        let current = self.database()?.get_remote_config()?;
+        if let Some(expected) = patch.expected_revision
+            && current.revision != expected
+        {
+            return Err(AppError::ipc_with(
+                IpcErrorId::RemoteStale,
+                params! {"expected" => expected as i64, "actual" => current.revision as i64},
+            ));
+        }
+
         let token_action = patch.named_tunnel_token.clone();
+        let mut candidate = current.clone();
+        if let Some(enabled) = patch.enabled {
+            candidate.enabled = enabled;
+        }
+        if let Some(mode) = patch.tunnel_mode {
+            candidate.tunnel_mode = mode;
+        }
+        if let Some(tok) = &token_action {
+            candidate.named_tunnel_token_configured = !tok.trim().is_empty();
+        }
+        if let Some(host) = &patch.named_tunnel_hostname {
+            if host.trim().is_empty() {
+                candidate.named_tunnel_hostname = None;
+            } else {
+                let normalized =
+                    normalize_named_hostname(host).ok_or_else(|| AppError::ipc(IpcErrorId::TunnelConfigInvalid))?;
+                candidate.named_tunnel_hostname = Some(normalized);
+            }
+        }
+        if let Some(port) = patch.public_port {
+            candidate.public_port = port;
+        }
+        if let Some(unauth) = patch.allow_unauthenticated_initialize {
+            candidate.allow_unauthenticated_initialize = unauth;
+        }
+        if candidate.enabled || candidate.tunnel_mode == RemoteTunnelMode::Named {
+            TunnelStateMachine::validate_config(&candidate, candidate.named_tunnel_token_configured)
+                .map_err(|_| AppError::ipc(IpcErrorId::TunnelConfigInvalid))?;
+        }
+
+        // Named Tunnel Token 绝不持数据库/编辑锁访问系统凭据库（CC-SWITCH §3.1）
         if let Some(tok) = &token_action {
             let _vault = self
                 .vault_writes
@@ -240,30 +645,17 @@ impl Backend {
         }
 
         let was_enabled = config.enabled;
-        if let Some(enabled) = patch.enabled {
-            config.enabled = enabled;
-        }
-        if let Some(mode) = patch.tunnel_mode {
-            config.tunnel_mode = mode;
-        }
-        if let Some(tok) = token_action {
-            config.named_tunnel_token_configured = !tok.trim().is_empty();
-        }
-        if let Some(host) = patch.named_tunnel_hostname {
-            if host.trim().is_empty() {
-                config.named_tunnel_hostname = None;
-            } else {
-                let normalized =
-                    normalize_named_hostname(&host).ok_or_else(|| AppError::ipc(IpcErrorId::TunnelConfigInvalid))?;
-                config.named_tunnel_hostname = Some(normalized);
-            }
-        }
-        if let Some(port) = patch.public_port {
-            config.public_port = port;
-        }
-        if let Some(unauth) = patch.allow_unauthenticated_initialize {
-            config.allow_unauthenticated_initialize = unauth;
-        }
+        let tunnel_config_changed = config.tunnel_mode != candidate.tunnel_mode
+            || config.named_tunnel_hostname != candidate.named_tunnel_hostname
+            || token_action.is_some()
+            || config.public_port != candidate.public_port;
+
+        config.enabled = candidate.enabled;
+        config.tunnel_mode = candidate.tunnel_mode;
+        config.named_tunnel_token_configured = candidate.named_tunnel_token_configured;
+        config.named_tunnel_hostname = candidate.named_tunnel_hostname;
+        config.public_port = candidate.public_port;
+        config.allow_unauthenticated_initialize = candidate.allow_unauthenticated_initialize;
         if config.enabled {
             TunnelStateMachine::validate_config(&config, config.named_tunnel_token_configured)
                 .map_err(|_| AppError::ipc(IpcErrorId::TunnelConfigInvalid))?;
@@ -287,6 +679,9 @@ impl Backend {
         drop(_edit);
 
         if config.enabled {
+            if tunnel_config_changed && was_enabled {
+                self.stop_remote_on_exit();
+            }
             let _ = self.start_remote_server();
         } else {
             let _ = self.stop_remote_server();
@@ -298,7 +693,7 @@ impl Backend {
     pub fn download_cloudflared(&self) -> Result<RemoteOverview> {
         self.remote.downloading.store(true, Ordering::SeqCst);
         self.emit_remote_changed();
-        let res = self.remote.tunnel_runtime.download(&self.paths);
+        let res = self.remote.runtime_arc().download(&self.paths);
         self.remote.downloading.store(false, Ordering::SeqCst);
         match res {
             Ok(_) => {
@@ -312,7 +707,7 @@ impl Backend {
         }
     }
 
-    pub fn start_remote_server(&self) -> Result<RemoteOverview> {
+    pub fn start_remote_server(self: &Arc<Self>) -> Result<RemoteOverview> {
         let config = self.database()?.get_remote_config()?;
         if !config.enabled {
             return Err(AppError::ipc(IpcErrorId::RemoteDisabled));
@@ -355,13 +750,22 @@ impl Backend {
             }
         };
 
-        // 2. 启动托管 cloudflared 隧道（如尚未安装则保留本机监听并报告缺失）
-        let cf = self.remote.tunnel_runtime.detect(&self.paths);
+        // 2. 停止旧隧道并递增 generation，避免旧监控任务误重启
+        let generation = self.remote.tunnel_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.remote.tunnel.lock()
+            && let Some(mut old_tun) = guard.take()
+        {
+            old_tun.stop();
+        }
+
+        // 3. 启动托管 cloudflared 隧道（如尚未安装则保留本机监听并报告缺失）
+        let runtime = self.remote.runtime_arc();
+        let cf = runtime.detect(&self.paths);
         if let Some(bin) = cf.path.as_deref() {
             if let Ok(mut sm) = self.remote.tunnel_sm.lock() {
                 sm.mark_starting();
             }
-            match self.remote.tunnel_runtime.spawn_tunnel(
+            match runtime.spawn_tunnel(
                 std::path::Path::new(bin),
                 port,
                 config.tunnel_mode,
@@ -378,22 +782,25 @@ impl Backend {
                     }
                     if let Ok(mut sm) = self.remote.tunnel_sm.lock() {
                         if url.is_some() {
-                            sm.mark_running(url);
+                            sm.mark_running(url.clone());
                         } else {
                             sm.mark_starting();
                         }
                     }
-                    let _ = self.activity(
-                        ActivityKind::Remote,
-                        ActivityMessageId::TunnelConnected,
-                        None,
-                        params! {},
-                        true,
-                    );
+                    if url.is_some() {
+                        let _ = self.activity(
+                            ActivityKind::Remote,
+                            ActivityMessageId::TunnelConnected,
+                            None,
+                            params! {},
+                            true,
+                        );
+                    }
+                    self.spawn_tunnel_supervisor(generation, port);
                 }
                 Err(err_id) => {
                     if let Ok(mut sm) = self.remote.tunnel_sm.lock() {
-                        sm.mark_error(err_id);
+                        sm.mark_disconnected(err_id);
                     }
                     let _ = self.activity(
                         ActivityKind::Remote,
@@ -402,12 +809,14 @@ impl Backend {
                         params! {},
                         false,
                     );
+                    self.spawn_tunnel_supervisor(generation, port);
                 }
             }
         } else if let Ok(mut sm) = self.remote.tunnel_sm.lock() {
             sm.mark_error("tunnel-binary-missing");
         }
 
+        self.ensure_delegation_watcher();
         self.emit_remote_changed();
         self.get_remote_overview()
     }
@@ -419,6 +828,8 @@ impl Backend {
     }
 
     pub(super) fn stop_remote_on_exit(&self) {
+        // 先递增 generation 立即取消任何正在退避等待的重连任务
+        self.remote.tunnel_generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.remote.tunnel.lock()
             && let Some(mut tun) = guard.take()
         {
@@ -537,14 +948,22 @@ impl Backend {
         })
     }
 
+    /// 诚实核验本机数据面、隧道运行态与该客户端的真实 MCP 握手记录：
+    /// 绝不因本机 `/health` 返回 200 就伪造客户端 `capabilities.verified = true` 或宣称远端已连通。
     pub fn test_remote_client(&self, client_id: &str) -> Result<TestRemoteClientResult> {
         let mut client = self.database()?.require_remote_client(client_id)?;
         let started = Instant::now();
         let checked_at = crate::time::now_rfc3339();
         let status = self.remote_status_snapshot();
+        let handshake_verified = client.capabilities.verified && client.capabilities.verified_at.is_some();
+        let tunnel_running = status.tunnel_state == RemoteTunnelState::Running && status.public_url.is_some();
+
         let result = if client.revoked {
             TestRemoteClientResult {
                 ok: false,
+                local_server_ok: false,
+                tunnel_running,
+                client_handshake_verified: false,
                 status_code: Some(401),
                 latency_ms: 0,
                 capabilities: client.capabilities.clone(),
@@ -552,26 +971,56 @@ impl Backend {
                 checked_at: checked_at.clone(),
             }
         } else if let Some(addr) = status.listen_addr {
-            // 对本机隔离 PublicServer `/health` 发起真实环回探测
+            // 1. 探测本机隔离 PublicServer `/health`
             let handle = self.remote.ensure_runtime()?;
             let probe = handle.block_on(crate::remote::server::probe_local_health(&addr));
             let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
             match probe {
                 Ok(code) if (200..300).contains(&code) => {
-                    client.capabilities.verified = true;
-                    client.capabilities.supports_streaming = true;
-                    client.capabilities.verified_at = Some(checked_at.clone());
-                    TestRemoteClientResult {
-                        ok: true,
-                        status_code: Some(code),
-                        latency_ms,
-                        capabilities: client.capabilities.clone(),
-                        error_id: None,
-                        checked_at: checked_at.clone(),
+                    if !tunnel_running {
+                        TestRemoteClientResult {
+                            ok: false,
+                            local_server_ok: true,
+                            tunnel_running: false,
+                            client_handshake_verified: handshake_verified,
+                            status_code: Some(code),
+                            latency_ms,
+                            capabilities: client.capabilities.clone(),
+                            error_id: Some("tunnel-not-running".into()),
+                            checked_at: checked_at.clone(),
+                        }
+                    } else if !handshake_verified {
+                        // 本机服务与隧道均正常，但该客户端尚未完成真实 MCP `initialize` 握手
+                        TestRemoteClientResult {
+                            ok: false,
+                            local_server_ok: true,
+                            tunnel_running: true,
+                            client_handshake_verified: false,
+                            status_code: Some(code),
+                            latency_ms,
+                            capabilities: client.capabilities.clone(),
+                            error_id: Some("client-handshake-pending".into()),
+                            checked_at: checked_at.clone(),
+                        }
+                    } else {
+                        TestRemoteClientResult {
+                            ok: true,
+                            local_server_ok: true,
+                            tunnel_running: true,
+                            client_handshake_verified: true,
+                            status_code: Some(code),
+                            latency_ms,
+                            capabilities: client.capabilities.clone(),
+                            error_id: None,
+                            checked_at: checked_at.clone(),
+                        }
                     }
                 }
                 Ok(code) => TestRemoteClientResult {
                     ok: false,
+                    local_server_ok: false,
+                    tunnel_running,
+                    client_handshake_verified: handshake_verified,
                     status_code: Some(code),
                     latency_ms,
                     capabilities: client.capabilities.clone(),
@@ -580,6 +1029,9 @@ impl Backend {
                 },
                 Err(err_id) => TestRemoteClientResult {
                     ok: false,
+                    local_server_ok: false,
+                    tunnel_running,
+                    client_handshake_verified: handshake_verified,
                     status_code: None,
                     latency_ms,
                     capabilities: client.capabilities.clone(),
@@ -590,6 +1042,9 @@ impl Backend {
         } else {
             TestRemoteClientResult {
                 ok: false,
+                local_server_ok: false,
+                tunnel_running: false,
+                client_handshake_verified: handshake_verified,
                 status_code: None,
                 latency_ms: 0,
                 capabilities: client.capabilities.clone(),

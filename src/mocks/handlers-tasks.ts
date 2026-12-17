@@ -75,7 +75,11 @@ function getTaskDetail(id: string): TaskDetail {
   const task = db.tasks.find((t) => t.id === id) ?? fail("not-found")
   const handoffRevisions = db.handoffRevisions[id] ?? []
   const operations = db.operations
-    .filter((op) => task.operationIds.includes(op.id) && task.assetIds.includes(op.assetId))
+    .filter(
+      (op) =>
+        (task.operationIds.includes(op.id) || op.taskId === id) &&
+        (task.assetIds.includes(op.assetId) || (!!task.projectId && op.assetId === `project:${task.projectId}`))
+    )
     .sort((a, b) => b.at.localeCompare(a.at))
   const relatedMemory = db.memoryEntries
     .filter(

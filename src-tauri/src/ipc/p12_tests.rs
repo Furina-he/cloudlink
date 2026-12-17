@@ -100,11 +100,49 @@ fn p12a_remote_defaults_off_named_token_isolated_in_vault_and_scope_confirmation
         "Plaintext bearer token must never be stored in SQLite"
     );
 
-    // 试连应通过真实本地 PublicServer /health 探测并记录 capabilities.verified
+    // 试连未完成真实 MCP 握手的客户端：必须诚实报告本机服务与隧道就绪但客户端尚未握手，绝不伪造 verified=true
+    let pending = f.backend.test_remote_client(&created.client.id).unwrap();
+    assert!(!pending.ok);
+    assert!(pending.local_server_ok);
+    assert!(pending.tunnel_running);
+    assert!(!pending.client_handshake_verified);
+    assert_eq!(pending.status_code, Some(200));
+    assert_eq!(pending.error_id.as_deref(), Some("client-handshake-pending"));
+    assert!(!pending.capabilities.verified);
+
+    // 经真实 loopback /mcp 完成一次带 Bearer 的 initialize 握手后，试连才报告 verified=true
+    let listen = started.status.listen_addr.as_deref().expect("listen addr");
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "elicitation": { "form": {} } },
+            "clientInfo": { "name": "Orca iOS", "version": "1.2.0" }
+        }
+    })
+    .to_string();
+    {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(listen).unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {listen}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+            init_body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "unexpected HTTP response: {resp}");
+    }
     let tested = f.backend.test_remote_client(&created.client.id).unwrap();
     assert!(tested.ok);
+    assert!(tested.local_server_ok);
+    assert!(tested.tunnel_running);
+    assert!(tested.client_handshake_verified);
     assert_eq!(tested.status_code, Some(200));
     assert!(tested.capabilities.verified);
+    assert!(tested.capabilities.supports_elicitation);
 
     // 首次开放资源授权：未勾选 confirmed_scope_expansion 必须拒绝
     let unconfirmed = f.backend.set_asset_remote_grant(SetAssetRemoteGrantRequest {
@@ -411,4 +449,243 @@ fn p12bc_executors_project_remote_delegate_only_and_task_lifecycle() {
         cancelled.status,
         TaskStatus::Cancelled | TaskStatus::NeedsVerification
     ));
+}
+
+#[test]
+fn p12a_named_tunnel_validates_before_vault_and_supervisor_tracks_delayed_url_and_backoff() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crate::paths::Paths;
+    use crate::remote::tunnel::{RunningTunnel, TunnelRuntime};
+
+    struct ScriptedTunnel {
+        alive: Arc<AtomicBool>,
+        url: Arc<Mutex<Option<String>>>,
+    }
+    impl RunningTunnel for ScriptedTunnel {
+        fn public_url(&self) -> Option<String> {
+            self.url.lock().unwrap().clone()
+        }
+        fn poll_alive(&mut self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+        fn stop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct ScriptedRuntime {
+        spawns: AtomicU32,
+        fail_spawns: AtomicBool,
+        current_alive: Mutex<Arc<AtomicBool>>,
+        current_url: Mutex<Arc<Mutex<Option<String>>>>,
+        next_initial_url: Mutex<Option<String>>,
+    }
+    impl TunnelRuntime for ScriptedRuntime {
+        fn detect(&self, _paths: &Paths) -> CloudflaredStatus {
+            CloudflaredStatus {
+                installed: true,
+                path: Some("fake-cloudflared".into()),
+                version: Some("cloudflared 2026.2.1".into()),
+                managed: true,
+                downloading: false,
+                error_id: None,
+            }
+        }
+        fn download(&self, paths: &Paths) -> std::result::Result<CloudflaredStatus, String> {
+            Ok(self.detect(paths))
+        }
+        fn spawn_tunnel(
+            &self,
+            _binary: &Path,
+            _local_port: u16,
+            _mode: RemoteTunnelMode,
+            _named_token: Option<&str>,
+            _named_hostname: Option<&str>,
+        ) -> std::result::Result<Box<dyn RunningTunnel>, String> {
+            self.spawns.fetch_add(1, Ordering::SeqCst);
+            if self.fail_spawns.load(Ordering::SeqCst) {
+                return Err("tunnel-exited".into());
+            }
+            let alive = Arc::new(AtomicBool::new(true));
+            let init_url = self.next_initial_url.lock().unwrap().clone();
+            let url = Arc::new(Mutex::new(init_url));
+            *self.current_alive.lock().unwrap() = Arc::clone(&alive);
+            *self.current_url.lock().unwrap() = Arc::clone(&url);
+            Ok(Box::new(ScriptedTunnel { alive, url }))
+        }
+    }
+
+    let f = Fixture::new();
+
+    // 1. Named Tunnel 缺少域名时必须在写凭据库之前拒绝，绝不污染凭据库
+    let bad = f
+        .backend
+        .update_remote_config(RemoteConfigPatch {
+            tunnel_mode: Some(RemoteTunnelMode::Named),
+            named_tunnel_token: Some("secret-should-not-save".into()),
+            named_tunnel_hostname: Some("".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(ipc_err_id(bad), IpcErrorId::TunnelConfigInvalid);
+    assert!(
+        f.backend
+            .credentials
+            .get("cloudlink:remote:named_tunnel_token")
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. 注入可控隧道运行时（退避单位 20ms）验证异步 Quick URL 发现 + 意外退出立即清缓存 + 退避重启 + 停止取消重连
+    let rt = Arc::new(ScriptedRuntime {
+        spawns: AtomicU32::new(0),
+        fail_spawns: AtomicBool::new(false),
+        current_alive: Mutex::new(Arc::new(AtomicBool::new(false))),
+        current_url: Mutex::new(Arc::new(Mutex::new(None))),
+        next_initial_url: Mutex::new(None),
+    });
+    f.backend
+        .set_tunnel_runtime_for_test(Arc::clone(&rt) as Arc<dyn TunnelRuntime>, 20);
+
+    let started = f
+        .backend
+        .update_remote_config(RemoteConfigPatch {
+            enabled: Some(true),
+            tunnel_mode: Some(RemoteTunnelMode::Quick),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(started.status.tunnel_state, RemoteTunnelState::Starting);
+    assert!(started.status.public_url.is_none());
+
+    // 模拟 cloudflared 稍后打印出 trycloudflare.com URL
+    *rt.current_url.lock().unwrap().lock().unwrap() = Some("https://delayed-quick.trycloudflare.com".into());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ov = f.backend.get_remote_overview().unwrap();
+        if ov.status.tunnel_state == RemoteTunnelState::Running
+            && ov.status.public_url.as_deref() == Some("https://delayed-quick.trycloudflare.com")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delayed quick url was not picked up: {:?}",
+            ov.status
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 3. 模拟隧道进程意外退出：即使曾缓存过 public_url，也必须立刻清空并进入重连，再由 supervisor 自动重启
+    *rt.next_initial_url.lock().unwrap() = Some("https://recovered-quick.trycloudflare.com".into());
+    rt.current_alive.lock().unwrap().store(false, Ordering::SeqCst);
+    let after_drop = f.backend.get_remote_overview().unwrap();
+    assert_ne!(after_drop.status.tunnel_state, RemoteTunnelState::Running);
+    assert!(after_drop.status.public_url.is_none());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ov = f.backend.get_remote_overview().unwrap();
+        if rt.spawns.load(Ordering::SeqCst) >= 2
+            && ov.status.tunnel_state == RemoteTunnelState::Running
+            && ov.status.public_url.as_deref() == Some("https://recovered-quick.trycloudflare.com")
+        {
+            assert_eq!(ov.status.reconnect_attempt, 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "tunnel supervisor did not respawn: spawns={}, status={:?}",
+            rt.spawns.load(Ordering::SeqCst),
+            ov.status
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 4. 停止远程服务立即取消后台退避重连
+    rt.fail_spawns.store(true, Ordering::SeqCst);
+    rt.current_alive.lock().unwrap().store(false, Ordering::SeqCst);
+    f.backend.stop_remote_server().unwrap();
+    let frozen_spawns = rt.spawns.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(rt.spawns.load(Ordering::SeqCst), frozen_spawns);
+    let stopped = f.backend.get_remote_overview().unwrap();
+    assert_eq!(stopped.status.tunnel_state, RemoteTunnelState::Stopped);
+    assert!(stopped.status.public_url.is_none());
+}
+
+#[test]
+fn p12c_background_delegation_watcher_tracks_exited_run_without_caller_poll() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use crate::delegation::DelegatedRunStatus;
+
+    let f = Fixture::new();
+    f.backend.delegation.watcher_poll_ms.store(30, Ordering::SeqCst);
+
+    let detected = f.backend.detect_executors().unwrap();
+    let available = detected.executors.iter().find(|e| e.available).unwrap().clone();
+    f.backend
+        .set_executor_enabled(SetExecutorEnabledRequest {
+            executor_id: available.id.clone(),
+            enabled: true,
+        })
+        .unwrap();
+
+    let task = f
+        .backend
+        .delegate_task(DelegateTaskRequest {
+            task_id: None,
+            expected_revision: None,
+            idempotency_key: Some("bg-watch-1".into()),
+            project_id: None,
+            title: "Background fix".into(),
+            goal: Some("Finish after chat closes".into()),
+            asset_ids: vec![],
+            workspace_id: None,
+            executor_id: available.id,
+            initiator: None,
+            client_id: None,
+            return_scope: None,
+            read_only_phase: false,
+            wait_for_device: false,
+        })
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::InProgress);
+
+    // 模拟发起会话已关闭且未再轮询，而后台 Agent 进程退出完成
+    f.backend
+        .delegation
+        .fake_driver
+        .as_ref()
+        .expect("fake driver in test")
+        .transition_running(DelegatedRunStatus::Succeeded {
+            summary: "Background agent completed edit".into(),
+            tests_passed: None,
+            diffs: vec![],
+        });
+
+    // 仅检查底层数据库（不触发 list_tasks / task_status），验证后台监控线程自动落盘新状态与交接快照
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let current = f.backend.database().unwrap().require_task(&task.id).unwrap();
+        if current.status == TaskStatus::WaitingAcceptance {
+            let snaps = f.backend.database().unwrap().list_handoff_revisions(&task.id).unwrap();
+            assert_eq!(snaps[0].status, TaskStatus::WaitingAcceptance);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background delegation watcher did not update exited task; status={:?}",
+            current.status
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    f.backend.stop_execution();
 }

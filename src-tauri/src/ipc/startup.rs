@@ -84,11 +84,12 @@ impl Backend {
         }
     }
 
-    fn finish_start(&self) {
+    fn finish_start(self: &Arc<Self>) {
         if let Err(error) = self.start(Start::Desktop) {
             // 闸门已经放行；命令各自报告它们遇到的问题，前端的「重新检测」会再做一遍
             log::warn!("CloudLink startup checks did not finish: {error}");
         }
+        self.ensure_delegation_watcher();
     }
 
     /// 启动工作，做完（含出错）时放行闸门
@@ -125,6 +126,22 @@ impl Backend {
         }
         if let Err(err) = self.migrate_memory_on_startup() {
             log::warn!("CloudLink memory migration/maintenance did not finish: {err}");
+        }
+        if let Ok(db) = self.database() {
+            let now_secs = crate::time::now_secs();
+            if let Ok(orphans) = self
+                .delegation
+                .manager
+                .reconcile_orphaned_runs_on_startup(&self.paths, &db, now_secs)
+            {
+                drop(db);
+                for task in orphans {
+                    self.emit(
+                        "tasks://changed",
+                        &serde_json::json!({ "taskId": task.id, "revision": task.revision }),
+                    );
+                }
+            }
         }
         Ok(())
     }

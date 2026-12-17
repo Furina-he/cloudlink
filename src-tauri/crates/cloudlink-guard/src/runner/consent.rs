@@ -162,7 +162,7 @@ fn tool() -> Value {
             "timeoutSec":{"type":"integer","minimum":1,"maximum":3600}}}})
 }
 
-fn parse_change(params: &Value) -> Option<super::Parsed> {
+fn parse_change(params: &Value, default_agent: Option<&str>) -> Option<super::Parsed> {
     let args = params["arguments"].as_object()?;
     let entry = args.get("entry")?.as_str()?;
     if params["name"] != "change"
@@ -176,7 +176,10 @@ fn parse_change(params: &Value) -> Option<super::Parsed> {
     {
         return None;
     }
-    let mut argv = vec![entry.to_owned(), "--agent".into(), "claude-code".into()];
+    let mut argv = vec![entry.to_owned()];
+    if let Some(agent) = default_agent {
+        argv.extend(["--agent".into(), agent.into()]);
+    }
     for (key, flag) in [("envId", "--env"), ("assetId", "--asset"), ("tool", "--tool")] {
         if let Some(value) = args.get(key) {
             argv.extend([flag.into(), value.as_str()?.into()]);
@@ -192,7 +195,7 @@ fn parse_change(params: &Value) -> Option<super::Parsed> {
     super::parse(&argv).ok()
 }
 
-fn session(root: &Path, incoming: Receiver<Value>) -> io::Result<()> {
+fn session(root: &Path, incoming: Receiver<Value>, expected_client: &str, default_agent: Option<&str>) -> io::Result<()> {
     let mut initialized = false;
     let mut ready = false;
     for msg in &incoming {
@@ -200,10 +203,10 @@ fn session(root: &Path, incoming: Receiver<Value>) -> io::Result<()> {
         let params = &msg["params"];
         match msg["method"].as_str() {
             Some("initialize") if !initialized => {
-                if params["clientInfo"]["name"] != "claude-code"
+                if params["clientInfo"]["name"] != expected_client
                     || !params["capabilities"]["elicitation"]["form"].is_object()
                 {
-                    return error(id, -32602, "Interactive Claude Code with form elicitation required");
+                    return error(id, -32602, "Interactive trusted host with form elicitation required");
                 }
                 initialized = true;
                 reply(
@@ -216,7 +219,7 @@ fn session(root: &Path, incoming: Receiver<Value>) -> io::Result<()> {
             Some("ping") => reply(id, json!({}))?,
             Some("tools/list") if ready => reply(id, json!({"tools":[tool()]}))?,
             Some("tools/call") if ready && !id.is_null() => {
-                let Some(parsed) = parse_change(params) else {
+                let Some(parsed) = parse_change(params, default_agent) else {
                     error(id, -32602, "Invalid change request")?;
                     continue;
                 };
@@ -242,11 +245,7 @@ fn session(root: &Path, incoming: Receiver<Value>) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn serve(root: Option<&Path>) -> i32 {
-    let Some(root) = root else { return 125 };
-    if !trusted_parent() {
-        return 125;
-    }
+fn spawn_stdin_reader() -> Receiver<Value> {
     let (tx, rx) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -270,7 +269,26 @@ pub(crate) fn serve(root: Option<&Path>) -> i32 {
             }
         }
     });
-    i32::from(session(root, rx).is_err())
+    rx
+}
+
+pub(crate) fn serve(root: Option<&Path>) -> i32 {
+    let Some(root) = root else { return 125 };
+    if !trusted_parent() {
+        return 125;
+    }
+    let rx = spawn_stdin_reader();
+    i32::from(session(root, rx, "claude-code", Some("claude-code")).is_err())
+}
+
+/// 仅接受持有当前有效 `RuntimeOwner` 租约的 CloudLink 桌面端直接子进程打开的私有确认通道（用于转发远程 MCP 已核实的单次许可）。
+pub(crate) fn serve_desktop(root: Option<&Path>) -> i32 {
+    let Some(root) = root else { return 125 };
+    if !guard_rules::runtime::verify_owner_parent(root).unwrap_or(false) {
+        return 125;
+    }
+    let rx = spawn_stdin_reader();
+    i32::from(session(root, rx, "cloudlink-desktop", None).is_err())
 }
 
 #[cfg(test)]
@@ -289,8 +307,9 @@ mod tests {
         response["result"]["action"] = "cancel".into();
         assert_eq!(answer("first", &response), Consent::Cancelled);
         let mut params = json!({"name":"change", "arguments":{"envId":"windows", "entry":"exec", "assetId":"a", "args":["docker restart api"]}});
-        assert!(parse_change(&params).is_some());
+        assert!(parse_change(&params, Some("claude-code")).is_some());
+        assert!(parse_change(&params, None).is_some());
         params["arguments"]["approve"] = true.into();
-        assert!(parse_change(&params).is_none());
+        assert!(parse_change(&params, Some("claude-code")).is_none());
     }
 }

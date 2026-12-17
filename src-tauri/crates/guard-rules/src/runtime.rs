@@ -308,6 +308,30 @@ pub fn snapshot(root: &Path) -> io::Result<Value> {
     Ok(record)
 }
 
+/// 核实当前进程的直接父进程正是持有运行租约且状态为 active 的 CloudLink 桌面端实例。
+pub fn verify_owner_parent(root: &Path) -> io::Result<bool> {
+    let record = snapshot(root)?;
+    if record["state"].as_str() != Some("active") {
+        return Ok(false);
+    }
+    let Some(owner_pid) = record["pid"]
+        .as_u64()
+        .filter(|pid| *pid > 0 && *pid <= u64::from(u32::MAX))
+    else {
+        return Ok(false);
+    };
+    let Some(owner_created) = record["processCreated"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(ppid) = platform::parent_pid()? else {
+        return Ok(false);
+    };
+    if ppid != owner_pid as u32 {
+        return Ok(false);
+    }
+    Ok(platform::process_created(ppid)?.is_some_and(|actual| actual == owner_created))
+}
+
 fn unix_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -344,6 +368,20 @@ mod platform {
         attributes: u32,
     }
 
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
@@ -362,6 +400,9 @@ mod platform {
         fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
         fn GetCurrentProcess() -> Handle;
         fn LocalFree(memory: Handle) -> Handle;
+        fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -471,6 +512,39 @@ mod platform {
             "{:016x}",
             (u64::from(created.high) << 32) | u64::from(created.low)
         )))
+    }
+
+    pub fn parent_pid() -> io::Result<Option<u32>> {
+        let me = std::process::id();
+        let snap = unsafe { CreateToolhelp32Snapshot(0x0000_0002, 0) };
+        if snap.is_null() || snap as isize == -1 {
+            return Err(error());
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut found = None;
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+        while ok {
+            if entry.th32_process_id == me {
+                found = Some(entry.th32_parent_process_id);
+                break;
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        Ok(found.filter(|pid| *pid > 0))
     }
 
     pub fn random(bytes: &mut [u8]) -> io::Result<()> {
@@ -633,6 +707,21 @@ mod platform {
             "runtime-process-identity-unsupported",
         ))
     }
+    pub fn parent_pid() -> io::Result<Option<u32>> {
+        #[cfg(target_os = "linux")]
+        {
+            let text = fs::read_to_string("/proc/self/stat")?;
+            let fields = text
+                .rsplit_once(')')
+                .ok_or_else(invalid)?
+                .1
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            return Ok(fields.get(1).and_then(|s| s.parse::<u32>().ok()).filter(|pid| *pid > 0));
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(None)
+    }
     pub fn random(bytes: &mut [u8]) -> io::Result<()> {
         fs::File::open("/dev/urandom")?.read_exact(bytes)
     }
@@ -726,5 +815,16 @@ mod tests {
         foreign["installationId"] = Value::String("another-installation".into());
         fs::write(directory.0.join("runtime.json"), serde_json::to_vec(&foreign).unwrap()).unwrap();
         assert!(snapshot(&directory.0).is_err());
+    }
+
+    #[test]
+    fn verify_owner_parent_rejects_self_and_inactive_owner() {
+        let directory = Directory::new();
+        let owner = RuntimeOwner::start(&directory.0, "epoch-parent").unwrap();
+        // starting 状态未激活时必须拒绝
+        assert!(!verify_owner_parent(&directory.0).unwrap());
+        owner.publish("active").unwrap();
+        // 当前测试进程本身是 owner，不是当前进程的父进程 -> 必须拒绝
+        assert!(!verify_owner_parent(&directory.0).unwrap());
     }
 }

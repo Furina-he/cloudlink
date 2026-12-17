@@ -89,42 +89,36 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 核验已登记工作区根目录：存在、非链接/重解析点、祖先无重解析点逃逸且规范指纹一致
+/// 核验已登记工作区根目录：存在、非链接/重解析点、祖先无重解析点逃逸且与项目登记的规范指纹一致
 pub fn verify_workspace_root(workspace: &ProjectWorkspace) -> Result<PathBuf> {
-    let raw = Path::new(workspace.path.trim());
-    if workspace.path.trim().is_empty() || !raw.is_absolute() {
-        return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
-    }
-    let meta = fs::symlink_metadata(raw)
+    verify_workspace_root_with_paths(None, workspace)
+}
+
+/// 在给定 `Paths`（用于隔离/WSL 映射）下核验已登记工作区根目录，与 `projects::inspect_workspace` 共用路径解析与指纹算法
+pub fn verify_workspace_root_with_paths(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+) -> Result<PathBuf> {
+    let normalized = crate::projects::normalize_workspace_path(&workspace.env_id, &workspace.path)
         .map_err(|_| AppError::ipc(IpcErrorId::WorkspacePathBlocked))?;
-    if fsx::is_link(&meta) || !meta.is_dir() {
-        return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
-    }
-    // 检查目录祖先是否含符号链接/Junction
-    let mut ancestor = raw.parent();
-    while let Some(dir) = ancestor {
-        if let Ok(m) = fs::symlink_metadata(dir)
-            && fsx::is_link(&m)
-        {
+    let host_path = crate::projects::host_path_for_workspace(paths, &workspace.env_id, &normalized);
+    // 与登记时一致：从根目录向下逐级核验祖先，防止符号链接/Windows 重解析点逃逸
+    for ancestor in host_path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(ancestor)
+            .map_err(|_| AppError::ipc(IpcErrorId::WorkspacePathBlocked))?;
+        if fsx::is_link(&meta) || !meta.is_dir() {
             return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
         }
-        ancestor = dir.parent();
     }
-    let canonical = fs::canonicalize(raw)
+    let canonical = fs::canonicalize(&host_path)
         .map_err(|_| AppError::ipc(IpcErrorId::WorkspacePathBlocked))?;
-    let clean = strip_verbatim_prefix(&canonical);
-    let current_fp = sha256_hex(clean.to_string_lossy().to_ascii_lowercase().as_bytes());
+    let registered_fp = crate::projects::dir_fingerprint(&workspace.env_id, &canonical);
     if let Some(expected_fp) = &workspace.canonical_fingerprint
-        && expected_fp != &current_fp
+        && expected_fp != &registered_fp
     {
-        // 也兼容 P11b 项目登记使用的指纹格式（原文小写路径或哈希）
-        let raw_fp = clean.to_string_lossy().to_ascii_lowercase();
-        let legacy_hash = guard_rules::runtime::digest(raw_fp.as_bytes());
-        if expected_fp != &raw_fp && expected_fp != &legacy_hash {
-            return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
-        }
+        return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
     }
-    Ok(clean)
+    Ok(strip_verbatim_prefix(&canonical))
 }
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -143,7 +137,17 @@ pub fn resolve_safe_path(
     allow_missing_leaf: bool,
     for_write: bool,
 ) -> Result<(PathBuf, String)> {
-    let root = verify_workspace_root(workspace)?;
+    resolve_safe_path_with_paths(None, workspace, rel_path, allow_missing_leaf, for_write)
+}
+
+pub fn resolve_safe_path_with_paths(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+    rel_path: &str,
+    allow_missing_leaf: bool,
+    for_write: bool,
+) -> Result<(PathBuf, String)> {
+    let root = verify_workspace_root_with_paths(paths, workspace)?;
     let trimmed = rel_path.trim().replace('\\', "/");
     if trimmed.chars().any(char::is_control) {
         return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
@@ -246,7 +250,16 @@ pub fn ws_list_files(
     subpath: Option<&str>,
     max_depth: usize,
 ) -> Result<WorkspaceListOutput> {
-    let (base, prefix) = resolve_safe_path(workspace, subpath.unwrap_or(""), false, false)?;
+    ws_list_files_in(None, workspace, subpath, max_depth)
+}
+
+pub fn ws_list_files_in(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+    subpath: Option<&str>,
+    max_depth: usize,
+) -> Result<WorkspaceListOutput> {
+    let (base, prefix) = resolve_safe_path_with_paths(paths, workspace, subpath.unwrap_or(""), false, false)?;
     let depth_limit = max_depth.clamp(1, 6);
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -325,7 +338,17 @@ pub fn ws_read_file(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Result<WorkspaceReadOutput> {
-    let (full, normalized) = resolve_safe_path(workspace, rel_path, false, false)?;
+    ws_read_file_in(None, workspace, rel_path, start_line, end_line)
+}
+
+pub fn ws_read_file_in(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+    rel_path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<WorkspaceReadOutput> {
+    let (full, normalized) = resolve_safe_path_with_paths(paths, workspace, rel_path, false, false)?;
     let meta = fs::symlink_metadata(&full)?;
     if fsx::is_link(&meta) || !meta.is_file() {
         return Err(AppError::ipc(IpcErrorId::WorkspacePathBlocked));
@@ -383,6 +406,16 @@ pub fn ws_search(
     subpath: Option<&str>,
     use_regex: bool,
 ) -> Result<WorkspaceSearchOutput> {
+    ws_search_in(None, workspace, query, subpath, use_regex)
+}
+
+pub fn ws_search_in(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+    query: &str,
+    subpath: Option<&str>,
+    use_regex: bool,
+) -> Result<WorkspaceSearchOutput> {
     let q = query.trim();
     if q.is_empty() || q.len() > 256 {
         return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
@@ -392,8 +425,8 @@ pub fn ws_search(
     } else {
         None
     };
-    let list = ws_list_files(workspace, subpath, 5)?;
-    let root = verify_workspace_root(workspace)?;
+    let list = ws_list_files_in(paths, workspace, subpath, 5)?;
+    let root = verify_workspace_root_with_paths(paths, workspace)?;
     let mut hits = Vec::new();
     let mut truncated = list.truncated;
 
@@ -475,7 +508,14 @@ fn run_git_readonly(root: &Path, args: &[&str]) -> Option<String> {
 
 /// `ws_git_inspect`：只读固定 argv 检查工作区 Git 状态（绝不拼接 shell）
 pub fn ws_git_inspect(workspace: &ProjectWorkspace) -> Result<WorkspaceGitInspectOutput> {
-    let root = verify_workspace_root(workspace)?;
+    ws_git_inspect_in(None, workspace)
+}
+
+pub fn ws_git_inspect_in(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+) -> Result<WorkspaceGitInspectOutput> {
+    let root = verify_workspace_root_with_paths(paths, workspace)?;
     let inside = run_git_readonly(&root, &["rev-parse", "--is-inside-work-tree"]);
     if inside.as_deref() != Some("true") {
         return Ok(WorkspaceGitInspectOutput {
@@ -588,13 +628,21 @@ pub fn ws_edit_file(
     workspace: &ProjectWorkspace,
     req: &WorkspaceEditRequest,
 ) -> Result<WorkspaceEditOutput> {
+    ws_edit_file_in(None, workspace, req)
+}
+
+pub fn ws_edit_file_in(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+    req: &WorkspaceEditRequest,
+) -> Result<WorkspaceEditOutput> {
     if req.new_content.len() > MAX_READ_BYTES * 2 {
         return Err(AppError::ipc(IpcErrorId::WorkspaceInvalid));
     }
     if !secrets::Scanner::get().scan(&req.new_content).is_empty() {
         return Err(AppError::ipc(IpcErrorId::MemoryHasSecret));
     }
-    let (full, normalized) = resolve_safe_path(workspace, &req.rel_path, true, true)?;
+    let (full, normalized) = resolve_safe_path_with_paths(paths, workspace, &req.rel_path, true, true)?;
     let (before_text, before_hash) = match fs::symlink_metadata(&full) {
         Ok(meta) => {
             if fsx::is_link(&meta) || !meta.is_file() {
@@ -696,6 +744,34 @@ pub fn ws_edit_file(
     })
 }
 
+/// 判断工作区命令是否属于可为「测试与构建」交付阶段提供证据的测试/构建/检查命令（排除 `git status` 等普通命令）
+pub fn is_test_or_build_command(program: &str, args: &[String]) -> bool {
+    let prog = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let prog = prog
+        .strip_suffix(".exe")
+        .or_else(|| prog.strip_suffix(".cmd"))
+        .unwrap_or(&prog);
+    match prog {
+        "cargo" => matches!(args.first().map(String::as_str), Some("test" | "check" | "clippy" | "build")),
+        "pnpm" | "npm" | "yarn" | "npx" => match args.first().map(String::as_str) {
+            Some("test" | "typecheck" | "lint" | "build") => true,
+            Some("run") => matches!(
+                args.get(1).map(String::as_str),
+                Some("test" | "typecheck" | "lint" | "check" | "build")
+            ),
+            _ => false,
+        },
+        "pytest" | "vitest" | "tsc" | "eslint" => true,
+        "go" => matches!(args.first().map(String::as_str), Some("test" | "build" | "vet")),
+        "dotnet" => matches!(args.first().map(String::as_str), Some("test" | "build")),
+        _ => false,
+    }
+}
+
 /// 判断工作区命令是否属于受控只读验证命令（测试/构建/检查）或禁止的红线命令
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceExecClass {
@@ -780,13 +856,22 @@ pub fn ws_exec(
     program: &str,
     args: &[String],
 ) -> Result<WorkspaceExecOutput> {
+    ws_exec_in(None, workspace, program, args)
+}
+
+pub fn ws_exec_in(
+    paths: Option<&crate::paths::Paths>,
+    workspace: &ProjectWorkspace,
+    program: &str,
+    args: &[String],
+) -> Result<WorkspaceExecOutput> {
     if classify_workspace_command(program, args) == WorkspaceExecClass::RedlineDenied {
         return Err(AppError::ipc_with(
             IpcErrorId::ScopeDenied,
             p! {"reason" => "workspace-command-denied"},
         ));
     }
-    let root = verify_workspace_root(workspace)?;
+    let root = verify_workspace_root_with_paths(paths, workspace)?;
     let started = Instant::now();
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -829,30 +914,33 @@ mod tests {
     use crate::model::project::{WorkspaceRemoteAccess, WorkspaceStatus};
 
     fn make_workspace(dir: &Path) -> ProjectWorkspace {
-        let canonical = strip_verbatim_prefix(&fs::canonicalize(dir).unwrap());
-        let fp = sha256_hex(canonical.to_string_lossy().to_ascii_lowercase().as_bytes());
-        ProjectWorkspace {
-            id: "ws_test".into(),
-            device_id: "dev_1".into(),
-            device_label: "本机".into(),
+        let paths = crate::paths::Paths::isolated_in(dir);
+        let input = crate::model::project::ProjectWorkspaceInput {
+            id: Some("ws_test".into()),
             env_id: EnvId::windows(),
-            path: canonical.to_string_lossy().into_owned(),
+            path: dir.to_string_lossy().into_owned(),
             label: Some("website/".into()),
-            canonical_fingerprint: Some(fp),
-            mode: Mode::ConfirmChanges,
-            remote_access: WorkspaceRemoteAccess {
-                enabled: true,
-                read_files: true,
-                edit_files: true,
-                run_commands: true,
-                delegate_only: false,
-                summary_only: false,
-            },
-            status: WorkspaceStatus::Ok,
-            checked_at: None,
-            created_at: "2026-12-17T00:00:00Z".into(),
-            updated_at: "2026-12-17T00:00:00Z".into(),
-        }
+        };
+        let mut ws = crate::projects::build_workspaces(
+            &[input],
+            &[],
+            &[crate::env::EnvContext::windows(&paths)],
+            true,
+            "2026-12-17T00:00:00Z",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(ws.status, WorkspaceStatus::Ok);
+        ws.mode = Mode::ConfirmChanges;
+        ws.remote_access = WorkspaceRemoteAccess {
+            enabled: true,
+            read_files: true,
+            edit_files: true,
+            run_commands: true,
+            delegate_only: false,
+            summary_only: false,
+        };
+        ws
     }
 
     #[test]

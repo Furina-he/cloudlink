@@ -33,25 +33,45 @@ export function TaskDelegateDialog({ task, onClose }: { task: Task; onClose: () 
   const [executorId, setExecutorId] = useState<string>(
     () => task.executorId ?? readyExecutors[0]?.id ?? ""
   )
+  const workspaces = project?.workspaces ?? []
+  const needsWorkspacePick = mode === "delegate" && workspaces.length > 1 && !task.workspaceId
+  const [workspaceId, setWorkspaceId] = useState<string>(
+    () => task.workspaceId ?? workspaces[0]?.id ?? ""
+  )
   const [reason, setReason] = useState("")
   const [saving, setSaving] = useState(false)
 
   const canSubmit =
     !saving &&
-    (mode === "direct" ? !delegateOnly : readyExecutors.some((ex) => ex.id === executorId))
+    (mode === "direct"
+      ? !delegateOnly
+      : readyExecutors.some((ex) => ex.id === executorId) &&
+        (!needsWorkspacePick || workspaces.some((w) => w.id === workspaceId)))
 
   const submit = async () => {
     if (!canSubmit) return
     setSaving(true)
     try {
-      await useTaskStore.getState().switchExecutor({
-        taskId: task.id,
-        expectedRevision: task.revision,
-        mode,
-        executorId: mode === "delegate" ? executorId : undefined,
-        reason: reason.trim() || undefined,
-      })
-      toast.add({ title: copy.tasks.switchedToast, type: "success" })
+      const updated = await useTaskStore.getState().switchExecutor(
+        {
+          taskId: task.id,
+          expectedRevision: task.revision,
+          mode,
+          executorId: mode === "delegate" ? executorId : undefined,
+          reason: reason.trim() || undefined,
+        },
+        mode === "delegate" && workspaceId ? workspaceId : undefined
+      )
+      const blocked =
+        updated.status === "needs-verification" &&
+        (updated.runs.length === task.runs.length ||
+          updated.executionMode !== mode ||
+          (mode === "delegate" && updated.executorId !== executorId))
+      if (blocked) {
+        toast.add({ title: copy.tasks.switchNeedsVerificationToast, type: "warning" })
+      } else {
+        toast.add({ title: copy.tasks.switchedToast, type: "success" })
+      }
       onClose()
     } catch (e) {
       toastError(e)
@@ -120,6 +140,29 @@ export function TaskDelegateDialog({ task, onClose }: { task: Task; onClose: () 
                   </SelectContent>
                 </Select>
               )}
+            </div>
+          )}
+
+          {needsWorkspacePick && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium">{copy.tasks.delegateWorkspaceLabel}</span>
+              <Select value={workspaceId} onValueChange={(v) => setWorkspaceId(v as string)}>
+                <SelectTrigger size="sm" aria-label={copy.tasks.delegateWorkspaceLabel} className="w-full">
+                  <SelectValue>
+                    {(v: string) => {
+                      const ws = workspaces.find((w) => w.id === v) ?? workspaces[0]
+                      return ws ? (ws.label || ws.path) : ""
+                    }}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {workspaces.map((ws) => (
+                    <SelectItem key={ws.id} value={ws.id}>
+                      {ws.label || ws.path}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           )}
 

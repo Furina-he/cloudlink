@@ -5,11 +5,15 @@
 //!   并在真正执行前复核授权修订、资源档位、客户端撤销状态与 5 分钟有效期。
 //! - 客户端不支持可靠单次确认时暂停该操作，返回明确降级说明，保留已授权查询。
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::execution::Consent;
 use crate::remote::hash_secret;
@@ -40,6 +44,7 @@ impl RemoteConsentPrompt {
             "Change operation requires explicit one-time approval"
         };
         json!({
+            "mode": "form",
             "message": format!(
                 "{heading}\nTarget: {}\nAction: {}\nImpact: {}\nGrant revision: {}",
                 self.target_name, self.action_summary, self.impact_summary, self.grant_revision
@@ -62,6 +67,11 @@ impl RemoteConsentPrompt {
 /// 可信的宿主单次确认适配器（仅由 MCP 协议层的真实 `elicitation/create` 响应或测试适配器驱动）
 pub trait RemoteConsentVerifier: Send + Sync {
     fn request_once(&self, prompt: &RemoteConsentPrompt, supports_elicitation: bool) -> Consent;
+
+    /// 若当前确认器绑定了实时 MCP Streamable HTTP 双向确认通道，则返回其 broker 供 `PublicServer` 挂载 SSE 路由。
+    fn elicitation_broker(&self) -> Option<Arc<ElicitationBroker>> {
+        None
+    }
 }
 
 /// 默认保守适配器：若没有实时的双向 SSE `elicitation/create` 通道，一律返回 `Consent::Unverified`（安全暂停）
@@ -70,6 +80,286 @@ pub struct FailClosedConsentVerifier;
 impl RemoteConsentVerifier for FailClosedConsentVerifier {
     fn request_once(&self, _prompt: &RemoteConsentPrompt, _supports_elicitation: bool) -> Consent {
         Consent::Unverified
+    }
+}
+
+struct CallTransportScope {
+    client_id: String,
+    session_id: Option<String>,
+    call_id: Option<Value>,
+    post_sse_tx: Option<UnboundedSender<Bytes>>,
+}
+
+thread_local! {
+    static ACTIVE_CALL_TRANSPORT: RefCell<Option<CallTransportScope>> = const { RefCell::new(None) };
+}
+
+/// 绑定单次 `tools/call` 线程作用域的 SSE 传输上下文，退出时自动清理（RAII）。
+pub struct CallTransportGuard {
+    previous: Option<CallTransportScope>,
+}
+
+impl Drop for CallTransportGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_CALL_TRANSPORT.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+enum ElicitationReply {
+    Response(Value),
+    Cancelled,
+}
+
+struct PendingElicitation {
+    client_id: String,
+    session_id: Option<String>,
+    call_id: Option<Value>,
+    tx: mpsc::SyncSender<ElicitationReply>,
+}
+
+/// MCP Streamable HTTP 实时单次确认协调器：
+/// - 维护 `GET /mcp` 会话 SSE 流与 `POST /mcp` 流式响应通道；
+/// - 向支持 `elicitation` 的客户端推送 `elicitation/create` JSON-RPC 请求并阻塞等待同客户端同会话的真实答复；
+/// - 拒绝跨客户端伪造、支持取消与超时降级，无法投递或无实时流时严格 fail-closed 返回 `Consent::Unverified`。
+pub struct ElicitationBroker {
+    timeout: Duration,
+    get_streams: Mutex<HashMap<(String, String), Vec<UnboundedSender<Bytes>>>>,
+    pending: Mutex<HashMap<String, PendingElicitation>>,
+}
+
+impl Default for ElicitationBroker {
+    fn default() -> Self {
+        Self::with_timeout(Duration::from_secs(CONSENT_TTL_SECS))
+    }
+}
+
+impl ElicitationBroker {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            get_streams: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn enter_call_transport(
+        &self,
+        client_id: String,
+        session_id: Option<String>,
+        call_id: Option<Value>,
+        post_sse_tx: Option<UnboundedSender<Bytes>>,
+    ) -> CallTransportGuard {
+        let next = CallTransportScope {
+            client_id,
+            session_id,
+            call_id,
+            post_sse_tx,
+        };
+        let previous = ACTIVE_CALL_TRANSPORT.with(|slot| slot.borrow_mut().replace(next));
+        CallTransportGuard { previous }
+    }
+
+    pub fn register_get_stream(&self, client_id: &str, session_id: &str, tx: UnboundedSender<Bytes>) {
+        if let Ok(mut map) = self.get_streams.lock() {
+            let entry = map
+                .entry((client_id.to_string(), session_id.to_string()))
+                .or_default();
+            entry.retain(|sender| !sender.is_closed());
+            entry.push(tx);
+        }
+    }
+
+    pub fn close_session(&self, client_id: &str, session_id: &str) {
+        if let Ok(mut map) = self.get_streams.lock() {
+            map.remove(&(client_id.to_string(), session_id.to_string()));
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            let keys: Vec<String> = pending
+                .iter()
+                .filter(|(_, p)| p.client_id == client_id && p.session_id.as_deref() == Some(session_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(p) = pending.remove(&key) {
+                    let _ = p.tx.try_send(ElicitationReply::Cancelled);
+                }
+            }
+        }
+    }
+
+    pub fn resolve_response(&self, client_id: &str, session_id: Option<&str>, rpc: &Value) -> bool {
+        let Some(rpc_id) = rpc.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        let entry = {
+            let Ok(mut pending) = self.pending.lock() else {
+                return false;
+            };
+            let matches_owner = pending.get(rpc_id).is_some_and(|p| {
+                p.client_id == client_id
+                    && p.session_id
+                        .as_deref()
+                        .is_none_or(|expected| session_id == Some(expected))
+            });
+            if !matches_owner {
+                return false;
+            }
+            pending.remove(rpc_id)
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let payload = if let Some(result) = rpc.get("result") {
+            result.clone()
+        } else {
+            json!({})
+        };
+        let _ = entry.tx.try_send(ElicitationReply::Response(payload));
+        true
+    }
+
+    pub fn cancel_call(&self, client_id: &str, session_id: Option<&str>, call_id: Option<&Value>) -> bool {
+        let Some(target_call) = call_id else {
+            return false;
+        };
+        let Ok(mut pending) = self.pending.lock() else {
+            return false;
+        };
+        let keys: Vec<String> = pending
+            .iter()
+            .filter(|(_, p)| {
+                p.client_id == client_id
+                    && p.session_id
+                        .as_deref()
+                        .is_none_or(|expected| session_id == Some(expected))
+                    && p.call_id.as_ref() == Some(target_call)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut cancelled_any = false;
+        for key in keys {
+            if let Some(p) = pending.remove(&key) {
+                let _ = p.tx.try_send(ElicitationReply::Cancelled);
+                cancelled_any = true;
+            }
+        }
+        cancelled_any
+    }
+
+    fn send_to_get_stream(&self, client_id: &str, session_id: &str, frame: Bytes) -> bool {
+        let Ok(mut map) = self.get_streams.lock() else {
+            return false;
+        };
+        let key = (client_id.to_string(), session_id.to_string());
+        let Some(senders) = map.get_mut(&key) else {
+            return false;
+        };
+        senders.retain(|s| !s.is_closed());
+        let mut delivered = false;
+        for sender in senders.iter() {
+            if sender.send(frame.clone()).is_ok() {
+                delivered = true;
+                break;
+            }
+        }
+        if senders.is_empty() {
+            map.remove(&key);
+        }
+        delivered
+    }
+}
+
+/// 生产桌面端注入的实时 MCP Elicitation 单次确认器。
+/// 客户端不支持 Elicitation 或没有实时双向 SSE 通道时严格降级返回 `Consent::Unverified`。
+pub struct LiveElicitationVerifier {
+    broker: Arc<ElicitationBroker>,
+}
+
+impl LiveElicitationVerifier {
+    pub fn new(broker: Arc<ElicitationBroker>) -> Self {
+        Self { broker }
+    }
+}
+
+impl RemoteConsentVerifier for LiveElicitationVerifier {
+    fn request_once(&self, prompt: &RemoteConsentPrompt, supports_elicitation: bool) -> Consent {
+        if !supports_elicitation {
+            return Consent::Unverified;
+        }
+        let scope_snapshot = ACTIVE_CALL_TRANSPORT.with(|slot| {
+            let borrowed = slot.borrow();
+            borrowed.as_ref().map(|s| {
+                (
+                    s.client_id.clone(),
+                    s.session_id.clone(),
+                    s.call_id.clone(),
+                    s.post_sse_tx.clone(),
+                )
+            })
+        });
+        let Some((client_id, session_id, call_id, post_sse_tx)) = scope_snapshot else {
+            return Consent::Unverified;
+        };
+        if client_id != prompt.client_id {
+            return Consent::Unverified;
+        }
+
+        let rpc_id = format!("elicit_{}", prompt.request_id);
+        let request_payload = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "elicitation/create",
+            "params": prompt.to_elicitation_params(),
+        });
+        let frame = Bytes::from(format!("event: message\ndata: {request_payload}\n\n"));
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let Ok(mut pending) = self.broker.pending.lock() else {
+                return Consent::Unverified;
+            };
+            pending.insert(
+                rpc_id.clone(),
+                PendingElicitation {
+                    client_id: client_id.clone(),
+                    session_id: session_id.clone(),
+                    call_id,
+                    tx,
+                },
+            );
+        }
+
+        let delivered = if let Some(post_tx) = post_sse_tx {
+            post_tx.send(frame.clone()).is_ok()
+        } else if let Some(sid) = session_id.as_deref() {
+            self.broker.send_to_get_stream(&client_id, sid, frame)
+        } else {
+            false
+        };
+
+        if !delivered {
+            if let Ok(mut pending) = self.broker.pending.lock() {
+                pending.remove(&rpc_id);
+            }
+            return Consent::Unverified;
+        }
+
+        let outcome = match rx.recv_timeout(self.broker.timeout) {
+            Ok(ElicitationReply::Response(val)) => parse_elicitation_response(&val),
+            Ok(ElicitationReply::Cancelled) => Consent::Cancelled,
+            Err(_) => Consent::Unverified,
+        };
+        if let Ok(mut pending) = self.broker.pending.lock() {
+            pending.remove(&rpc_id);
+        }
+        outcome
+    }
+
+    fn elicitation_broker(&self) -> Option<Arc<ElicitationBroker>> {
+        Some(Arc::clone(&self.broker))
     }
 }
 

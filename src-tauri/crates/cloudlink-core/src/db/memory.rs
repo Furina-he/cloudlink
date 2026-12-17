@@ -365,16 +365,25 @@ impl Db {
     }
 
     pub(crate) fn task_operations(&self, task: &Task) -> Result<Vec<Operation>> {
-        if task.operation_ids.is_empty() || task.asset_ids.is_empty() {
+        if task.operation_ids.is_empty() && task.id.is_empty() {
             return Ok(Vec::new());
         }
+        let project_asset = task.project_id.as_deref().map(|pid| format!("project:{pid}"));
         let mut stmt = self.conn.prepare(
-            "SELECT json FROM operations WHERE id IN (SELECT value FROM json_each(?1))
-             AND asset_id IN (SELECT value FROM json_each(?2)) ORDER BY at DESC, id DESC",
+            "SELECT json FROM operations
+             WHERE (id IN (SELECT value FROM json_each(?1)) OR json_extract(json, '$.taskId') = ?3)
+               AND (asset_id IN (SELECT value FROM json_each(?2)) OR (?4 IS NOT NULL AND asset_id = ?4))
+             ORDER BY at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([to_json(&task.operation_ids)?, to_json(&task.asset_ids)?], |r| {
-            r.get::<_, String>(0)
-        })?;
+        let rows = stmt.query_map(
+            params![
+                to_json(&task.operation_ids)?,
+                to_json(&task.asset_ids)?,
+                &task.id,
+                project_asset,
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
         rows.map(|row| from_json(&row?)).collect()
     }
 }

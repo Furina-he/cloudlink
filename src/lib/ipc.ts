@@ -261,8 +261,8 @@ export const ipc = {
   updateProjectExecutionPref: (req: UpdateProjectExecutionPrefRequest) =>
     invoke<Project>("update_project_execution_pref", { req }),
   delegateTask: (req: DelegateTaskRequest) => invoke<Task>("delegate_task", { req }),
-  switchTaskExecutor: (req: SwitchTaskExecutorRequest) =>
-    invoke<Task>("switch_task_executor", { req }),
+  switchTaskExecutor: (req: SwitchTaskExecutorRequest, workspaceId?: string) =>
+    invoke<Task>("switch_task_executor", { req, workspaceId }),
   cancelTaskRun: (req: CancelTaskRunRequest) => invoke<Task>("cancel_task_run", { req }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),

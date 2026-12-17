@@ -30,6 +30,18 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await expect(toastText(page, /已开启远程接入/)).toBeVisible()
     await expect(page.getByText(/quiet-steel-demo\.trycloudflare\.com\/mcp/)).toBeVisible()
 
+    // 首次切换 Named Tunnel：先展开草稿表单而不提前报错，填写域名与 Token 后一次提交生效，再切回 Quick
+    await page.getByRole("combobox", { name: "隧道模式" }).click()
+    await page.getByRole("option", { name: /Named 固定域名/ }).click()
+    await page.getByPlaceholder("例如 mcp.example.com").fill("mcp.demo.test")
+    await page.getByPlaceholder("粘贴来自 Zero Trust 的 Tunnel Token").fill("eyJ0ZXN0IjoidG9rZW4ifQ==")
+    await page.getByRole("button", { name: "保存隧道配置" }).click()
+    await expect(toastText(page, /已保存 Named Tunnel 配置/)).toBeVisible()
+    await expect(page.getByText(/https:\/\/mcp\.demo\.test\/mcp/)).toBeVisible()
+    await page.getByRole("combobox", { name: "隧道模式" }).click()
+    await page.getByRole("option", { name: /Quick 临时地址/ }).click()
+    await expect(page.getByText(/quiet-steel-demo\.trycloudflare\.com\/mcp/)).toBeVisible()
+
     // 新建远程客户端（Orca -> Bearer 令牌一次展示）
     await page.getByRole("button", { name: "连接客户端" }).click()
     const createDlg = page.getByRole("dialog", { name: "连接远程客户端" })
@@ -39,9 +51,9 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await createDlg.getByRole("button", { name: "完成" }).click()
     await expect(page.getByText("Orca 手机端", { exact: true })).toBeVisible()
 
-    // 试连客户端
+    // 试连未握手的新客户端：诚实报告等待远端首次 MCP 握手，而非假称试连成功
     await page.getByRole("button", { name: "试连" }).first().click()
-    await expect(toastText(page, /试连成功/)).toBeVisible()
+    await expect(toastText(page, /等待「Orca 手机端」在远端首次发起 MCP 握手/)).toBeVisible()
 
     // 回到资源页：出现独立 28px 远程 MCP 按钮（位于本机 Agent 图标组之外）
     await page.keyboard.press("Control+1")
@@ -89,6 +101,9 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await page.keyboard.press("Control+2")
     await expect(page.getByText("Claude 手机端", { exact: true })).toBeVisible()
     await expect(page.getByText("Orca 工作台", { exact: true })).toBeVisible()
+    // 已完成真实握手的客户端试连应报告握手与通道正常
+    await page.getByRole("button", { name: "试连" }).first().click()
+    await expect(toastText(page, /Claude 手机端 已完成握手且通道正常/)).toBeVisible()
     await expect(page.locator("#agents-execution")).toBeVisible()
     await expect(page.getByRole("switch", { name: "启用执行端 Codex · Windows" })).toHaveAttribute("aria-checked", "true")
     await expect(page.getByText("Codex · WSL Ubuntu-24.04", { exact: true })).toBeVisible()

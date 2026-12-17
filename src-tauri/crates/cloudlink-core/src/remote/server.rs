@@ -12,17 +12,20 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use url::form_urlencoded;
 
 use crate::db::remote::RemoteSessionRecord;
@@ -102,7 +105,45 @@ pub async fn start_public_server(
     })
 }
 
-fn json_response(status: StatusCode, body: Value, cors: bool) -> Response<Full<Bytes>> {
+enum HttpBody {
+    Full(Full<Bytes>),
+    Stream(mpsc::UnboundedReceiver<Bytes>),
+}
+
+impl Body for HttpBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            HttpBody::Full(full) => Pin::new(full).poll_frame(cx),
+            HttpBody::Stream(rx) => rx.poll_recv(cx).map(|opt| opt.map(|bytes| Ok(Frame::data(bytes)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            HttpBody::Full(full) => full.is_end_stream(),
+            HttpBody::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            HttpBody::Full(full) => full.size_hint(),
+            HttpBody::Stream(_) => SizeHint::default(),
+        }
+    }
+}
+
+fn full_body(bytes: impl Into<Bytes>) -> HttpBody {
+    HttpBody::Full(Full::new(bytes.into()))
+}
+
+fn json_response(status: StatusCode, body: Value, cors: bool) -> Response<HttpBody> {
     let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     let mut builder = Response::builder()
         .status(status)
@@ -112,12 +153,10 @@ fn json_response(status: StatusCode, body: Value, cors: bool) -> Response<Full<B
     if cors {
         builder = add_public_cors(builder);
     }
-    builder
-        .body(Full::new(Bytes::from(bytes)))
-        .expect("valid response")
+    builder.body(full_body(bytes)).expect("valid response")
 }
 
-fn html_response(status: StatusCode, html: String, cookie: Option<String>) -> Response<Full<Bytes>> {
+fn html_response(status: StatusCode, html: String, cookie: Option<String>) -> Response<HttpBody> {
     // 刻意禁止 CORS（PRD §8.8.4：/oauth/authorize 与 /oauth/login 依赖会话 Cookie，防跨站读取）
     let mut builder = Response::builder()
         .status(status)
@@ -128,9 +167,7 @@ fn html_response(status: StatusCode, html: String, cookie: Option<String>) -> Re
     if let Some(c) = cookie {
         builder = builder.header(header::SET_COOKIE, c);
     }
-    builder
-        .body(Full::new(Bytes::from(html)))
-        .expect("valid response")
+    builder.body(full_body(html)).expect("valid response")
 }
 
 fn add_public_cors(builder: http::response::Builder) -> http::response::Builder {
@@ -210,7 +247,7 @@ async fn handle_http_request(
     addr: SocketAddr,
     issuer_override: Arc<std::sync::Mutex<Option<String>>>,
     ctx: Arc<McpToolContext>,
-) -> Response<Full<Bytes>> {
+) -> Response<HttpBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
@@ -223,11 +260,11 @@ async fn handle_http_request(
         if matches!(path.as_str(), "/oauth/authorize" | "/oauth/login") {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
-                .body(Full::new(Bytes::new()))
+                .body(full_body(Bytes::new()))
                 .expect("valid response");
         }
         return add_public_cors(Response::builder().status(StatusCode::NO_CONTENT))
-            .body(Full::new(Bytes::new()))
+            .body(full_body(Bytes::new()))
             .expect("valid response");
     }
 
@@ -303,7 +340,7 @@ async fn handle_http_request(
                     .status(StatusCode::FOUND)
                     .header(header::LOCATION, redirect_url)
                     .header("Cache-Control", "no-store")
-                    .body(Full::new(Bytes::new()))
+                    .body(full_body(Bytes::new()))
                     .expect("valid redirect"),
                 Err((code, msg)) => html_response(
                     StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED),
@@ -365,7 +402,7 @@ async fn handle_http_request(
     }
 }
 
-fn unauthorized_mcp_response(issuer: &str) -> Response<Full<Bytes>> {
+fn unauthorized_mcp_response(issuer: &str) -> Response<HttpBody> {
     let mut resp = json_response(
         StatusCode::UNAUTHORIZED,
         json!({"error": "unauthorized", "message": "Valid Bearer token or OAuth 2.1 access token is required"}),
@@ -377,13 +414,20 @@ fn unauthorized_mcp_response(issuer: &str) -> Response<Full<Bytes>> {
     resp
 }
 
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/event-stream"))
+}
+
 async fn handle_mcp_post(
     req: Request<Incoming>,
     headers: &HeaderMap,
     issuer: &str,
     ctx: &Arc<McpToolContext>,
     now_secs: i64,
-) -> Response<Full<Bytes>> {
+) -> Response<HttpBody> {
     let Ok(body) = read_bounded_body(req).await else {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -400,7 +444,8 @@ async fn handle_mcp_post(
     };
 
     // 校验是否为严格单条 initialize 探测（禁止通过 batch 混入其他方法绕过鉴权）
-    let method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+    let method_opt = rpc.get("method").and_then(Value::as_str);
+    let method = method_opt.unwrap_or("");
     let is_single_initialize = rpc.is_object() && method == "initialize";
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
 
@@ -439,12 +484,41 @@ async fn handle_mcp_post(
     }
 
     let client = client_opt.unwrap();
+    let session_id_hdr = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
     let rpc_id = rpc.get("id").cloned();
 
-    // 通知类消息无需响应正文
+    // 接收客户端对服务器发起的 `elicitation/create` JSON-RPC 响应（无 method，有 id + result/error）
+    if method_opt.is_none() && rpc_id.is_some() && (rpc.get("result").is_some() || rpc.get("error").is_some()) {
+        if !validate_optional_session(headers, ctx, &client.id, now_secs) {
+            return unauthorized_mcp_response(issuer);
+        }
+        if let Some(broker) = ctx.consent_verifier.elicitation_broker()
+            && broker.resolve_response(&client.id, session_id_hdr.as_deref(), &rpc)
+        {
+            return add_public_cors(Response::builder().status(StatusCode::ACCEPTED))
+                .body(full_body(Bytes::new()))
+                .expect("valid response");
+        }
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "unknown_elicitation_response"}),
+            true,
+        );
+    }
+
+    // 通知类消息无需响应正文；若是取消通知则立即唤醒并取消挂起的单次确认
     if method.starts_with("notifications/") && rpc_id.is_none() {
+        if method == "notifications/cancelled"
+            && let Some(broker) = ctx.consent_verifier.elicitation_broker()
+        {
+            let req_id = rpc.get("params").and_then(|p| p.get("requestId"));
+            broker.cancel_call(&client.id, session_id_hdr.as_deref(), req_id);
+        }
         return add_public_cors(Response::builder().status(StatusCode::ACCEPTED))
-            .body(Full::new(Bytes::new()))
+            .body(full_body(Bytes::new()))
             .expect("valid response");
     }
 
@@ -542,7 +616,7 @@ async fn handle_mcp_post(
                 return unauthorized_mcp_response(issuer);
             }
             let params = rpc.get("params").cloned().unwrap_or(Value::Null);
-            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+            let Some(tool_name) = params.get("name").and_then(Value::as_str).map(String::from) else {
                 return json_response(
                     StatusCode::OK,
                     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "Missing tool name"}}),
@@ -550,14 +624,91 @@ async fn handle_mcp_post(
                 );
             };
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let result = dispatch_tool_call(
-                ctx,
-                &client.id,
-                tool_name,
-                &tool_args,
-                supports_elicitation,
-                now_secs,
-            );
+            let broker = ctx.consent_verifier.elicitation_broker();
+            let wants_sse = accepts_event_stream(headers) && broker.is_some();
+
+            if wants_sse {
+                let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Bytes>();
+                let ctx_clone = Arc::clone(ctx);
+                let client_id = client.id.clone();
+                let sid_clone = session_id_hdr.clone();
+                let id_clone = id.clone();
+                let broker_clone = broker.clone();
+                tokio::spawn(async move {
+                    let tx_for_call = sse_tx.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _guard = broker_clone.as_ref().map(|b| {
+                            b.enter_call_transport(
+                                client_id.clone(),
+                                sid_clone,
+                                Some(id_clone.clone()),
+                                Some(tx_for_call),
+                            )
+                        });
+                        dispatch_tool_call(
+                            &ctx_clone,
+                            &client_id,
+                            &tool_name,
+                            &tool_args,
+                            supports_elicitation,
+                            now_secs,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        json!({
+                            "content": [{"type": "text", "text": "{\"error\":\"internal_error\"}"}],
+                            "structuredContent": {"error": "internal_error"},
+                            "isError": true
+                        })
+                    });
+                    let final_msg = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    let _ = sse_tx.send(Bytes::from(format!("event: message\ndata: {final_msg}\n\n")));
+                });
+                let mut builder = add_public_cors(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                        .header("Cache-Control", "no-cache"),
+                );
+                if let Some(sid) = session_id_hdr
+                    && let Ok(val) = HeaderValue::from_str(&sid)
+                {
+                    builder = builder.header("Mcp-Session-Id", val);
+                }
+                return builder.body(HttpBody::Stream(sse_rx)).expect("valid sse response");
+            }
+
+            let ctx_clone = Arc::clone(ctx);
+            let client_id = client.id.clone();
+            let sid_clone = session_id_hdr;
+            let id_clone = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = broker.as_ref().map(|b| {
+                    b.enter_call_transport(
+                        client_id.clone(),
+                        sid_clone,
+                        Some(id_clone),
+                        None,
+                    )
+                });
+                dispatch_tool_call(
+                    &ctx_clone,
+                    &client_id,
+                    &tool_name,
+                    &tool_args,
+                    supports_elicitation,
+                    now_secs,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                json!({
+                    "content": [{"type": "text", "text": "{\"error\":\"internal_error\"}"}],
+                    "structuredContent": {"error": "internal_error"},
+                    "isError": true
+                })
+            });
             json_response(
                 StatusCode::OK,
                 json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -611,20 +762,51 @@ fn handle_mcp_get(
     issuer: &str,
     ctx: &Arc<McpToolContext>,
     now_secs: i64,
-) -> Response<Full<Bytes>> {
+) -> Response<HttpBody> {
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let db = ctx.db.lock().unwrap();
-    let Ok(Some(_client)) = oauth::authenticate_bearer(&db, auth_header, now_secs) else {
-        return unauthorized_mcp_response(issuer);
+    let client = {
+        let db = ctx.db.lock().unwrap();
+        let Ok(Some(client)) = oauth::authenticate_bearer(&db, auth_header, now_secs) else {
+            return unauthorized_mcp_response(issuer);
+        };
+        client
     };
-    // Streamable HTTP SSE 握手确认帧
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        if !validate_optional_session(headers, ctx, &client.id, now_secs) {
+            return unauthorized_mcp_response(issuer);
+        }
+        if let Some(broker) = ctx.consent_verifier.elicitation_broker() {
+            let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+            let _ = tx.send(Bytes::from("event: ready\ndata: {\"service\":\"cloudlink-mcp\"}\n\n"));
+            broker.register_get_stream(&client.id, sid, tx.clone());
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(25));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if tx.send(Bytes::from_static(b": keepalive\n\n")).is_err() {
+                        break;
+                    }
+                }
+            });
+            return add_public_cors(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .header("Cache-Control", "no-cache"),
+            )
+            .body(HttpBody::Stream(rx))
+            .expect("valid sse response");
+        }
+    }
+    // 无会话 ID 的一次性健康探测帧
     add_public_cors(
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header("Cache-Control", "no-cache"),
     )
-    .body(Full::new(Bytes::from("event: ready\ndata: {\"service\":\"cloudlink-mcp\"}\n\n")))
+    .body(full_body("event: ready\ndata: {\"service\":\"cloudlink-mcp\"}\n\n"))
     .expect("valid sse response")
 }
 
@@ -633,7 +815,7 @@ fn handle_mcp_delete(
     issuer: &str,
     ctx: &Arc<McpToolContext>,
     now_secs: i64,
-) -> Response<Full<Bytes>> {
+) -> Response<HttpBody> {
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let db = ctx.db.lock().unwrap();
     let Ok(Some(client)) = oauth::authenticate_bearer(&db, auth_header, now_secs) else {
@@ -644,9 +826,12 @@ fn handle_mcp_delete(
         && sess.client_id == client.id
     {
         let _ = db.revoke_remote_session(sid);
+        if let Some(broker) = ctx.consent_verifier.elicitation_broker() {
+            broker.close_session(&client.id, sid);
+        }
     }
     add_public_cors(Response::builder().status(StatusCode::NO_CONTENT))
-        .body(Full::new(Bytes::new()))
+        .body(full_body(Bytes::new()))
         .expect("valid response")
 }
 
@@ -667,6 +852,8 @@ pub async fn probe_local_health(addr: &str) -> std::result::Result<u16, &'static
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::db::Db;
     use crate::delegation::{DelegationManager, FakeDelegationDriver};
@@ -979,6 +1166,432 @@ mod tests {
         assert_eq!(st, 200);
         assert!(ws_resp.contains("delegate_only_blocked"));
 
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn live_mcp_elicitation_post_sse_accept_decline_spoof_and_get_sse_cancel() {
+        use crate::env::EnvContext;
+        use crate::model::project::ProjectWorkspaceInput;
+        use crate::projects;
+        use crate::remote::consent::{ElicitationBroker, LiveElicitationVerifier};
+
+        crate::remote::ensure_tls_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::isolated_in(dir.path());
+        let ws_dir = dir.path().join("SiteRepo");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("hello.txt"), "old headline\n").unwrap();
+
+        let now_iso = "2026-12-17T00:00:00Z";
+        let mut workspaces = projects::build_workspaces(
+            &[ProjectWorkspaceInput {
+                id: None,
+                env_id: EnvId::windows(),
+                path: ws_dir.to_string_lossy().into_owned(),
+                label: Some("site/".into()),
+            }],
+            &[],
+            &[EnvContext::windows(&paths)],
+            true,
+            now_iso,
+        )
+        .unwrap();
+        workspaces[0].mode = Mode::ConfirmChanges;
+        workspaces[0].remote_access = WorkspaceRemoteAccess {
+            enabled: true,
+            read_files: true,
+            edit_files: true,
+            run_commands: true,
+            delegate_only: false,
+            summary_only: false,
+        };
+        let ws_id = workspaces[0].id.clone();
+
+        let db = Db::open_in_memory().unwrap();
+        db.put_remote_config(&RemoteConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_project(&Project {
+            id: "prj_live".into(),
+            name: "Live Site".into(),
+            summary: String::new(),
+            revision: 1,
+            workspaces,
+            links: vec![],
+            remote_access: ProjectRemoteAccess {
+                enabled: true,
+                allow_metadata: true,
+                allow_ws_read: true,
+                allow_ws_edit: true,
+                allow_ws_exec: true,
+                allow_delegate: false,
+                delegate_only: false,
+                summary_only: false,
+            },
+            execution_pref: ProjectExecutionPreference::default(),
+            created_at: now_iso.into(),
+            updated_at: now_iso.into(),
+        })
+        .unwrap();
+
+        let now = crate::time::now_secs();
+        let (mut client_a, bearer_a, _) = oauth::create_remote_client(
+            &db,
+            "Client A",
+            RemoteClientPreset::Claude,
+            RemoteAuthMethod::Bearer,
+            now,
+        )
+        .unwrap();
+        client_a.project_grants.push(RemoteProjectGrant {
+            project_id: "prj_live".into(),
+            allow_metadata: true,
+            allow_memory: true,
+            allow_handoff: true,
+            allow_ws_read: true,
+            allow_ws_edit: true,
+            allow_ws_exec: true,
+            allow_delegate: false,
+            delegate_only: false,
+            return_scope: RemoteReturnScope::Full,
+        });
+        db.upsert_remote_client(&client_a).unwrap();
+
+        let (client_b, bearer_b, _) = oauth::create_remote_client(
+            &db,
+            "Client B",
+            RemoteClientPreset::Custom,
+            RemoteAuthMethod::Bearer,
+            now,
+        )
+        .unwrap();
+        let _ = client_b;
+        let auth_a = format!("Bearer {}", bearer_a.unwrap());
+        let auth_b = format!("Bearer {}", bearer_b.unwrap());
+
+        let broker = Arc::new(ElicitationBroker::with_timeout(Duration::from_secs(5)));
+        let verifier = Arc::new(LiveElicitationVerifier::new(Arc::clone(&broker)));
+        let ctx = Arc::new(McpToolContext {
+            paths,
+            db: Arc::new(Mutex::new(db)),
+            infra_executor: Arc::new(FakeInfra),
+            consent_verifier: verifier,
+            delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
+            overview_cache: Default::default(),
+        });
+        let issuer_override = Arc::new(Mutex::new(None));
+        let mut server = start_public_server(0, issuer_override, ctx).await.unwrap();
+        let port = server.addr.port();
+        let http = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}/mcp");
+
+        // 1. Initialize client A with elicitation capability
+        let init_resp = http
+            .post(&base)
+            .header("Authorization", &auth_a)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "elicitation": { "form": {} } },
+                        "clientInfo": { "name": "Claude Mobile", "version": "1.0" }
+                    }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status().as_u16(), 200);
+        let session_a = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let old_sha = crate::workspace::sha256_hex(b"old headline\n");
+        let new_sha = crate::workspace::sha256_hex(b"new headline\n");
+
+        // 2. Call ws_edit_file over POST SSE -> server emits elicitation/create -> spoof from B fails -> A accepts -> edit succeeds!
+        let mut sse_resp = http
+            .post(&base)
+            .header("Authorization", &auth_a)
+            .header("Mcp-Session-Id", &session_a)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ws_edit_file",
+                        "arguments": {
+                            "projectId": "prj_live",
+                            "workspaceId": ws_id,
+                            "path": "hello.txt",
+                            "expectedSha256": old_sha,
+                            "newContent": "new headline\n"
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status().as_u16(), 200);
+        assert!(
+            sse_resp
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("text/event-stream")
+        );
+
+        let mut buf = String::new();
+        let elicitation_msg: Value = loop {
+            let chunk = sse_resp.chunk().await.unwrap().expect("elicitation SSE chunk");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            if let Some(idx) = buf.find("\n\n") {
+                let frame = buf[..idx].to_string();
+                buf = buf[idx + 2..].to_string();
+                if let Some(data_line) = frame.lines().find(|l| l.starts_with("data:")) {
+                    let v: Value = serde_json::from_str(data_line.trim_start_matches("data:").trim()).unwrap();
+                    if v.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                        break v;
+                    }
+                }
+            }
+        };
+        let elicit_id = elicitation_msg["id"].as_str().unwrap().to_string();
+        assert_eq!(elicitation_msg["params"]["mode"], "form");
+
+        // Cross-client spoof from Client B must be rejected (400) and NOT resolve Client A's pending elicitation
+        let spoof = http
+            .post(&base)
+            .header("Authorization", &auth_b)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": elicit_id,
+                    "result": { "action": "accept", "content": { "confirm": true } }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof.status().as_u16(), 400);
+        assert_eq!(std::fs::read_to_string(ws_dir.join("hello.txt")).unwrap(), "old headline\n");
+
+        // Real confirmation from Client A with matching Mcp-Session-Id resolves the elicitation
+        let confirm = http
+            .post(&base)
+            .header("Authorization", &auth_a)
+            .header("Mcp-Session-Id", &session_a)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": elicit_id,
+                    "result": { "action": "accept", "content": { "confirm": true } }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm.status().as_u16(), 202);
+
+        // Read final JSON-RPC tool response on the original POST SSE stream
+        while let Some(chunk) = sse_resp.chunk().await.unwrap() {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(buf.contains("\"isError\":false"), "expected success SSE frame, got: {buf}");
+        assert_eq!(std::fs::read_to_string(ws_dir.join("hello.txt")).unwrap(), "new headline\n");
+
+        // 3. Decline via GET /mcp SSE stream + plain JSON POST /mcp -> must NOT modify file!
+        let mut get_sse = http
+            .get(&base)
+            .header("Authorization", &auth_a)
+            .header("Mcp-Session-Id", &session_a)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_sse.status().as_u16(), 200);
+        // Drain initial ready frame
+        let _ = get_sse.chunk().await.unwrap();
+
+        let http_call_task = {
+            let http = http.clone();
+            let base = base.clone();
+            let auth_a = auth_a.clone();
+            let session_a = session_a.clone();
+            let ws_id = ws_id.clone();
+            let expected = new_sha.clone();
+            tokio::spawn(async move {
+                http.post(&base)
+                    .header("Authorization", &auth_a)
+                    .header("Mcp-Session-Id", &session_a)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .body(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "ws_edit_file",
+                                "arguments": {
+                                    "projectId": "prj_live",
+                                    "workspaceId": ws_id,
+                                    "path": "hello.txt",
+                                    "expectedSha256": expected,
+                                    "newContent": "should not be written\n"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            })
+        };
+
+        let mut get_buf = String::new();
+        let second_elicit: Value = 'outer: loop {
+            let chunk = get_sse.chunk().await.unwrap().expect("GET SSE elicitation chunk");
+            get_buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(idx) = get_buf.find("\n\n") {
+                let frame = get_buf[..idx].to_string();
+                get_buf = get_buf[idx + 2..].to_string();
+                if let Some(data_line) = frame.lines().find(|l| l.starts_with("data:"))
+                    && let Ok(v) = serde_json::from_str::<Value>(data_line.trim_start_matches("data:").trim())
+                    && v.get("method").and_then(Value::as_str) == Some("elicitation/create")
+                {
+                    break 'outer v;
+                }
+            }
+        };
+        let second_id = second_elicit["id"].as_str().unwrap().to_string();
+
+        // Decline must reject without writing to workspace
+        let decline = http
+            .post(&base)
+            .header("Authorization", &auth_a)
+            .header("Mcp-Session-Id", &session_a)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": second_id,
+                    "result": { "action": "decline" }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(decline.status().as_u16(), 202);
+        let decline_body = http_call_task.await.unwrap();
+        assert!(decline_body.contains("confirmation_required"), "got: {decline_body}");
+        assert_eq!(std::fs::read_to_string(ws_dir.join("hello.txt")).unwrap(), "new headline\n");
+
+        // 4. notifications/cancelled cancels pending elicitation immediately
+        let cancel_call_task = {
+            let http = http.clone();
+            let base = base.clone();
+            let auth_a = auth_a.clone();
+            let session_a = session_a.clone();
+            let ws_id = ws_id.clone();
+            let expected = new_sha.clone();
+            tokio::spawn(async move {
+                http.post(&base)
+                    .header("Authorization", &auth_a)
+                    .header("Mcp-Session-Id", &session_a)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .body(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 12,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "ws_edit_file",
+                                "arguments": {
+                                    "projectId": "prj_live",
+                                    "workspaceId": ws_id,
+                                    "path": "hello.txt",
+                                    "expectedSha256": expected,
+                                    "newContent": "cancelled edit\n"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            })
+        };
+        let third_elicit: Value = 'outer2: loop {
+            let chunk = get_sse.chunk().await.unwrap().expect("GET SSE elicitation chunk 2");
+            get_buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(idx) = get_buf.find("\n\n") {
+                let frame = get_buf[..idx].to_string();
+                get_buf = get_buf[idx + 2..].to_string();
+                if let Some(data_line) = frame.lines().find(|l| l.starts_with("data:"))
+                    && let Ok(v) = serde_json::from_str::<Value>(data_line.trim_start_matches("data:").trim())
+                    && v.get("method").and_then(Value::as_str) == Some("elicitation/create")
+                {
+                    break 'outer2 v;
+                }
+            }
+        };
+        assert!(third_elicit["id"].as_str().is_some());
+        let cancel_notif = http
+            .post(&base)
+            .header("Authorization", &auth_a)
+            .header("Mcp-Session-Id", &session_a)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 12 }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_notif.status().as_u16(), 202);
+        let cancelled_body = cancel_call_task.await.unwrap();
+        assert!(cancelled_body.contains("confirmation_required"), "got: {cancelled_body}");
+        assert_eq!(std::fs::read_to_string(ws_dir.join("hello.txt")).unwrap(), "new headline\n");
+
+        drop(get_sse);
         server.stop();
     }
 }

@@ -41,24 +41,45 @@ const MAX_TITLE_CHARS: usize = 160;
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_EVIDENCE_CHARS: usize = 500;
 
-/// 调用方可见范围：桌面 UI 为 `Unrestricted`（本机全部），CLI／远程按已授权资源集合严格收敛。
+/// 调用方可见范围：桌面 UI 为 `Unrestricted`（本机全部），CLI／远程按已授权资源与项目集合严格收敛。
 #[derive(Debug, Clone, Default)]
 pub struct VisibilityScope {
     /// `None` 表示桌面全量视图；`Some(set)` 表示仅允许披露 `set` 内的资源。
     pub allowed_asset_ids: Option<BTreeSet<String>>,
+    /// 远程客户端显式授权的项目集合（支持只有工作区、无关联服务器的项目读写交接与记忆）。
+    /// `None` 表示本机 CLI 模式（按资产关联判断项目可见性）或桌面全量视图。
+    pub allowed_project_ids: Option<BTreeSet<String>>,
 }
 
 impl VisibilityScope {
     pub fn desktop() -> Self {
         Self {
             allowed_asset_ids: None,
+            allowed_project_ids: None,
         }
     }
 
     pub fn restricted(asset_ids: impl IntoIterator<Item = String>) -> Self {
         Self {
             allowed_asset_ids: Some(asset_ids.into_iter().collect()),
+            allowed_project_ids: None,
         }
+    }
+
+    pub fn restricted_with_projects(
+        asset_ids: impl IntoIterator<Item = String>,
+        project_ids: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            allowed_asset_ids: Some(asset_ids.into_iter().collect()),
+            allowed_project_ids: Some(project_ids.into_iter().collect()),
+        }
+    }
+
+    pub fn allows_explicit_project(&self, project_id: &str) -> bool {
+        self.allowed_project_ids
+            .as_ref()
+            .is_some_and(|allowed| allowed.contains(project_id))
     }
 
     pub fn allows_asset(&self, asset_id: &str) -> bool {
@@ -75,8 +96,14 @@ impl VisibilityScope {
         }
     }
 
-    /// 某项目在当前范围下是否可见（至少有一项已确认且有效的关联资源位于可见范围内）。
+    /// 某项目在当前范围下是否可见：显式项目授权直接允许；本机 CLI 模式要求至少有一项已确认且有效的关联资源在范围内。
     pub fn project_visible(&self, project: &Project) -> bool {
+        if self.allowed_asset_ids.is_none() && self.allowed_project_ids.is_none() {
+            return true;
+        }
+        if let Some(allowed_projects) = &self.allowed_project_ids {
+            return allowed_projects.contains(&project.id);
+        }
         let Some(allowed) = &self.allowed_asset_ids else {
             return true;
         };
@@ -88,16 +115,29 @@ impl VisibilityScope {
     }
 
     /// 项目已确认关联的资源是否全部处于当前可见范围内（用于判断未标注 `asset_ids` 的项目级内容是否可能泄露其他资源）。
+    /// 对显式授权且零关联服务器的纯工作区项目，不存在未授权资产可泄漏，允许读写其自身交接与记忆。
     pub fn project_fully_visible(&self, project: &Project) -> bool {
-        let Some(allowed) = &self.allowed_asset_ids else {
+        if self.allowed_asset_ids.is_none() && self.allowed_project_ids.is_none() {
             return true;
-        };
+        }
         let confirmed: Vec<&str> = project
             .links
             .iter()
             .filter(|l| l.status == ProjectLinkStatus::Confirmed && l.verification == ProjectLinkVerification::Valid)
             .map(|l| l.asset_id.as_str())
             .collect();
+        if let Some(allowed_projects) = &self.allowed_project_ids {
+            if !allowed_projects.contains(&project.id) {
+                return false;
+            }
+            return match &self.allowed_asset_ids {
+                None => true,
+                Some(allowed) => confirmed.iter().all(|id| allowed.contains(*id)),
+            };
+        }
+        let Some(allowed) = &self.allowed_asset_ids else {
+            return true;
+        };
         !confirmed.is_empty() && confirmed.iter().all(|id| allowed.contains(*id))
     }
 

@@ -42,12 +42,15 @@ export function RemoteAccessSection() {
   const [revokeTarget, setRevokeTarget] = useState<RemoteClient | null>(null)
   const [confirmRotateAll, setConfirmRotateAll] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
-  const [namedHost, setNamedHost] = useState("")
+  const [draftMode, setDraftMode] = useState<RemoteTunnelMode | null>(null)
+  const [namedHostDraft, setNamedHostDraft] = useState<string | null>(null)
   const [namedToken, setNamedToken] = useState("")
 
   if (!overview) return null
   const { config, status, clients } = overview
   const activeClients = clients.filter((c) => !c.revoked)
+  const effectiveMode = draftMode ?? config.tunnelMode
+  const hostValue = namedHostDraft ?? config.namedTunnelHostname ?? ""
   const mcpUrl = status.publicUrl ? `${status.publicUrl.replace(/\/+$/, "")}/mcp` : undefined
 
   const toggleEnabled = (enabled: boolean) => {
@@ -59,10 +62,34 @@ export function RemoteAccessSection() {
   }
 
   const changeMode = (tunnelMode: RemoteTunnelMode) => {
+    if (tunnelMode === "named") {
+      // 首次切到 Named Tunnel 且尚未填写域名或 Token 时，先在本地展开表单，填完后一次提交
+      if (!config.namedTunnelTokenConfigured || !config.namedTunnelHostname) {
+        setDraftMode("named")
+        setNamedHostDraft(config.namedTunnelHostname ?? "")
+        return
+      }
+      setDraftMode(null)
+      void useRemoteStore
+        .getState()
+        .updateConfig({ expectedRevision: config.revision, tunnelMode: "named" })
+        .catch(toastError)
+      return
+    }
+    setDraftMode(null)
+    setNamedHostDraft(null)
+    setNamedToken("")
+    if (config.tunnelMode === "quick") return
     void useRemoteStore
       .getState()
-      .updateConfig({ expectedRevision: config.revision, tunnelMode })
+      .updateConfig({ expectedRevision: config.revision, tunnelMode: "quick" })
       .catch(toastError)
+  }
+
+  const cancelNamedDraft = () => {
+    setDraftMode(null)
+    setNamedHostDraft(null)
+    setNamedToken("")
   }
 
   const saveNamed = () => {
@@ -71,10 +98,12 @@ export function RemoteAccessSection() {
       .updateConfig({
         expectedRevision: config.revision,
         tunnelMode: "named",
-        namedTunnelHostname: namedHost.trim() || config.namedTunnelHostname || "",
+        namedTunnelHostname: hostValue.trim(),
         ...(namedToken.trim() ? { namedTunnelToken: namedToken.trim() } : {}),
       })
       .then(() => {
+        setDraftMode(null)
+        setNamedHostDraft(null)
         setNamedToken("")
         toast.add({ title: copy.remote.namedSavedToast, type: "success" })
       })
@@ -105,14 +134,20 @@ export function RemoteAccessSection() {
     void useRemoteStore
       .getState()
       .testClient(client.id)
-      .then((res) =>
-        toast.add({
-          title: res.ok
-            ? copy.remote.clientTestOk(client.name, res.latencyMs)
-            : copy.remote.clientTestFailed(client.name),
-          type: res.ok ? "success" : "error",
-        })
-      )
+      .then((res) => {
+        if (res.ok && res.clientHandshakeVerified) {
+          toast.add({ title: copy.remote.clientTestOk(client.name, res.latencyMs), type: "success" })
+        } else if (res.errorId === "client-handshake-pending") {
+          toast.add({
+            title: copy.remote.clientTestPendingHandshake(client.name, res.latencyMs),
+            type: "info",
+          })
+        } else if (res.errorId === "tunnel-not-running") {
+          toast.add({ title: copy.remote.clientTestTunnelDown(client.name), type: "error" })
+        } else {
+          toast.add({ title: copy.remote.clientTestFailed(client.name), type: "error" })
+        }
+      })
       .catch(toastError)
       .finally(() => setTestingId(null))
   }
@@ -171,11 +206,11 @@ export function RemoteAccessSection() {
             <PrefRow
               label={copy.remote.tunnelModeTitle}
               hint={
-                config.tunnelMode === "quick" ? copy.remote.tunnelModeHintQuick : copy.remote.tunnelModeHintNamed
+                effectiveMode === "quick" ? copy.remote.tunnelModeHintQuick : copy.remote.tunnelModeHintNamed
               }
             >
               <Select
-                value={config.tunnelMode}
+                value={effectiveMode}
                 disabled={busy}
                 onValueChange={(v) => changeMode(v as RemoteTunnelMode)}
               >
@@ -189,14 +224,14 @@ export function RemoteAccessSection() {
               </Select>
             </PrefRow>
 
-            {config.tunnelMode === "named" && (
+            {effectiveMode === "named" && (
               <div className="flex flex-col gap-2.5 bg-card-2 px-3.5 py-3">
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                     <span>{copy.remote.namedHostnameLabel}</span>
                     <Input
-                      value={namedHost || config.namedTunnelHostname || ""}
-                      onChange={(e) => setNamedHost(e.target.value)}
+                      value={hostValue}
+                      onChange={(e) => setNamedHostDraft(e.target.value)}
                       placeholder={copy.remote.namedHostnamePlaceholder}
                       className="h-8 font-mono text-xs"
                     />
@@ -216,8 +251,19 @@ export function RemoteAccessSection() {
                     />
                   </label>
                 </div>
-                <div className="flex justify-end">
-                  <Button type="button" variant="outline" size="xs" disabled={busy} onClick={saveNamed}>
+                <div className="flex justify-end gap-2">
+                  {draftMode === "named" && (
+                    <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={cancelNamedDraft}>
+                      {copy.remote.namedCancel}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={busy || !hostValue.trim() || (!config.namedTunnelTokenConfigured && !namedToken.trim())}
+                    onClick={saveNamed}
+                  >
                     {copy.remote.namedSave}
                   </Button>
                 </div>

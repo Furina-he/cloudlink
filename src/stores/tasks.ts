@@ -43,7 +43,7 @@ interface TaskState {
   save: (input: TaskInput) => Promise<Task>
   updateStatus: (req: TaskStatusUpdateRequest) => Promise<Task>
   delegate: (req: DelegateTaskRequest) => Promise<Task>
-  switchExecutor: (req: SwitchTaskExecutorRequest) => Promise<Task>
+  switchExecutor: (req: SwitchTaskExecutorRequest, workspaceId?: string) => Promise<Task>
   cancelRun: (req: CancelTaskRunRequest) => Promise<Task>
   remove: (id: string) => Promise<void>
 }
@@ -110,8 +110,8 @@ export const useTaskStore = create<TaskState>()((set, get) => ({
     return updated
   },
 
-  switchExecutor: async (req) => {
-    const updated = await ipc.switchTaskExecutor(req)
+  switchExecutor: async (req, workspaceId) => {
+    const updated = await ipc.switchTaskExecutor(req, workspaceId)
     await get().refresh(updated.id)
     return updated
   },

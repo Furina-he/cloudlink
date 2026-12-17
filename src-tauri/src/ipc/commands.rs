@@ -662,8 +662,15 @@ pub async fn delegate_task(state: State<'_, Arc<Backend>>, req: DelegateTaskRequ
 }
 
 #[tauri::command]
-pub async fn switch_task_executor(state: State<'_, Arc<Backend>>, req: SwitchTaskExecutorRequest) -> Result<Task> {
-    blocking(state, move |backend| backend.switch_task_executor(req)).await
+pub async fn switch_task_executor(
+    state: State<'_, Arc<Backend>>,
+    req: SwitchTaskExecutorRequest,
+    workspace_id: Option<String>,
+) -> Result<Task> {
+    blocking(state, move |backend| {
+        backend.switch_task_executor_in_workspace(req, workspace_id)
+    })
+    .await
 }
 
 #[tauri::command]

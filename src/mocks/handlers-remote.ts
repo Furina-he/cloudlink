@@ -76,11 +76,26 @@ function updateRemoteConfig(patch: RemoteConfigPatch): RemoteOverview {
     fail("remote-stale")
   }
   const wasEnabled = db.remoteConfig.enabled
-  if (patch.tunnelMode !== undefined) db.remoteConfig.tunnelMode = patch.tunnelMode
-  if (patch.namedTunnelHostname !== undefined) {
-    const clean = patch.namedTunnelHostname.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "")
-    db.remoteConfig.namedTunnelHostname = clean || undefined
+  const nextMode = patch.tunnelMode ?? db.remoteConfig.tunnelMode
+  const nextHostname =
+    patch.namedTunnelHostname !== undefined
+      ? patch.namedTunnelHostname.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "") || undefined
+      : db.remoteConfig.namedTunnelHostname
+  const nextTokenConfigured =
+    patch.namedTunnelToken !== undefined
+      ? patch.namedTunnelToken.trim().length > 0
+      : db.remoteConfig.namedTunnelTokenConfigured
+  if (nextMode === "named" && (!nextHostname || !nextTokenConfigured)) {
+    fail("tunnel-config-invalid")
   }
+
+  const tunnelChanged =
+    nextMode !== db.remoteConfig.tunnelMode ||
+    nextHostname !== db.remoteConfig.namedTunnelHostname ||
+    patch.namedTunnelToken !== undefined
+
+  db.remoteConfig.tunnelMode = nextMode
+  db.remoteConfig.namedTunnelHostname = nextHostname
   if (patch.namedTunnelToken !== undefined) {
     if (patch.namedTunnelToken.trim()) {
       db.namedTunnelToken = patch.namedTunnelToken.trim()
@@ -104,7 +119,7 @@ function updateRemoteConfig(patch: RemoteConfigPatch): RemoteOverview {
       ok: true,
     })
   }
-  if (db.remoteConfig.enabled && !db.remoteStatus.running) {
+  if (db.remoteConfig.enabled && (!db.remoteStatus.running || tunnelChanged)) {
     if (db.remoteConfig.tunnelMode === "quick" || db.remoteConfig.namedTunnelTokenConfigured) {
       return startRemoteServer()
     }
@@ -206,27 +221,36 @@ function setAssetRemoteGrant(req: SetAssetRemoteGrantRequest): RemoteClient {
 function testRemoteClient(clientId: string): TestRemoteClientResult {
   const client = db.remoteClients.find((c) => c.id === clientId) ?? fail("not-found")
   const ts = now()
-  const ok = db.remoteStatus.running && !client.revoked
+  const localServerOk = db.remoteStatus.running && !client.revoked
+  const tunnelRunning =
+    localServerOk && db.remoteStatus.tunnelState === "running" && !!db.remoteStatus.publicUrl
+  // 绝不因本机 /health 伪造 client.capabilities.verified：仅反映真实 MCP initialize 握手状态
+  const clientHandshakeVerified = client.capabilities.verified
+  const ok = localServerOk && tunnelRunning && clientHandshakeVerified
+  const errorId = client.revoked
+    ? "remote-unauthorized"
+    : !localServerOk
+      ? "remote-disabled"
+      : !tunnelRunning
+        ? "tunnel-not-running"
+        : !clientHandshakeVerified
+          ? "client-handshake-pending"
+          : undefined
   client.lastTestOk = ok
   client.lastTestAt = ts
-  client.lastTestErrorId = ok ? undefined : "remote-disabled"
-  if (ok) {
-    client.capabilities = {
-      ...client.capabilities,
-      verified: true,
-      supportsStreaming: true,
-      verifiedAt: ts,
-    }
-  }
+  client.lastTestErrorId = errorId
   client.updatedAt = ts
   logActivity({ kind: "remote", messageId: "remote-client-tested", params: { name: client.name }, ok })
   emitRemoteChanged()
   return {
     ok,
-    statusCode: ok ? 200 : undefined,
-    latencyMs: ok ? 38 : 0,
+    localServerOk,
+    tunnelRunning,
+    clientHandshakeVerified,
+    statusCode: localServerOk ? 200 : undefined,
+    latencyMs: localServerOk ? 38 : 0,
     capabilities: client.capabilities,
-    errorId: ok ? undefined : "remote-disabled",
+    errorId,
     checkedAt: ts,
   }
 }

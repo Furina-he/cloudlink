@@ -431,6 +431,12 @@ pub struct SetAssetRemoteGrantRequest {
 #[ts(export, export_to = "remote.ts")]
 pub struct TestRemoteClientResult {
     pub ok: bool,
+    #[serde(default)]
+    pub local_server_ok: bool,
+    #[serde(default)]
+    pub tunnel_running: bool,
+    #[serde(default)]
+    pub client_handshake_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status_code: Option<u16>,

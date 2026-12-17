@@ -106,7 +106,7 @@ pub struct WorkspaceInspection {
     pub default_label: String,
 }
 
-fn dir_fingerprint(env_id: &EnvId, canonical: &Path) -> String {
+pub fn dir_fingerprint(env_id: &EnvId, canonical: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env_id.as_str().as_bytes());
     hasher.update(b"|");
@@ -117,6 +117,37 @@ fn dir_fingerprint(env_id: &EnvId, canonical: &Path) -> String {
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+/// 将已规范化的环境工作区路径映射到当前宿主机可访问路径（与 `inspect_workspace` 保持同一解析规则）。
+pub fn host_path_for_workspace(
+    paths: Option<&crate::paths::Paths>,
+    env_id: &EnvId,
+    normalized_path: &str,
+) -> PathBuf {
+    if env_id == &EnvId::windows() {
+        return PathBuf::from(normalized_path);
+    }
+    let Some(distro) = env_id.wsl_distro() else {
+        return PathBuf::from(normalized_path);
+    };
+    if let Some(p) = paths {
+        return EnvContext::wsl(p, distro, crate::env::WslInfo::default()).to_host(normalized_path);
+    }
+    #[cfg(windows)]
+    {
+        let mut out = PathBuf::from(format!(r"\\wsl.localhost\{distro}"));
+        for seg in normalized_path.split('/') {
+            if !seg.is_empty() && seg != "." && seg != ".." {
+                out.push(seg);
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(normalized_path)
+    }
 }
 
 /// 逐级检查目录及其祖先是否为符号链接/Windows 重解析点，并核实目录存在与规范指纹。
