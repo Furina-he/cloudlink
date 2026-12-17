@@ -78,7 +78,7 @@ export const db = {
  * - ?mock=empty：首次启动，没有任何服务器
  * - ?mock=slow：每个命令延迟 1.5 秒（加载中、保存中）
  * - ?mock=fail：开头两次加载服务器失败（开发模式下 StrictMode 会把首次加载执行两遍），点「重试」后恢复
- * - ?mock=degraded：护栏未生效（Windows）、不可用（WSL），编译受阻（hk-edge 笔记里有密钥）
+ * - ?mock=degraded：护栏未生效（Windows）、不可用（WSL），编译受阻（hk-edge 红线里有密钥）
  */
 export const scenario = new URLSearchParams(window.location.search).get("mock")
 if (scenario === "empty") {
@@ -99,14 +99,14 @@ if (scenario === "empty") {
   db.sshHosts.hosts.forEach((h) => (h.imported = false))
 }
 if (scenario === "degraded") {
-  // 护栏「未生效」「不可用」，以及 hk-edge 的笔记里有密钥导致 Windows 的总 Skill 编译受阻
+  // 让密钥告警指向实际写入 hk-edge.md 的自定义红线。
   db.guard = db.guard.map((g) =>
     g.envId === "windows"
       ? { ...g, state: "broken", detail: { id: "hooks-disabled" }, deniedToday: 0 }
       : { ...g, state: "unavailable", detail: { id: "interop-disabled" } }
   )
   const hk = db.assets.find((a) => a.id === "ast_hk_edge")
-  if (hk) hk.notes = `${hk.notes}\npassword: hunter2`
+  if (hk) hk.guardrails.rules.push({ id: "r-degraded", text: "password: hunter2" })
 }
 // 新状态仍由目标/检测数据驱动，不给 Agent 页固定行数或品牌清单（P8a）。
 if (scenario === "shared") {

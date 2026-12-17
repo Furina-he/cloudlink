@@ -8,6 +8,7 @@ use cloudlink_core::db::Db;
 use cloudlink_core::model::asset::Asset;
 use cloudlink_core::model::delivery::{AgentId, Inclusion, Target};
 use cloudlink_core::model::env::EnvId;
+use cloudlink_core::model::misc::{ActivityKind, ActivityQuery};
 use cloudlink_core::testkit;
 use serde_json::{Value, json};
 
@@ -299,6 +300,16 @@ fn multi_asset_handoffs_need_a_target_and_updates_are_retryable() {
         save(&["--asset", &fx.hk_id, "--title", "Deploy", "--idempotency-key", "create"])["task"]["id"],
         id
     );
+    let db = Db::open(&fx.root.join("data.db")).unwrap();
+    let events = db
+        .list_activity(&ActivityQuery {
+            before: None,
+            limit: 10,
+            kinds: Some(vec![ActivityKind::Task]),
+            asset_id: Some(fx.hk_id.clone()),
+        })
+        .unwrap();
+    assert_eq!(events.len(), 3);
 }
 
 #[test]

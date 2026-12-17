@@ -88,7 +88,7 @@ function getTaskDetail(id: string): TaskDetail {
   return { task, handoffRevisions, operations, relatedMemory }
 }
 
-function saveTask(input: TaskInput): Task {
+function saveTask(input: TaskInput, messageId: "task-saved" | "task-status-updated" = "task-saved"): Task {
   const key = input.idempotencyKey?.trim()
   if (key) {
     const dup = db.tasks.find((t) => t.idempotencyKey === key || t.id === db.taskRequests.get(key))
@@ -123,16 +123,17 @@ function saveTask(input: TaskInput): Task {
   const ts = now()
   const id = existing?.id ?? newId("tsk")
   const taskKey = existing?.taskKey ?? `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24) || "task"}-${id.slice(-4)}`
-  const wasUnknown = existing?.resultUnknown || existing?.status === "needs-verification"
+  const wasUnknown = existing?.resultUnknown || existing?.status === "needs-verification" ||
+    Object.values(existing?.delivery ?? EMPTY_DELIVERY).some((step) => step.status === "unknown")
   const verifying = wasUnknown && input.resultUnknown === false
-  const resultUnknown = input.status === "needs-verification" || (input.resultUnknown ?? wasUnknown)
   const delivery = input.delivery ?? existing?.delivery ?? structuredClone(EMPTY_DELIVERY)
+  const resultUnknown = input.status === "needs-verification" || Object.values(delivery).some((step) => step.status === "unknown") || (input.resultUnknown ?? wasUnknown)
   for (const step of Object.values(delivery)) {
     checkText(step.summary)
     checkText(step.evidence)
   }
   if (verifying) {
-    if (!input.lastRealOutcome?.trim() || input.lastRealOutcome.trim() === existing?.lastRealOutcome || !input.runSummary?.trim()) {
+    if (resultUnknown || !input.lastRealOutcome?.trim() || input.lastRealOutcome.trim() === existing?.lastRealOutcome || !input.runSummary?.trim()) {
       fail("task-evidence-required")
     }
     for (const name of Object.keys(delivery) as (keyof TaskDeliveryChecks)[]) {
@@ -172,28 +173,32 @@ function saveTask(input: TaskInput): Task {
 
   const runs = structuredClone(existing?.runs ?? [])
   const execChanged = !!existing && !!input.executor && existing.currentExecutor?.agent !== input.executor.agent
-  if (runs.length === 0 || execChanged || input.runSummary) {
-    if (execChanged && runs.at(-1) && !runs.at(-1)!.finishedAt) {
-      runs.at(-1)!.finishedAt = ts
+  const channel = input.channel ?? "desktop"
+  const prev = runs.at(-1)
+  const newOperations = [...new Set(input.operationIds)].filter((id) => id.trim() && !existing?.operationIds.includes(id))
+  if (!prev || execChanged || input.runSummary || prev.channel !== channel) {
+    if (prev && !prev.finishedAt && (execChanged || prev.channel !== channel)) {
+      prev.finishedAt = ts
     }
     runs.push({
       id: newId("run"),
       taskId: id,
       idempotencyKey: input.idempotencyKey,
       initiator,
-      executor: currentExecutor,
+      executor: channel === "desktop" ? input.executor : currentExecutor,
       deviceLabel: input.deviceLabel ?? existing?.deviceLabel ?? "本机",
       envId: input.envId ?? existing?.envId,
-      channel: input.channel ?? "desktop",
+      channel,
       status,
       summary: input.runSummary?.trim() || undefined,
-      operationIds: input.operationIds,
+      operationIds: newOperations,
       startedAt: ts,
       finishedAt: ENDED.has(status) ? ts : undefined,
     })
-  } else if (runs.at(-1)) {
-    runs.at(-1)!.status = status
-    if (ENDED.has(status) && !runs.at(-1)!.finishedAt) runs.at(-1)!.finishedAt = ts
+  } else {
+    prev.status = status
+    prev.operationIds.push(...newOperations)
+    if (ENDED.has(status) && !prev.finishedAt) prev.finishedAt = ts
   }
 
   const task: Task = {
@@ -219,7 +224,7 @@ function saveTask(input: TaskInput): Task {
     openQuestions: verifying || input.openQuestions.length || !existing ? input.openQuestions : existing.openQuestions,
     userConventions: conventions,
     nextSteps: input.nextSteps.length || !existing ? input.nextSteps : existing.nextSteps,
-    operationIds: [...new Set([...(existing?.operationIds ?? []), ...input.operationIds])],
+    operationIds: [...(existing?.operationIds ?? []), ...newOperations],
     delivery,
     runs,
     latestHandoffRevision: nextHandoffRev,
@@ -253,7 +258,7 @@ function saveTask(input: TaskInput): Task {
   logActivity({
     kind: "task",
     assetId: task.assetIds[0],
-    messageId: "task-saved",
+    messageId,
     params: { title: task.title, status: task.status, revision: task.revision },
     ok: true,
   })
@@ -265,7 +270,7 @@ function saveTask(input: TaskInput): Task {
 function updateTaskStatus(req: TaskStatusUpdateRequest): Task {
   const existing = db.tasks.find((t) => t.id === req.id) ?? fail("not-found")
   const resultUnknown = req.resultUnknown
-  const task = saveTask({
+  return saveTask({
     id: existing.id,
     expectedRevision: req.expectedRevision,
     title: existing.title,
@@ -287,17 +292,9 @@ function updateTaskStatus(req: TaskStatusUpdateRequest): Task {
     operationIds: existing.operationIds,
     delivery: req.delivery ?? existing.delivery,
     runSummary: req.runSummary,
-    executor: req.executor ?? existing.currentExecutor,
+    executor: req.executor,
     channel: "desktop",
-  })
-  logActivity({
-    kind: "task",
-    assetId: task.assetIds[0],
-    messageId: "task-status-updated",
-    params: { title: task.title, status: task.status, revision: task.revision },
-    ok: true,
-  })
-  return task
+  }, "task-status-updated")
 }
 
 function deleteTask(id: string) {

@@ -216,6 +216,9 @@ fn secret_in_notes_blocks_publishing_and_names_the_server() {
     let l = p.lint.iter().find(|l| l.id == LintId::SecretDetected).unwrap();
     assert_eq!(l.asset_id.as_deref(), Some(dev.id.as_str()));
     assert_eq!(l.file.as_deref(), Some("references/dev-box.md"));
+    assert_eq!(l.line, None);
+    assert_eq!(l.params.as_ref().unwrap()["source"], "notes".into());
+    assert!(p.files.iter().all(|file| !file.content.contains("devpass-2026")));
 
     // 全局内容里的密钥没有服务器 id
     let config = SkillConfig {
@@ -237,7 +240,10 @@ fn exported_ip_in_user_text_is_an_error() {
     hk.notes = "- 2026-10-31: the origin is 203.0.113.10".into();
     let p = compile_with(&[Asset::Vps(hk)], &SkillConfig::default());
     assert!(p.blocked);
-    assert!(p.lint.iter().any(|l| l.id == LintId::ExportDisabledField));
+    let issue = p.lint.iter().find(|l| l.id == LintId::ExportDisabledField).unwrap();
+    assert_eq!(issue.line, None);
+    assert_eq!(issue.params.as_ref().unwrap()["source"], "notes".into());
+    assert!(p.files.iter().all(|file| !file.content.contains("203.0.113.10")));
 
     let mut hk = testkit::hk_edge();
     hk.export.resolved_connection = true;

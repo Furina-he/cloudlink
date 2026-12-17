@@ -348,15 +348,13 @@ mod tests {
         gh.cli.scope[0].id = "repo:R_cloudlink".into();
         gh.cli.scope[0].name = "Furina-he/cloudlink".into();
         gh.cli.scope[0].selected = true;
-        let mut hk = testkit::hk_edge();
-        hk.agent.agents = vec!["claude-code".into()];
-        hk.agent.mode = Mode::ConfirmChanges;
+        // Preview checks the managed SSH files as well as the database grant.
+        let server = fx.seed_ready_server();
 
         {
             let db = backend.database().unwrap();
             db.upsert_asset(&Asset::Cli(cf.clone())).unwrap();
             db.upsert_asset(&Asset::Cli(gh.clone())).unwrap();
-            db.upsert_asset(&Asset::Vps(hk.clone())).unwrap();
         }
 
         // Website fixture workspace on disk.
@@ -394,7 +392,7 @@ mod tests {
         assert!(!discovered.workspaces[0].remote_access.enabled);
         assert_eq!(discovered.candidates.len(), 3);
 
-        // Save project confirming all 3 discovered candidates + sharing hk server.
+        // Save project confirming all 3 discovered candidates + sharing the managed server.
         let mut link_inputs: Vec<ProjectLinkInput> = discovered
             .candidates
             .iter()
@@ -415,7 +413,7 @@ mod tests {
             .collect();
         link_inputs.push(ProjectLinkInput {
             id: None,
-            asset_id: hk.id.clone(),
+            asset_id: server.id().into(),
             scope_item_id: None,
             scope_item_name: None,
             scope_item_kind: None,
@@ -458,8 +456,8 @@ mod tests {
             &gh.agent
         );
         assert_eq!(
-            after_assets.iter().find(|a| a.id() == hk.id).unwrap().agent(),
-            &hk.agent
+            after_assets.iter().find(|a| a.id() == server.id()).unwrap().agent(),
+            server.agent()
         );
 
         // Stale revision is rejected.
@@ -485,7 +483,7 @@ mod tests {
                 workspaces: vec![],
                 links: vec![ProjectLinkInput {
                     id: None,
-                    asset_id: hk.id.clone(),
+                    asset_id: server.id().into(),
                     scope_item_id: None,
                     scope_item_name: None,
                     scope_item_kind: None,

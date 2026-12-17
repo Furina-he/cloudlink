@@ -8,7 +8,7 @@ use crate::error::{AppError, Result};
 use crate::model::guard::Operation;
 use crate::model::memory::{MemoryEntry, MemoryMigrationStatus, MemoryRevision};
 use crate::model::misc::IpcErrorId;
-use crate::model::task::{HandoffRevision, Task};
+use crate::model::task::{HandoffRevision, Task, TaskStatus};
 use crate::params as p;
 
 pub const MIGRATION: &str = r#"
@@ -77,6 +77,16 @@ CREATE TABLE IF NOT EXISTS memory_files (path TEXT PRIMARY KEY, markdown TEXT);
 
 const KEY_MIGRATION: &str = "memory_migration_v1";
 const KEY_ORGANIZE_META: &str = "memory_organize_meta";
+
+// Earlier clients could clear the top-level flag while a delivery step was still unknown.
+fn read_task(json: &str) -> Result<Task> {
+    let mut task: Task = from_json(json)?;
+    task.result_unknown |= task.status == TaskStatus::NeedsVerification || task.delivery.has_unknown();
+    if task.result_unknown && !matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+        task.status = TaskStatus::NeedsVerification;
+    }
+    Ok(task)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,7 +289,7 @@ impl Db {
             .conn
             .prepare("SELECT json FROM tasks ORDER BY updated_at DESC, id DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|r| from_json(&r?)).collect()
+        rows.map(|r| read_task(&r?)).collect()
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -287,7 +297,7 @@ impl Db {
             .conn
             .query_row("SELECT json FROM tasks WHERE id = ?1", [id], |r| r.get(0))
             .optional()?;
-        json.map(|j| from_json(&j)).transpose()
+        json.map(|j| read_task(&j)).transpose()
     }
 
     pub fn get_task_by_idempotency_key(&self, key: &str) -> Result<Option<Task>> {
@@ -299,7 +309,7 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?;
-        json.map(|j| from_json(&j)).transpose()
+        json.map(|j| read_task(&j)).transpose()
     }
 
     pub fn require_task(&self, id: &str) -> Result<Task> {

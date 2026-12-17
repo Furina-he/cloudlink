@@ -13,7 +13,7 @@ use crate::db::Db;
 use crate::error::{AppError, Result};
 use crate::model::asset::Asset;
 use crate::model::guard::Operation;
-use crate::model::misc::IpcErrorId;
+use crate::model::misc::{ActivityItem, ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 use crate::model::task::*;
 use crate::params;
@@ -299,7 +299,14 @@ pub fn render_handoff_markdown(
                     .and_then(|e| e.agent)
                     .and_then(|a| serde_json::to_value(a).ok())
                     .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| "unknown".into());
+                    .unwrap_or_else(|| {
+                        if run.channel == TaskChannel::Desktop {
+                            "user"
+                        } else {
+                            "unknown"
+                        }
+                        .into()
+                    });
                 let summary = run
                     .summary
                     .as_deref()
@@ -371,6 +378,28 @@ pub fn save_task(
     scope_guard: &VisibilityScope,
     now_secs: i64,
 ) -> Result<(Task, HandoffRevision)> {
+    let (task, handoff, _) = save_task_with_activity(paths, db, input, scope_guard, now_secs)?;
+    Ok((task, handoff))
+}
+
+pub fn save_task_with_activity(
+    paths: &Paths,
+    db: &Db,
+    input: TaskInput,
+    scope_guard: &VisibilityScope,
+    now_secs: i64,
+) -> Result<(Task, HandoffRevision, Option<ActivityItem>)> {
+    persist_task(paths, db, input, scope_guard, now_secs, ActivityMessageId::TaskSaved)
+}
+
+fn persist_task(
+    paths: &Paths,
+    db: &Db,
+    input: TaskInput,
+    scope_guard: &VisibilityScope,
+    now_secs: i64,
+    message_id: ActivityMessageId,
+) -> Result<(Task, HandoffRevision, Option<ActivityItem>)> {
     let tx = db.memory_transaction()?;
     let key = request_key(input.idempotency_key.as_deref())?;
     // Look up all successful requests before checking the now stale revision of a retry.
@@ -388,7 +417,7 @@ pub fn save_task(
             .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
         tx.commit()?;
         retry_pending_sync(paths, db, now_secs);
-        return Ok((existing, latest));
+        return Ok((existing, latest, None));
     }
 
     let assets = db.list_assets()?;
@@ -512,16 +541,16 @@ pub fn save_task(
     let asset_ids: Vec<String> = asset_ids_set.into_iter().collect();
 
     let now_iso = time::format_rfc3339(now_secs);
-    let was_unknown = existing
-        .as_ref()
-        .is_some_and(|task| task.result_unknown || task.status == TaskStatus::NeedsVerification);
+    let was_unknown = existing.as_ref().is_some_and(|task| task.result_unknown);
     let verifying = was_unknown && input.result_unknown == Some(false);
-    let result_unknown =
-        input.status == Some(TaskStatus::NeedsVerification) || input.result_unknown.unwrap_or(was_unknown);
+    let result_unknown = input.status == Some(TaskStatus::NeedsVerification)
+        || input.delivery.as_ref().is_some_and(TaskDeliveryChecks::has_unknown)
+        || input.result_unknown.unwrap_or(was_unknown);
     if verifying {
         let old = existing.as_ref().expect("previous unknown result");
         let outcome = input.last_real_outcome.as_deref().unwrap_or_default().trim();
-        if outcome.is_empty()
+        if result_unknown
+            || outcome.is_empty()
             || Some(outcome) == old.last_real_outcome.as_deref()
             || input.run_summary.as_deref().is_none_or(|text| text.trim().is_empty())
             || !delivery_resolved(&old.delivery, input.delivery.as_ref().unwrap_or(&old.delivery))
@@ -581,21 +610,28 @@ pub fn save_task(
     }
 
     let mut merged_ops: Vec<String> = existing.as_ref().map(|t| t.operation_ids.clone()).unwrap_or_default();
+    let mut run_ops = Vec::new();
     for op_id in input.operation_ids {
         if !op_id.trim().is_empty() && !merged_ops.contains(&op_id) {
+            run_ops.push(op_id.clone());
             merged_ops.push(op_id);
         }
     }
 
     let mut runs = existing.as_ref().map(|t| t.runs.clone()).unwrap_or_default();
+    let channel = input.channel.unwrap_or(TaskChannel::LocalCli);
+    let manual = channel == TaskChannel::Desktop && input.executor.is_none();
     let executor_changed = existing
         .as_ref()
         .is_some_and(|old| input.executor.is_some() && old.current_executor != input.executor);
-    let should_append_run = runs.is_empty() || executor_changed || input.run_summary.is_some();
+    let should_append_run = runs.is_empty()
+        || executor_changed
+        || input.run_summary.is_some()
+        || runs.last().is_some_and(|run| run.channel != channel);
     if should_append_run {
         if let Some(prev) = runs.last_mut()
             && prev.finished_at.is_none()
-            && executor_changed
+            && (executor_changed || prev.channel != channel)
         {
             prev.finished_at = Some(now_iso.clone());
         }
@@ -604,22 +640,22 @@ pub fn save_task(
             task_id: id.clone(),
             idempotency_key: key.map(str::to_owned),
             initiator,
-            executor: current_executor,
+            executor: if manual { None } else { current_executor },
             device_label: device_label.clone(),
             env_id: env_id.clone(),
-            channel: input.channel.unwrap_or(TaskChannel::LocalCli),
+            channel,
             status,
             summary: input
                 .run_summary
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
-            operation_ids: merged_ops.clone(),
+            operation_ids: run_ops,
             started_at: now_iso.clone(),
             finished_at: status.is_ended().then(|| now_iso.clone()),
         });
     } else if let Some(last) = runs.last_mut() {
         last.status = status;
-        last.operation_ids = merged_ops.clone();
+        last.operation_ids.extend(run_ops);
         if status.is_ended() && last.finished_at.is_none() {
             last.finished_at = Some(now_iso.clone());
         }
@@ -739,12 +775,37 @@ pub fn save_task(
     }
     db.queue_memory_file(&handoff_path, Some(&markdown))?;
     db.queue_memory_file(&snapshot_path, Some(&markdown))?;
+    let activity = ActivityItem {
+        id: crate::new_id("act"),
+        at: task.updated_at.clone(),
+        kind: ActivityKind::Task,
+        asset_id: task.asset_ids.first().cloned(),
+        message_id,
+        params: Some(params! {
+            "title" => task.title.clone(),
+            "status" => task.status.as_str(),
+            "revision" => task.revision as i64
+        }),
+        duration_ms: None,
+        detail: None,
+        ok: true,
+    };
+    db.add_activity(&activity)?;
     commit_changes(paths, db, tx, now_secs)?;
-    Ok((task, handoff_rev))
+    Ok((task, handoff_rev, Some(activity)))
 }
 
 /// 桌面端快捷更新任务状态（核实结果、切换执行者、标记完成、取消等），生成新交接修订。
 pub fn update_task_status(paths: &Paths, db: &Db, req: TaskStatusUpdateRequest, now_secs: i64) -> Result<Task> {
+    update_task_status_with_activity(paths, db, req, now_secs).map(|(task, _)| task)
+}
+
+pub fn update_task_status_with_activity(
+    paths: &Paths,
+    db: &Db,
+    req: TaskStatusUpdateRequest,
+    now_secs: i64,
+) -> Result<(Task, Option<ActivityItem>)> {
     let existing = db.require_task(&req.id)?;
     let input = TaskInput {
         id: Some(existing.id.clone()),
@@ -773,11 +834,18 @@ pub fn update_task_status(paths: &Paths, db: &Db, req: TaskStatusUpdateRequest, 
         operation_ids: existing.operation_ids.clone(),
         delivery: req.delivery.or(Some(existing.delivery.clone())),
         run_summary: req.run_summary,
-        executor: req.executor.or(existing.current_executor),
+        executor: req.executor,
         channel: Some(TaskChannel::Desktop),
     };
-    let (task, _) = save_task(paths, db, input, &VisibilityScope::desktop(), now_secs)?;
-    Ok(task)
+    let (task, _, activity) = persist_task(
+        paths,
+        db,
+        input,
+        &VisibilityScope::desktop(),
+        now_secs,
+        ActivityMessageId::TaskStatusUpdated,
+    )?;
+    Ok((task, activity))
 }
 
 /// 删除任务及其当前交接文件。

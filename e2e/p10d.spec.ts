@@ -53,6 +53,27 @@ test.describe("P10d 验收：Skill 预览降噪、按文件归属告警与一键
     expect(errors).toEqual([])
   })
 
+  test("旧笔记告警直达资料，预览源码不包含笔记或虚构行号", async ({ page }) => {
+    await ready(page)
+    await openServer(page, "hk-edge")
+    await inspector(page).locator("[data-detail-more]").click()
+    await page.getByRole("menuitem", { name: "编辑资料", exact: true }).click()
+    const profile = page.getByRole("dialog", { name: "编辑资料" })
+    const note = "Origin IP is 203.0.113.10"
+    await profile.getByLabel("笔记").fill(note)
+    await profile.getByRole("button", { name: "保存修改" }).click()
+    await expect(profile).toHaveCount(0)
+    await inspector(page).getByRole("button", { name: /编译受阻/ }).click()
+    const dialog = page.getByRole("dialog", { name: "预览 Skill" })
+    await expect(dialog.getByText(/已关闭导出的「HostName」出现在 香港边缘节点 的笔记中/)).toBeVisible()
+    await expect(dialog.getByRole("button", { name: "查看位置" })).toHaveCount(0)
+    await dialog.getByRole("button", { name: "源码", exact: true }).click()
+    await expect(dialog.locator('[data-slot="code-block-line"]').first()).toBeVisible()
+    await expect(dialog).not.toContainText(note)
+    await dialog.getByRole("button", { name: "去编辑资料" }).click()
+    await expect(profile.getByLabel("笔记")).toHaveValue(note)
+  })
+
   test("按文件过滤告警 + 一键直达「去编辑资料」「导出设置」「查看资源」与次要「查看位置」", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await page.setViewportSize({ width: 1000, height: 680 })
@@ -65,7 +86,7 @@ test.describe("P10d 验收：Skill 预览降噪、按文件归属告警与一键
     await page.getByRole("menuitem", { name: "编辑资料", exact: true }).click()
     const profileDialog = page.getByRole("dialog", { name: "编辑资料" })
     await expect(profileDialog).toBeVisible()
-    await profileDialog.getByLabel("笔记").fill("Origin IP is 203.0.113.10")
+    await profileDialog.getByRole("textbox", { name: "第 1 条红线" }).fill("Keep 203.0.113.10 private")
     await profileDialog.getByRole("button", { name: "保存修改" }).click()
     await expect(profileDialog).toHaveCount(0)
 

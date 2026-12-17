@@ -21,7 +21,7 @@ use crate::model::asset::Asset;
 use crate::model::env::EnvId;
 use crate::model::guard::InvocationSource;
 use crate::model::memory::*;
-use crate::model::misc::IpcErrorId;
+use crate::model::misc::{ActivityItem, ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::notes::{AgentNoteFlag, AgentNoteStatus};
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 use crate::model::task::Task;
@@ -780,6 +780,19 @@ pub fn save_entry(
     scope_guard: &VisibilityScope,
     now_secs: i64,
 ) -> Result<MemoryEntry> {
+    save_entry_with_activity(paths, db, input, source, caller, scope_guard, now_secs).map(|(entry, _)| entry)
+}
+
+/// Commit the activity alongside the request receipt. A replay has no new event to deliver.
+pub fn save_entry_with_activity(
+    paths: &Paths,
+    db: &Db,
+    input: MemoryEntryInput,
+    source: MemorySource,
+    caller: Option<InvocationSource>,
+    scope_guard: &VisibilityScope,
+    now_secs: i64,
+) -> Result<(MemoryEntry, Option<ActivityItem>)> {
     let title = input.title.trim();
     let content = input.content.trim();
     if title.is_empty()
@@ -823,7 +836,7 @@ pub fn save_entry(
         }
         tx.commit()?;
         retry_pending_sync(paths, db, now_secs);
-        return Ok(entry);
+        return Ok((entry, None));
     }
 
     // 校验范围归属与调用方授权边界
@@ -1091,8 +1104,24 @@ pub fn save_entry(
     meta.writes_since_organize = meta.writes_since_organize.saturating_add(1);
     db.put_memory_organize_meta(&meta)?;
 
+    let activity = ActivityItem {
+        id: crate::new_id("act"),
+        at: now_iso,
+        kind: ActivityKind::Memory,
+        asset_id: entry.asset_id.clone(),
+        message_id: ActivityMessageId::MemorySaved,
+        params: Some(params! {
+            "title" => entry.title.clone(),
+            "scope" => entry.scope.as_str(),
+            "revision" => entry.revision as i64
+        }),
+        duration_ms: None,
+        detail: None,
+        ok: true,
+    };
+    db.add_activity(&activity)?;
     commit_changes(paths, db, tx, now_secs)?;
-    Ok(entry)
+    Ok((entry, Some(activity)))
 }
 
 /// 回退记忆到历史修订：生成一个新的不可变修订（`revision + 1`），保留原修订与完整历史（PRD §3.6、§8.8.3）。

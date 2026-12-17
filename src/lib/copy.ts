@@ -460,7 +460,7 @@ export const copy = {
     unparsed: "目标已确定，但命令未能明确解析",
     "execution-channel": "请通过 CloudLink 执行入口操作这项资源",
     "execution-entry-mismatch": "所选入口与操作风险不符，请按返回的建议核对入口。",
-    "execution-consent-unverified": "变更已暂停。请在已接入 CloudLink 的 Claude Code 交互窗口确认，已授权查询仍可使用。",
+    "execution-consent-unverified": "无法核实这次操作的单次许可，变更已暂停。请在已接入 CloudLink 的 Claude Code 交互窗口确认。已授权查询仍可使用。",
     "execution-rejected": "用户拒绝了本次操作。",
     "execution-cancelled": "用户已取消本次操作。",
     "execution-unavailable": "无法核实执行环境、策略或资源范围。",
@@ -500,9 +500,11 @@ export const copy = {
     "description-too-long": (p) =>
       `description 有 ${v(p, "chars")} 个字符，已自动精简到 1024 以内`,
     "secret-detected": (p) =>
-      `${within(p)}疑似有密钥（${v(p, "rule")}），已阻断发布`,
+      p?.source === "notes"
+        ? `${v(p, "alias")} 的笔记第 ${v(p, "line")} 行疑似有密钥（${v(p, "rule")}），已阻断发布`
+        : `${within(p)}疑似有密钥（${v(p, "rule")}），已阻断发布`,
     "export-disabled-field": (p) =>
-      `已关闭导出的「${v(p, "field")}」出现在 ${v(p, "alias")} 的产物中，已阻断发布`,
+      `已关闭导出的「${v(p, "field")}」出现在 ${v(p, "alias")} 的${p?.source === "notes" ? "笔记" : "产物"}中，已阻断发布`,
     "missing-reference": (p) =>
       `内部编译异常：引用的 ${p?.file ? String(p.file) : v(p, "path")} 不存在`,
     "body-too-long": (p) =>
@@ -2454,6 +2456,7 @@ export const copy = {
     conventionsLabel: "用户约定（接手必守）",
     nextStepsLabel: "下一步",
     runsGroup: "执行与接力轨迹",
+    user: "用户",
     runMeta: (who: string, channel: string, device: string, status: string) =>
       `${who} · ${channel} · ${device} · ${status}`,
     opsGroup: "关联操作记录",

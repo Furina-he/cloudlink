@@ -14,12 +14,12 @@ use cloudlink_core::model::delivery::AgentBrand;
 use cloudlink_core::model::env::EnvId;
 use cloudlink_core::model::guard::{InvocationProvenance, InvocationSource};
 use cloudlink_core::model::memory::{MemoryEntryInput, MemoryKind, MemoryScope, MemorySource};
-use cloudlink_core::model::misc::{ActivityItem, ActivityKind, ActivityMessageId, IpcErrorId};
+use cloudlink_core::model::misc::IpcErrorId;
 use cloudlink_core::model::task::{
     DeliveryStepStatus, TaskChannel, TaskDeliveryChecks, TaskDeliveryStep, TaskInput, TaskQuery, TaskStatus,
 };
 use cloudlink_core::paths::{self, Paths};
-use cloudlink_core::{new_id, params, time};
+use cloudlink_core::time;
 use guard_rules::runtime;
 use serde_json::{Value, json};
 
@@ -519,22 +519,6 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
 
     let saved = memory::save_entry(paths, db, input, MemorySource::Agent, caller, &scope_guard, now_secs)?;
 
-    let _ = db.add_activity(&ActivityItem {
-        id: new_id("act"),
-        at: time::format_rfc3339(now_secs),
-        kind: ActivityKind::Memory,
-        asset_id: saved.asset_id.clone(),
-        message_id: ActivityMessageId::MemorySaved,
-        params: Some(params! {
-            "title" => saved.title.clone(),
-            "scope" => saved.scope.as_str(),
-            "revision" => saved.revision as i64
-        }),
-        duration_ms: None,
-        detail: None,
-        ok: true,
-    });
-
     Ok(json!({
         "source": "cloudlink",
         "entry": saved,
@@ -924,22 +908,6 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     }
 
     let (task, handoff) = tasks::save_task(paths, db, input, &scope_guard, now_secs)?;
-
-    let _ = db.add_activity(&ActivityItem {
-        id: new_id("act"),
-        at: time::format_rfc3339(now_secs),
-        kind: ActivityKind::Task,
-        asset_id: task.asset_ids.first().cloned(),
-        message_id: ActivityMessageId::TaskSaved,
-        params: Some(params! {
-            "title" => task.title.clone(),
-            "status" => task.status.as_str(),
-            "revision" => task.revision as i64
-        }),
-        duration_ms: None,
-        detail: None,
-        ok: true,
-    });
 
     Ok(json!({
         "source": "cloudlink",

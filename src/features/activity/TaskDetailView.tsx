@@ -42,6 +42,7 @@ import { DetailPage } from "@/features/servers/DetailParts"
 import { OperationLine } from "@/features/servers/sections/OperationsSection"
 import { copy } from "@/lib/copy"
 import { formatDay, formatTime } from "@/lib/format"
+import { useMemoryStore } from "@/stores/memory"
 import { useProjectStore } from "@/stores/projects"
 import { isTaskEnded, useTaskStore } from "@/stores/tasks"
 import { useUIStore } from "@/stores/ui"
@@ -81,7 +82,8 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
   const detail = useTaskStore((s) => s.detailById[taskId])
   const taskFromList = useTaskStore((s) => s.items.find((t) => t.id === taskId))
-  const task = detail?.task ?? taskFromList
+  const task = taskFromList && taskFromList.revision > (detail?.task.revision ?? 0) ? taskFromList : detail?.task ?? taskFromList
+  const syncPending = useMemoryStore((s) => s.overview?.syncPending)
   const projectName = useProjectStore((s) => (task?.projectId ? s.byId[task.projectId]?.name : undefined))
 
   const [loadedTaskId, setLoadedTaskId] = useState<string | null>(detail ? taskId : null)
@@ -289,6 +291,8 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
           </div>
         </header>
 
+        {syncPending && <p role="status" className="text-xs text-muted-foreground">{copy.memory.syncPending}</p>}
+
         {needsVerify && (
           <section
             aria-label={copy.tasks.unknownBannerTitle}
@@ -379,7 +383,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
         {task.runs.length > 0 && (
           <ListGroup id="task-runs" title={copy.tasks.runsGroup} count={task.runs.length}>
             {[...task.runs].reverse().map((run) => {
-              const who = run.executor ? invocationName(run.executor) : copy.tasks.fieldExecutorUnassigned
+              const who = run.executor ? invocationName(run.executor) : run.channel === "desktop" ? copy.tasks.user : copy.tasks.fieldExecutorUnassigned
               return (
                 <div key={run.id} className="flex items-start gap-3 px-3.5 py-2.5">
                   <InvocationAvatar caller={run.executor} />

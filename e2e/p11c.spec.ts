@@ -47,6 +47,7 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await verify.getByRole("button", { name: "保存核实结果" }).click()
     await expect(toastText(page, "已保存手动核实结果")).toBeVisible()
     await expect(page.getByText("用户手动核实 · 发布控制台显示版本 v3 已激活")).toBeVisible()
+    await expect(page.getByText(/^用户 · 桌面端 · /)).toBeVisible()
     await expect(page.getByText("待核实与未决问题", { exact: true })).toHaveCount(0)
     await expect(page.getByText("上次执行结果未知", { exact: true })).toHaveCount(0)
 

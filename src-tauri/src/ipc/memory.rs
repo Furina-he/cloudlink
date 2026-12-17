@@ -55,9 +55,9 @@ impl Backend {
     pub fn save_memory_entry(&self, input: MemoryEntryInput) -> Result<MemoryEntry> {
         let _edit = self.edit()?;
         let now = crate::time::now_secs();
-        let entry = {
+        let (entry, activity) = {
             let db = self.database()?;
-            memory::save_entry(
+            memory::save_entry_with_activity(
                 &self.paths,
                 &db,
                 input,
@@ -67,17 +67,9 @@ impl Backend {
                 now,
             )?
         };
-        let _ = self.activity(
-            ActivityKind::Memory,
-            ActivityMessageId::MemorySaved,
-            entry.asset_id.as_deref(),
-            params! {
-                "title" => entry.title.clone(),
-                "scope" => entry.scope.as_str(),
-                "revision" => entry.revision as i64
-            },
-            true,
-        );
+        if let Some(item) = activity {
+            self.emit("activity://new", &serde_json::json!({ "item": item }));
+        }
         self.emit(
             "memory://changed",
             &serde_json::json!({ "entryId": entry.id, "revision":entry.revision }),
@@ -214,54 +206,34 @@ impl Backend {
     pub fn save_task(&self, input: TaskInput) -> Result<Task> {
         let _edit = self.edit()?;
         let now = crate::time::now_secs();
-        let task = {
+        let (task, _, activity) = {
             let db = self.database()?;
-            let (task, _) = tasks::save_task(&self.paths, &db, input, &VisibilityScope::desktop(), now)?;
-            task
+            tasks::save_task_with_activity(&self.paths, &db, input, &VisibilityScope::desktop(), now)?
         };
-        let _ = self.activity(
-            ActivityKind::Task,
-            ActivityMessageId::TaskSaved,
-            task.asset_ids.first().map(String::as_str),
-            params! {
-                "title" => task.title.clone(),
-                "status" => task.status.as_str(),
-                "revision" => task.revision as i64
-            },
-            true,
-        );
+        self.emit_task_save(&task, activity);
+        Ok(task)
+    }
+
+    fn emit_task_save(&self, task: &Task, activity: Option<crate::model::misc::ActivityItem>) {
+        if let Some(item) = activity {
+            self.emit("activity://new", &serde_json::json!({ "item": item }));
+        }
         self.emit(
             "tasks://changed",
             &serde_json::json!({ "taskId": task.id, "revision":task.revision }),
         );
         self.emit_memory_snapshot(false);
-        Ok(task)
     }
 
     /// 快捷更新任务状态（核实结果、继续/切换执行者、标记完成、取消等）。
     pub fn update_task_status(&self, req: TaskStatusUpdateRequest) -> Result<Task> {
         let _edit = self.edit()?;
         let now = crate::time::now_secs();
-        let task = {
+        let (task, activity) = {
             let db = self.database()?;
-            tasks::update_task_status(&self.paths, &db, req, now)?
+            tasks::update_task_status_with_activity(&self.paths, &db, req, now)?
         };
-        let _ = self.activity(
-            ActivityKind::Task,
-            ActivityMessageId::TaskStatusUpdated,
-            task.asset_ids.first().map(String::as_str),
-            params! {
-                "title" => task.title.clone(),
-                "status" => task.status.as_str(),
-                "revision" => task.revision as i64
-            },
-            true,
-        );
-        self.emit(
-            "tasks://changed",
-            &serde_json::json!({ "taskId": task.id, "revision":task.revision }),
-        );
-        self.emit_memory_snapshot(false);
+        self.emit_task_save(&task, activity);
         Ok(task)
     }
 

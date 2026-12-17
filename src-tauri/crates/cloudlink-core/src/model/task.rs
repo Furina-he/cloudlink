@@ -115,6 +115,20 @@ pub struct TaskDeliveryChecks {
     pub online_verify: TaskDeliveryStep,
 }
 
+impl TaskDeliveryChecks {
+    pub fn has_unknown(&self) -> bool {
+        [
+            &self.code_change,
+            &self.test_build,
+            &self.commit_push,
+            &self.deploy,
+            &self.online_verify,
+        ]
+        .iter()
+        .any(|step| step.status == DeliveryStepStatus::Unknown)
+    }
+}
+
 /// 单次执行／接力记录（PRD §3.6：同一任务可包含多次不同执行者或重试，各自有独立执行 ID）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -259,6 +259,15 @@ fn committed_entry_survives_index_failure_and_retry() {
     assert!(!db.memory_sync_pending().unwrap());
     assert_eq!(db.list_memory_entries().unwrap().len(), 1);
     assert_eq!(db.list_memory_revisions(&saved.id).unwrap().len(), 1);
+    let events = db
+        .list_activity(&crate::model::misc::ActivityQuery {
+            limit: 10,
+            before: None,
+            asset_id: None,
+            kinds: Some(vec![ActivityKind::Memory]),
+        })
+        .unwrap();
+    assert_eq!(events.len(), 1);
     assert!(stdfs::read_to_string(&index).unwrap().contains("Deployment"));
 }
 
@@ -1039,6 +1048,40 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
     assert!(closed.project_id.is_none());
     assert!(closed.result_unknown);
     assert!(!tasks::task_visible(&closed, &VisibilityScope::restricted([]), &[]));
+}
+
+#[test]
+fn legacy_unknown_delivery_needs_evidence_and_manual_verification_preserves_executor() {
+    let (_dir, paths, db) = setup();
+    let input = serde_json::from_value(serde_json::json!({
+        "title": "Release", "delivery": {"deploy": {"status": "unknown"}},
+        "channel": "local-cli", "executor": {"agent": "codex", "provenance": "self-reported"},
+        "operationIds": ["op_deploy"]
+    }))
+    .unwrap();
+    let scope = VisibilityScope::desktop();
+    let (mut task, _) = tasks::save_task(&paths, &db, input, &scope, 100).unwrap();
+    assert!(task.result_unknown);
+    task.status = TaskStatus::InProgress;
+    task.result_unknown = false;
+    db.upsert_task_with_handoff(&task, None).unwrap();
+    assert!(
+        tasks::load_handoff(&db, &scope, Some(&task.id), None, None, false)
+            .unwrap()
+            .verification_required
+    );
+    let verify = serde_json::from_value(serde_json::json!({
+        "id":task.id, "title":task.title, "channel":"desktop", "expectedRevision":1,
+        "resultUnknown":false, "runSummary":"User inspected the dashboard", "lastRealOutcome":"Version 3 active",
+        "delivery":{"deploy":{"status":"passed", "evidence":"Dashboard revision 3"}}
+    }))
+    .unwrap();
+    let (saved, handoff) = tasks::save_task(&paths, &db, verify, &scope, 200).unwrap();
+    assert_eq!(saved.current_executor, task.current_executor);
+    assert_eq!(saved.runs[1].executor, None);
+    assert!(saved.runs[1].operation_ids.is_empty());
+    assert!(handoff.markdown.contains("(user, in-progress"));
+    assert!(!saved.result_unknown);
 }
 
 #[test]
