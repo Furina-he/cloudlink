@@ -405,11 +405,16 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
         })
         .unwrap();
 
+        let host_env_id = if cfg!(windows) {
+            EnvId::windows()
+        } else {
+            EnvId::parse("linux").unwrap()
+        };
         let ws = ProjectWorkspace {
             id: "ws_site".into(),
             device_id: "dev_desk".into(),
             device_label: "主力电脑".into(),
-            env_id: EnvId::windows(),
+            env_id: host_env_id,
             path: ws_dir.path().to_string_lossy().into_owned(),
             label: Some("官网工作区".into()),
             canonical_fingerprint: None,

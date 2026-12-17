@@ -89,6 +89,7 @@ fn build_http_client() -> std::result::Result<reqwest::Client, String> {
 }
 
 /// 生成 OCI 官方规范的 RSA-SHA256 HTTP Signature 签名头（支持 PKCS#8 与 PKCS#1 PEM）
+#[allow(clippy::too_many_arguments)]
 pub fn sign_oci_request(
     method: &Method,
     url: &Url,

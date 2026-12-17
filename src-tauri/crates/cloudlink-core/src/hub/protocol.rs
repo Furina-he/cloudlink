@@ -99,6 +99,7 @@ pub struct TaskReconcileItem {
 }
 
 /// 桌面 ↔ Hub 双向 `wss://` 帧
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum HubWsFrame {

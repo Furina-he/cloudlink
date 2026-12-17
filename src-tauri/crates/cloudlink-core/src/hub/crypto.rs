@@ -139,6 +139,7 @@ pub fn sign_hub_http(
     hmac_sign_b64(secret, msg.as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_hub_http(
     secret: &str,
     method: &str,
@@ -233,7 +234,7 @@ impl EncryptedFileVault {
         let mut key = Zeroizing::new([0u8; 32]);
         rng.fill(&mut *key)
             .map_err(|_| AppError::internal("hub vault random failed"))?;
-        let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*key));
+        let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(*key));
         write_restricted_file(&self.master_key_path, encoded.as_bytes())?;
         Ok(key)
     }

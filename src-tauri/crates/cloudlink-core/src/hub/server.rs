@@ -568,6 +568,7 @@ async fn read_hub_body(req: Request<Incoming>) -> std::result::Result<Bytes, Sta
     Ok(bytes)
 }
 
+#[allow(clippy::result_large_err)]
 fn verify_control_headers(
     state: &HubState,
     method: &Method,

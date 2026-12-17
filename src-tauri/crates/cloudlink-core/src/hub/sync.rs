@@ -130,11 +130,11 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
 
 fn sanitize_asset_for_hub(mut asset: Asset) -> Asset {
     // 清理桌面本机私钥文件路径与密码保存状态，不向 Hub 泄漏宿主机用户目录
-    if let Asset::Vps(ref mut vps) = asset {
-        if let Some(ref mut auth) = vps.connection.auth {
-            auth.identity_file.clear();
-            auth.password_saved = false;
-        }
+    if let Asset::Vps(ref mut vps) = asset
+        && let Some(ref mut auth) = vps.connection.auth
+    {
+        auth.identity_file.clear();
+        auth.password_saved = false;
     }
     asset
 }
