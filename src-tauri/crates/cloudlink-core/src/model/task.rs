@@ -115,6 +115,9 @@ pub struct TaskDeliveryChecks {
     pub deploy: TaskDeliveryStep,
     #[serde(default)]
     pub online_verify: TaskDeliveryStep,
+    /// P13c：区分执行结束、测试结果与用户目标达成情况
+    #[serde(default)]
+    pub user_goal: TaskDeliveryStep,
 }
 
 impl TaskDeliveryChecks {
@@ -125,6 +128,7 @@ impl TaskDeliveryChecks {
             &self.commit_push,
             &self.deploy,
             &self.online_verify,
+            &self.user_goal,
         ]
         .iter()
         .any(|step| step.status == DeliveryStepStatus::Unknown)

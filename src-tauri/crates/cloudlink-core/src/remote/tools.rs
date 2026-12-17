@@ -73,6 +73,21 @@ impl OverviewCache {
     }
 }
 
+/// Hub 反向挂载通道抽象：桌面在线时由 Hub 透传需要访问本机工作区、本机云 CLI 或本机执行端的调用；
+/// 桌面离线时诚实返回 `desktop-offline`（PRD §8.8.5）。
+pub trait DesktopPassthrough: Send + Sync {
+    fn is_desktop_online(&self) -> bool;
+    fn forward_tool_call(
+        &self,
+        client_id: &str,
+        supports_elicitation: bool,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> std::result::Result<Value, String>;
+}
+
+pub type SharedDesktopBridge = Arc<dyn DesktopPassthrough>;
+
 pub struct McpToolContext {
     pub paths: Paths,
     pub db: Arc<Mutex<Db>>,
@@ -80,6 +95,7 @@ pub struct McpToolContext {
     pub consent_verifier: SharedConsentVerifier,
     pub delegation: Arc<DelegationManager>,
     pub overview_cache: OverviewCache,
+    pub desktop_bridge: Option<SharedDesktopBridge>,
 }
 
 fn client_caller(client: &RemoteClient) -> InvocationSource {
@@ -791,12 +807,22 @@ pub fn dispatch_tool_call(
         "infra_overview" => {
             let assets = db_guard.list_assets().unwrap_or_default();
             let projects = db_guard.list_projects().unwrap_or_default();
+            let desktop_online = ctx
+                .desktop_bridge
+                .as_ref()
+                .map(|b| b.is_desktop_online())
+                .unwrap_or(true);
+            let last_synced_at = db_guard
+                .get_hub_config()
+                .ok()
+                .and_then(|c| c.last_synced_at);
             let cache_key = format!(
-                "{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}",
                 client.id,
                 client.revision,
                 assets.len(),
-                projects.len()
+                projects.len(),
+                desktop_online
             );
             if let Some(cached) = ctx.overview_cache.get(&cache_key) {
                 return ok_result(cached);
@@ -814,11 +840,16 @@ pub fn dispatch_tool_call(
                         .map(|g| sanitize_project_view(p, g, &visible_asset_ids))
                 })
                 .collect();
-            let payload = json!({
+            let mut payload = json!({
                 "assets": asset_views,
                 "projects": project_views,
-                "grantRevision": client.revision
+                "grantRevision": client.revision,
+                "desktopOnline": desktop_online
             });
+            if ctx.desktop_bridge.is_some() {
+                payload["hubMode"] = json!(true);
+                payload["lastSyncedAt"] = json!(last_synced_at);
+            }
             ctx.overview_cache.insert(cache_key, payload.clone());
             ok_result(payload)
         }
@@ -1549,6 +1580,31 @@ fn handle_workspace_tool(
         || grant.return_scope == RemoteReturnScope::SummaryOnly
         || ws.remote_access.summary_only;
 
+    // Hub 模式下，本机工作区工具依赖桌面电脑在线：在线时通过双向认证 wss:// 透传，离线时明确告知需要电脑在线
+    if let Some(bridge) = &ctx.desktop_bridge {
+        let permitted = match tool_name {
+            "ws_list_files" | "ws_search" | "ws_git_inspect" => can_read,
+            "ws_read_file" => can_read && !summary_only,
+            "ws_edit_file" => can_edit && !task_read_only_phase,
+            "ws_exec" => can_exec && !task_read_only_phase,
+            _ => false,
+        };
+        if !permitted {
+            return err_result("remote_scope_restricted", "Workspace operation is not permitted", None);
+        }
+        if !bridge.is_desktop_online() {
+            return err_result(
+                "desktop_offline",
+                "This workspace lives on your desktop computer, which is currently offline.",
+                Some(json!({ "requiresDesktop": true, "workspaceId": ws.id })),
+            );
+        }
+        return match bridge.forward_tool_call(&client.id, supports_elicitation, tool_name, args) {
+            Ok(val) => val,
+            Err(e) => err_result("desktop_passthrough_failed", &e, Some(json!({ "requiresDesktop": true }))),
+        };
+    }
+
     match tool_name {
         "ws_list_files" => {
             if !can_read {
@@ -2075,6 +2131,29 @@ fn handle_task_delegate(
     let Some(executor_id) = args.get("executorId").and_then(Value::as_str) else {
         return err_result("invalid_params", "executorId is required", None);
     };
+    // Hub 模式下，非远程（仅在桌面运行）的执行端依赖电脑在线：在线透传，离线按 waitForDevice 或明确返回需要电脑在线
+    if let Some(bridge) = &ctx.desktop_bridge
+        && let Ok(Some(ex)) = db.get_executor(executor_id)
+        && !ex.remote
+    {
+        if bridge.is_desktop_online() {
+            return match bridge.forward_tool_call(&client.id, false, "task_delegate", args) {
+                Ok(val) => val,
+                Err(e) => err_result(
+                    "desktop_passthrough_failed",
+                    &e,
+                    Some(json!({ "requiresDesktop": true, "executorId": ex.id })),
+                ),
+            };
+        }
+        if !args.get("waitForDevice").and_then(Value::as_bool).unwrap_or(false) {
+            return err_result(
+                "desktop_offline",
+                "The selected executor runs on your desktop computer, which is currently offline.",
+                Some(json!({ "requiresDesktop": true, "executorId": ex.id })),
+            );
+        }
+    }
     let asset_ids: Vec<String> = args
         .get("assetIds")
         .and_then(Value::as_array)

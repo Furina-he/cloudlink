@@ -13,6 +13,7 @@ import type {
   UpdateRemoteClientGrantsRequest,
 } from "@/bindings"
 import { hasAnyAssetGrant, hasAnyProjectGrant, isAssetGrantExpanding, isClientGrantsExpanding } from "@/stores/remote"
+import { emitHubChanged } from "./handlers-hub"
 import { db, fail, logActivity, newId, now } from "./state"
 
 function remoteOverview(): RemoteOverview {
@@ -76,6 +77,7 @@ function updateRemoteConfig(patch: RemoteConfigPatch): RemoteOverview {
     fail("remote-stale")
   }
   const wasEnabled = db.remoteConfig.enabled
+  const nextRunningMode = patch.runningMode ?? db.remoteConfig.runningMode
   const nextMode = patch.tunnelMode ?? db.remoteConfig.tunnelMode
   const nextHostname =
     patch.namedTunnelHostname !== undefined
@@ -94,6 +96,7 @@ function updateRemoteConfig(patch: RemoteConfigPatch): RemoteOverview {
     nextHostname !== db.remoteConfig.namedTunnelHostname ||
     patch.namedTunnelToken !== undefined
 
+  db.remoteConfig.runningMode = nextRunningMode
   db.remoteConfig.tunnelMode = nextMode
   db.remoteConfig.namedTunnelHostname = nextHostname
   if (patch.namedTunnelToken !== undefined) {
@@ -119,11 +122,15 @@ function updateRemoteConfig(patch: RemoteConfigPatch): RemoteOverview {
       ok: true,
     })
   }
-  if (db.remoteConfig.enabled && (!db.remoteStatus.running || tunnelChanged)) {
-    if (db.remoteConfig.tunnelMode === "quick" || db.remoteConfig.namedTunnelTokenConfigured) {
-      return startRemoteServer()
+  if (db.remoteConfig.enabled) {
+    if (db.remoteConfig.runningMode === "self-hosted-hub") {
+      if (db.remoteStatus.running) return stopRemoteServer()
+    } else if (!db.remoteStatus.running || tunnelChanged) {
+      if (db.remoteConfig.tunnelMode === "quick" || db.remoteConfig.namedTunnelTokenConfigured) {
+        return startRemoteServer()
+      }
     }
-  } else if (!db.remoteConfig.enabled && db.remoteStatus.running) {
+  } else if (db.remoteStatus.running) {
     return stopRemoteServer()
   }
   emitRemoteChanged()
@@ -173,7 +180,10 @@ function createRemoteClient(req: CreateRemoteClientRequest): CreateRemoteClientR
   db.remoteClients.unshift(client)
   logActivity({ kind: "remote", messageId: "remote-client-created", params: { name }, ok: true })
   emitRemoteChanged()
-  const base = db.remoteStatus.publicUrl ?? (db.remoteStatus.listenAddr ? `http://${db.remoteStatus.listenAddr}` : undefined)
+  const base =
+    db.remoteConfig.runningMode === "self-hosted-hub" && db.hubConfig.hubUrl
+      ? db.hubConfig.hubUrl
+      : db.remoteStatus.publicUrl ?? (db.remoteStatus.listenAddr ? `http://${db.remoteStatus.listenAddr}` : undefined)
   return {
     client,
     bearerToken,
@@ -264,6 +274,10 @@ function revokeRemoteClient(clientId: string): RemoteClient {
   client.projectGrants = []
   client.revision += 1
   client.updatedAt = ts
+  if (db.hubConfig.hubId && db.hubConfig.pairingConfigured) {
+    client.hubSyncState = db.hubStatus.connectionState === "connected" ? "synced" : "pending-sync"
+    emitHubChanged()
+  }
   logActivity({ kind: "remote", messageId: "remote-client-revoked", params: { name: client.name }, ok: true })
   emitRemoteChanged()
   return client
@@ -280,6 +294,9 @@ function revokeAllRemoteTokens(): RemoteRevokeAllResult {
       c.projectGrants = []
       c.revision += 1
       c.updatedAt = ts
+      if (db.hubConfig.hubId && db.hubConfig.pairingConfigured) {
+        c.hubSyncState = db.hubStatus.connectionState === "connected" ? "synced" : "pending-sync"
+      }
       revokedClients += 1
     }
   }

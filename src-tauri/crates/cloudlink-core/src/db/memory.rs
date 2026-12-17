@@ -258,6 +258,53 @@ impl Db {
         Ok(())
     }
 
+    /// Hub 同步路径写入记忆条目（幂等 upsert）
+    pub fn upsert_memory_entry_synced(&self, entry: &MemoryEntry) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO memory_entries (id, scope, asset_id, project_id, status, legacy_source_key, updated_at, json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET
+               scope = excluded.scope,
+               asset_id = excluded.asset_id,
+               project_id = excluded.project_id,
+               status = excluded.status,
+               legacy_source_key = COALESCE(memory_entries.legacy_source_key, excluded.legacy_source_key),
+               updated_at = excluded.updated_at,
+               json = excluded.json",
+            params![
+                entry.id,
+                entry.scope.as_str(),
+                entry.asset_id,
+                entry.project_id,
+                entry.status.as_str(),
+                entry.legacy_source_key,
+                entry.updated_at,
+                to_json(entry)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Hub 同步路径幂等写入不可变记忆修订
+    pub fn insert_memory_revision_ignore(&self, rev: &MemoryRevision) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO memory_revisions (id, entry_id, revision, created_at, json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![rev.id, rev.entry_id, rev.revision as i64, rev.created_at, to_json(rev)?],
+        )?;
+        Ok(())
+    }
+
+    /// Hub 同步路径幂等写入不可变交接修订
+    pub fn insert_handoff_revision_ignore(&self, rev: &HandoffRevision) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO handoff_revisions (id, task_id, revision, created_at, json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![rev.id, rev.task_id, rev.revision as i64, rev.created_at, to_json(rev)?],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_memory_entry(&self, id: &str) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM memory_entries WHERE id = ?1", [id])? > 0)
     }

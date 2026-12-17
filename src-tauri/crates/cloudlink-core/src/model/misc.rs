@@ -31,6 +31,7 @@ pub enum ActivityKind {
     Task,
     Remote,
     Executor,
+    Hub,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -99,6 +100,20 @@ pub enum ActivityMessageId {
     TaskDelegated,
     TaskSwitched,
     TaskCancelRequested,
+    /// P13a–c：自托管 Hub、同步冲突、离机 SSH、云平台离机适配器与远程执行端
+    HubDeployed,
+    HubPaired,
+    HubConnected,
+    HubDisconnected,
+    HubSynced,
+    HubConflictDetected,
+    HubConflictResolved,
+    HubSshEnabled,
+    HubSshRevoked,
+    HubCloudConfigured,
+    HubCloudVerified,
+    RemoteExecutorRegistered,
+    RemoteExecutorVerified,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -317,6 +332,16 @@ pub enum IpcErrorId {
     WorkspaceConflict,
     WorkspacePathBlocked,
     PreferenceIntentRequired,
+    HubNotConfigured,
+    HubPairFailed,
+    HubUnreachable,
+    HubDeployFailed,
+    HubAuthFailed,
+    HubConflict,
+    CloudCredentialInvalid,
+    CloudIdentityMismatch,
+    CloudAdapterUnsupported,
+    RemoteExecutorUnverified,
     Internal,
 }
 

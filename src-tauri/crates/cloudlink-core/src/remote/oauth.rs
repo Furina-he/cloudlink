@@ -587,6 +587,7 @@ pub fn create_remote_client(
         oauth_client_id: None,
         revoked: false,
         revoked_at: None,
+        hub_sync_state: None,
         last_used_at: None,
         last_test_ok: None,
         last_test_at: None,

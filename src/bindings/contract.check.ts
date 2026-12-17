@@ -17,6 +17,7 @@ import type * as GMemory from "./generated/memory"
 import type * as GTask from "./generated/task"
 import type * as GRemote from "./generated/remote"
 import type * as GDelegation from "./generated/delegation"
+import type * as GHub from "./generated/hub"
 
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 type Assert<T extends true> = T
@@ -246,4 +247,31 @@ export type ContractCheck = [
   Assert<Same<H.UpdateExecutionConfigRequest, GDelegation.UpdateExecutionConfigRequest>>,
   Assert<Same<H.UpdateProjectExecutionPrefRequest, GDelegation.UpdateProjectExecutionPrefRequest>>,
   Assert<Same<H.UpdateProjectRemoteAccessRequest, GDelegation.UpdateProjectRemoteAccessRequest>>,
+  Assert<Same<H.CloudOfflineAuthKind, GHub.CloudOfflineAuthKind>>,
+  Assert<Same<H.CloudOfflineCredentialStatus, GHub.CloudOfflineCredentialStatus>>,
+  Assert<Same<H.DeployHubRequest, GHub.DeployHubRequest>>,
+  Assert<Same<H.DeployHubResult, GHub.DeployHubResult>>,
+  Assert<Same<H.HubConfig, GHub.HubConfig>>,
+  Assert<Same<H.HubConflictResolution, GHub.HubConflictResolution>>,
+  Assert<Same<H.HubConnectionState, GHub.HubConnectionState>>,
+  Assert<Same<H.HubDeployMode, GHub.HubDeployMode>>,
+  Assert<Same<H.HubOverview, GHub.HubOverview>>,
+  Assert<Same<H.HubRuntimeStatus, GHub.HubRuntimeStatus>>,
+  Assert<Same<H.HubSyncConflict, GHub.HubSyncConflict>>,
+  Assert<Same<H.HubSyncEntityKind, GHub.HubSyncEntityKind>>,
+  Assert<Same<H.HubSyncState, GHub.HubSyncState>>,
+  Assert<Same<H.HubTlsMode, GHub.HubTlsMode>>,
+  Assert<Same<H.OfflineCapabilityStatus, GHub.OfflineCapabilityStatus>>,
+  Assert<Same<H.OfflineCloudAdapterConfig, GHub.OfflineCloudAdapterConfig>>,
+  Assert<Same<H.OfflineReasonId, GHub.OfflineReasonId>>,
+  Assert<Same<H.OfflineResourceKind, GHub.OfflineResourceKind>>,
+  Assert<Same<H.OfflineResourcePreview, GHub.OfflineResourcePreview>>,
+  Assert<Same<H.OfflineServerAccess, GHub.OfflineServerAccess>>,
+  Assert<Same<H.PairHubRequest, GHub.PairHubRequest>>,
+  Assert<Same<H.RegisterRemoteExecutorRequest, GHub.RegisterRemoteExecutorRequest>>,
+  Assert<Same<H.RemoteRunningMode, GHub.RemoteRunningMode>>,
+  Assert<Same<H.ResolveHubConflictRequest, GHub.ResolveHubConflictRequest>>,
+  Assert<Same<H.SaveOfflineCloudAdapterRequest, GHub.SaveOfflineCloudAdapterRequest>>,
+  Assert<Same<H.SetOfflineServerAccessRequest, GHub.SetOfflineServerAccessRequest>>,
+  Assert<Same<H.VerifyRemoteExecutorRequest, GHub.VerifyRemoteExecutorRequest>>,
 ]

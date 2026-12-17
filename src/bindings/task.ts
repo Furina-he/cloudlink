@@ -34,6 +34,7 @@ export interface TaskDeliveryChecks {
   commitPush: TaskDeliveryStep
   deploy: TaskDeliveryStep
   onlineVerify: TaskDeliveryStep
+  userGoal: TaskDeliveryStep
 }
 
 export type PatchApplyState = "patch-generated" | "copy-modified" | "workspace-applied"

@@ -108,6 +108,8 @@ pub enum AgentBrand {
     TraeCn,
     Kiro,
     Continue,
+    /// P13c：Orca 工作台／实验性外部编排执行端
+    Orca,
 }
 
 /// 某个运行环境里检测到的一个 Agent，和它读取的目标（第一个是它主要使用的那个）

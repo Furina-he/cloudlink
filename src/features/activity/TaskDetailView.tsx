@@ -57,6 +57,7 @@ const DELIVERY_KEYS: (keyof TaskDeliveryChecks)[] = [
   "commitPush",
   "deploy",
   "onlineVerify",
+  "userGoal",
 ]
 
 function stepTone(status: DeliveryStepStatus): DotTone {

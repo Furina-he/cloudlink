@@ -20,7 +20,7 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     // 进入 Agent 页：远程接入默认关闭，任务执行默认按需选择、远程委派关闭
     await page.keyboard.press("Control+2")
     await expect(page.locator("#agents-remote")).toBeVisible()
-    const enableRemote = page.getByRole("switch", { name: "开启远程接入（本机隧道）" })
+    const enableRemote = page.getByRole("switch", { name: "开启远程接入（MCP）" })
     await expect(enableRemote).toHaveAttribute("aria-checked", "false")
     await expect(page.getByRole("switch", { name: "允许远程委派任务" })).toHaveAttribute("aria-checked", "false")
     await p12Shot(page, "p12-agents-default-off-light-top-1000")

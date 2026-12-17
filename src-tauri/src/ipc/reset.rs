@@ -145,6 +145,8 @@ impl Backend {
                 db.begin_reset()?;
             }
             self.reset_epoch.fetch_add(1, Ordering::SeqCst);
+            let hub_secret_keys = self.hub_secret_keys_for_reset();
+            self.stop_hub_on_exit();
             self.stop_remote_on_exit();
             self.invalidate_execution_routes_locked()?;
             self.clear_execution_routes_locked()?;
@@ -188,6 +190,7 @@ impl Backend {
             guard::invalidate_self_test_cache();
             drop(lock);
             // An OS credential UI/service may block. Neither state nor SQLite locks may be held.
+            self.delete_hub_credentials(&hub_secret_keys);
             self.cleanup_credentials()?;
             let _lock = self
                 .mutation
@@ -215,6 +218,12 @@ impl Backend {
             if let Ok(overview) = self.get_execution_overview() {
                 self.emit(
                     "executors://changed",
+                    &serde_json::json!({ "overview": overview, "revision": 1 }),
+                );
+            }
+            if let Ok(overview) = self.get_hub_overview() {
+                self.emit(
+                    "hub://changed",
                     &serde_json::json!({ "overview": overview, "revision": 1 }),
                 );
             }

@@ -3,6 +3,7 @@ import { useAssetStore } from "./assets"
 import { useDelegationStore } from "./delegation"
 import { useDeliveryStore } from "./deliveries"
 import { useGuardStore } from "./guard"
+import { useHubStore } from "./hub"
 import { useMemoryStore } from "./memory"
 import { useNotesStore } from "./notes"
 import { useProjectStore } from "./projects"
@@ -29,6 +30,7 @@ export function loadAll() {
   void useMemoryStore.getState().load()
   void useTaskStore.getState().load()
   void useRemoteStore.getState().load()
+  void useHubStore.getState().load()
   void useDelegationStore.getState().load()
   void useSettingsStore.getState().load()
   // 检查更新失败不打扰用户（F-406），不计入下面的加载错误
@@ -48,6 +50,7 @@ export function useLoadError() {
     useMemoryStore((s) => s.error),
     useTaskStore((s) => s.error),
     useRemoteStore((s) => s.error),
+    useHubStore((s) => s.error),
     useDelegationStore((s) => s.error),
     useSettingsStore((s) => s.error),
   ]

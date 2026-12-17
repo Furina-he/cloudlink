@@ -8,6 +8,7 @@ mod delegation;
 mod execution;
 mod feedback;
 mod github;
+mod hub;
 mod jobs;
 mod memory;
 mod projects;
@@ -24,6 +25,8 @@ pub use execution::begin_runtime;
 
 #[cfg(test)]
 mod p12_tests;
+#[cfg(test)]
+mod p13_tests;
 #[cfg(test)]
 mod p4c_tests;
 #[cfg(test)]

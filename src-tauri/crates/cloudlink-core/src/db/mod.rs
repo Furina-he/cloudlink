@@ -5,6 +5,7 @@
 use std::path::Path;
 
 mod github;
+pub mod hub;
 mod memory;
 mod p4b;
 mod p4c;
@@ -152,6 +153,8 @@ const MIGRATIONS: &[&str] = &[
     memory::RETRY_MIGRATION,
     // v13: P12 remote MCP clients, OAuth 2.1 tokens/codes/sessions, execution preferences and executors.
     remote::MIGRATION,
+    // v14: P13 self-hosted Hub config, offline SSH/cloud adapters, sync conflicts, pending revocations and idempotent deliveries.
+    hub::MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

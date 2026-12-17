@@ -1,0 +1,46 @@
+services:
+  cloudlink-hub:
+    build:
+      context: ../..
+      dockerfile: docker/hub/Dockerfile
+    image: ghcr.io/furina-he/cloudlink-hub:latest
+    restart: unless-stopped
+    environment:
+      CLOUDLINK_HUB_ID: ${CLOUDLINK_HUB_ID:-hub_selfhosted}
+      CLOUDLINK_HUB_LISTEN: 0.0.0.0:8787
+      CLOUDLINK_HUB_DATA_DIR: /var/lib/cloudlink-hub
+      CLOUDLINK_HUB_PUBLIC_URL: ${CLOUDLINK_HUB_PUBLIC_URL:?Set CLOUDLINK_HUB_PUBLIC_URL=https://hub.example.com}
+      CLOUDLINK_HUB_PAIRING_SECRET: ${CLOUDLINK_HUB_PAIRING_SECRET:?Set a strong >=16 char pairing secret}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - hub_data:/var/lib/cloudlink-hub
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  # Optional ACME automatic HTTPS reverse proxy profile:
+  #   docker compose --profile acme up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["acme"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    command: >
+      caddy reverse-proxy
+      --from ${CLOUDLINK_HUB_DOMAIN:?Set CLOUDLINK_HUB_DOMAIN=hub.example.com}
+      --to cloudlink-hub:8787
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - cloudlink-hub
+
+volumes:
+  hub_data:
+  caddy_data:
+  caddy_config:

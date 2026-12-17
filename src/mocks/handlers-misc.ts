@@ -96,6 +96,7 @@ function resetData() {
   db.skillConfig = { relationNotes: [], hiddenRelations: [], conventions: [] }
   db.remoteConfig = {
     enabled: false,
+    runningMode: "local-tunnel",
     tunnelMode: "quick",
     namedTunnelTokenConfigured: false,
     publicPort: 0,
@@ -103,6 +104,30 @@ function resetData() {
     revision: db.remoteConfig.revision + 1,
   }
   db.namedTunnelToken = null
+  db.hubConfig = {
+    enabled: false,
+    deployMode: "systemd-binary",
+    tlsMode: "acme",
+    pairingConfigured: false,
+    lastSyncSeq: 0,
+    revision: db.hubConfig.revision + 1,
+  }
+  db.hubStatus = {
+    connectionState: "disconnected",
+    syncState: "idle",
+    desktopOnlineOnHub: false,
+    hubReachable: false,
+    pendingRevocations: 0,
+    pendingSyncItems: 0,
+    unresolvedConflicts: 0,
+    reconnectAttempt: 0,
+    checkedAt: now(),
+  }
+  db.hubPairingSecret = null
+  db.hubCloudSecrets.clear()
+  db.offlineServers = []
+  db.offlineClouds = []
+  db.hubConflicts = []
   db.remoteStatus = {
     ...db.remoteStatus,
     running: false,
@@ -127,6 +152,7 @@ function resetData() {
   void emit("memory://changed", { entryId: "*", revision: ++db.collectionRevision })
   void emit("tasks://changed", { taskId: "*", revision: ++db.collectionRevision })
   void emit("remote://changed", { revision: db.remoteStatus.revision })
+  void emit("hub://changed", { revision: ++db.collectionRevision })
   void emit("executors://changed", { revision: ++db.collectionRevision })
 }
 

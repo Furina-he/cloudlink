@@ -26,6 +26,11 @@ use crate::model::env::{EnvId, Environment, SshConfigStatus, SshHostList};
 use crate::model::execution::RuntimeStatus;
 use crate::model::github::{GithubScopeRequest, GithubScopeResult, GithubScopeSaveRequest};
 use crate::model::guard::{GuardRules, GuardStatus, Operation, OperationQuery};
+use crate::model::hub::{
+    DeployHubRequest, DeployHubResult, HubOverview, PairHubRequest, RegisterRemoteExecutorRequest,
+    ResolveHubConflictRequest, SaveOfflineCloudAdapterRequest, SetOfflineServerAccessRequest,
+    VerifyRemoteExecutorRequest,
+};
 use crate::model::memory::{
     MemoryEntry, MemoryEntryInput, MemoryMaintenanceRequest, MemoryOverview, MemoryRevertRequest, MemoryRevision,
     PromoteLegacyNoteRequest,
@@ -676,6 +681,81 @@ pub async fn switch_task_executor(
 #[tauri::command]
 pub async fn cancel_task_run(state: State<'_, Arc<Backend>>, req: CancelTaskRunRequest) -> Result<Task> {
     blocking(state, move |backend| backend.cancel_task_run(req)).await
+}
+
+#[tauri::command]
+pub async fn register_remote_executor(
+    state: State<'_, Arc<Backend>>,
+    req: RegisterRemoteExecutorRequest,
+) -> Result<ExecutionOverview> {
+    blocking(state, move |backend| backend.register_remote_executor(req)).await
+}
+
+#[tauri::command]
+pub async fn verify_remote_executor(
+    state: State<'_, Arc<Backend>>,
+    req: VerifyRemoteExecutorRequest,
+) -> Result<ExecutionOverview> {
+    blocking(state, move |backend| backend.verify_remote_executor(req)).await
+}
+
+#[tauri::command]
+pub async fn remove_remote_executor(state: State<'_, Arc<Backend>>, executor_id: String) -> Result<ExecutionOverview> {
+    blocking(state, move |backend| backend.remove_remote_executor(&executor_id)).await
+}
+
+#[tauri::command]
+pub async fn get_hub_overview(state: State<'_, Arc<Backend>>) -> Result<HubOverview> {
+    early(state, |backend| backend.get_hub_overview()).await
+}
+
+#[tauri::command]
+pub async fn deploy_hub_to_vps(state: State<'_, Arc<Backend>>, req: DeployHubRequest) -> Result<DeployHubResult> {
+    blocking(state, move |backend| backend.deploy_hub_to_vps(req)).await
+}
+
+#[tauri::command]
+pub async fn pair_existing_hub(state: State<'_, Arc<Backend>>, req: PairHubRequest) -> Result<HubOverview> {
+    blocking(state, move |backend| backend.pair_existing_hub(req)).await
+}
+
+#[tauri::command]
+pub async fn disconnect_hub(state: State<'_, Arc<Backend>>) -> Result<HubOverview> {
+    blocking(state, |backend| backend.disconnect_hub()).await
+}
+
+#[tauri::command]
+pub async fn sync_hub_now(state: State<'_, Arc<Backend>>) -> Result<HubOverview> {
+    blocking(state, |backend| backend.sync_hub_now()).await
+}
+
+#[tauri::command]
+pub async fn set_offline_server_access(
+    state: State<'_, Arc<Backend>>,
+    req: SetOfflineServerAccessRequest,
+) -> Result<HubOverview> {
+    blocking(state, move |backend| backend.set_offline_server_access(req)).await
+}
+
+#[tauri::command]
+pub async fn save_offline_cloud_adapter(
+    state: State<'_, Arc<Backend>>,
+    req: SaveOfflineCloudAdapterRequest,
+) -> Result<HubOverview> {
+    blocking(state, move |backend| backend.save_offline_cloud_adapter(req)).await
+}
+
+#[tauri::command]
+pub async fn verify_offline_cloud_adapter(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<HubOverview> {
+    blocking(state, move |backend| backend.verify_offline_cloud_adapter(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn resolve_hub_conflict(
+    state: State<'_, Arc<Backend>>,
+    req: ResolveHubConflictRequest,
+) -> Result<HubOverview> {
+    blocking(state, move |backend| backend.resolve_hub_conflict(req)).await
 }
 
 #[tauri::command]

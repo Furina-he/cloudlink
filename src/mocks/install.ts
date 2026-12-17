@@ -5,6 +5,7 @@ import { agentHandlers } from "./handlers-agents"
 import { cliHandlers } from "./handlers-cli"
 import { delegationHandlers } from "./handlers-delegation"
 import { githubHandlers } from "./handlers-github"
+import { hubHandlers } from "./handlers-hub"
 import { executionHandlers } from "./handlers-execution"
 import { connectionHandlers } from "./handlers-connection"
 import { memoryHandlers } from "./handlers-memory"
@@ -41,6 +42,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   ...memoryHandlers,
   ...taskHandlers,
   ...remoteHandlers,
+  ...hubHandlers,
   ...delegationHandlers,
   ...agentHandlers,
   ...miscHandlers,

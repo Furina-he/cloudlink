@@ -29,6 +29,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
       commitPush: { status: "not-started" },
       deploy: { status: "not-started" },
       onlineVerify: { status: "not-started" },
+      userGoal: { status: "not-started" },
     },
     workspaceDiffs: [],
     runs: [],

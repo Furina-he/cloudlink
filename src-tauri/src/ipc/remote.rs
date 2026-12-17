@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::Backend;
 use crate::error::{AppError, Result};
+use crate::model::hub::RemoteRunningMode;
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::remote::*;
 use crate::params;
@@ -261,8 +262,8 @@ impl InfraCommandExecutor for DesktopInfraExecutor {
 
 pub(super) struct RemoteService {
     tunnel_runtime: Mutex<Arc<dyn TunnelRuntime>>,
-    infra_executor: Arc<dyn InfraCommandExecutor>,
-    consent_verifier: SharedConsentVerifier,
+    pub(super) infra_executor: Arc<dyn InfraCommandExecutor>,
+    pub(super) consent_verifier: SharedConsentVerifier,
     tokio_rt: Mutex<Option<tokio::runtime::Runtime>>,
     server: Mutex<Option<PublicServerHandle>>,
     tunnel: Mutex<Option<Box<dyn RunningTunnel>>>,
@@ -310,7 +311,7 @@ impl RemoteService {
         Arc::clone(&self.tunnel_runtime.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn ensure_runtime(&self) -> Result<tokio::runtime::Handle> {
+    pub(super) fn ensure_runtime(&self) -> Result<tokio::runtime::Handle> {
         let mut guard = self
             .tokio_rt
             .lock()
@@ -592,6 +593,9 @@ impl Backend {
         if let Some(enabled) = patch.enabled {
             candidate.enabled = enabled;
         }
+        if let Some(running_mode) = patch.running_mode {
+            candidate.running_mode = running_mode;
+        }
         if let Some(mode) = patch.tunnel_mode {
             candidate.tunnel_mode = mode;
         }
@@ -613,7 +617,9 @@ impl Backend {
         if let Some(unauth) = patch.allow_unauthenticated_initialize {
             candidate.allow_unauthenticated_initialize = unauth;
         }
-        if candidate.enabled || candidate.tunnel_mode == RemoteTunnelMode::Named {
+        if (candidate.enabled && candidate.running_mode == RemoteRunningMode::LocalTunnel)
+            || candidate.tunnel_mode == RemoteTunnelMode::Named
+        {
             TunnelStateMachine::validate_config(&candidate, candidate.named_tunnel_token_configured)
                 .map_err(|_| AppError::ipc(IpcErrorId::TunnelConfigInvalid))?;
         }
@@ -651,12 +657,13 @@ impl Backend {
             || config.public_port != candidate.public_port;
 
         config.enabled = candidate.enabled;
+        config.running_mode = candidate.running_mode;
         config.tunnel_mode = candidate.tunnel_mode;
         config.named_tunnel_token_configured = candidate.named_tunnel_token_configured;
         config.named_tunnel_hostname = candidate.named_tunnel_hostname;
         config.public_port = candidate.public_port;
         config.allow_unauthenticated_initialize = candidate.allow_unauthenticated_initialize;
-        if config.enabled {
+        if config.enabled && config.running_mode == RemoteRunningMode::LocalTunnel {
             TunnelStateMachine::validate_config(&config, config.named_tunnel_token_configured)
                 .map_err(|_| AppError::ipc(IpcErrorId::TunnelConfigInvalid))?;
         }
@@ -679,12 +686,17 @@ impl Backend {
         drop(_edit);
 
         if config.enabled {
-            if tunnel_config_changed && was_enabled {
+            if config.running_mode == RemoteRunningMode::SelfHostedHub {
                 self.stop_remote_on_exit();
+            } else {
+                if tunnel_config_changed && was_enabled {
+                    self.stop_remote_on_exit();
+                }
+                let _ = self.start_remote_server();
             }
-            let _ = self.start_remote_server();
         } else {
             let _ = self.stop_remote_server();
+            self.stop_hub_on_exit();
         }
         self.emit_remote_changed();
         self.get_remote_overview()
@@ -739,6 +751,7 @@ impl Backend {
                     consent_verifier: Arc::clone(&self.remote.consent_verifier),
                     delegation: Arc::clone(&self.delegation.manager),
                     overview_cache: Default::default(),
+                    desktop_bridge: None,
                 });
                 let issuer = Arc::clone(&self.remote.issuer_override);
                 let srv = handle
@@ -863,8 +876,16 @@ impl Backend {
             true,
         )?;
         let status = self.remote_status_snapshot();
-        let base_url = status
-            .public_url
+        let hub_url = self.database().ok().and_then(|db| {
+            let rcfg = db.get_remote_config().ok()?;
+            if rcfg.running_mode == RemoteRunningMode::SelfHostedHub {
+                db.get_hub_config().ok()?.hub_url
+            } else {
+                None
+            }
+        });
+        let base_url = hub_url
+            .or(status.public_url)
             .or_else(|| status.listen_addr.map(|a| format!("http://{a}")));
         let mcp_url = base_url.as_ref().map(|u| format!("{}/mcp", u.trim_end_matches('/')));
         let oauth_metadata_url = base_url
@@ -921,6 +942,12 @@ impl Backend {
             true,
         )?;
         drop(_edit);
+        if !expanding {
+            self.record_and_push_hub_revocation("grants", &client.id, vec![], vec![], vec![client.clone()]);
+            if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
+                client = refreshed;
+            }
+        }
         self.emit_remote_changed();
         Ok(client)
     }
@@ -1092,6 +1119,10 @@ impl Backend {
             true,
         )?;
         drop(_edit);
+        self.record_and_push_hub_revocation("client", &client.id, vec![client.id.clone()], vec![], vec![]);
+        if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
+            client = refreshed;
+        }
         self.emit_remote_changed();
         Ok(client)
     }
@@ -1099,11 +1130,18 @@ impl Backend {
     pub fn revoke_all_remote_tokens(&self) -> Result<RemoteRevokeAllResult> {
         let _edit = self.edit()?;
         let now_iso = crate::time::now_rfc3339();
-        let (revoked_clients, revoked_tokens, config_revision) = {
+        let (revoked_clients, revoked_tokens, config_revision, revoked_ids, token_hashes) = {
             let db = self.database()?;
+            let token_hashes: Vec<String> = db
+                .list_active_remote_tokens(None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.token_hash)
+                .collect();
             let revoked_tokens = db.revoke_all_remote_tokens()?;
             let mut clients = db.list_remote_clients()?;
             let mut revoked_clients = 0u32;
+            let mut revoked_ids = Vec::new();
             for c in &mut clients {
                 if !c.revoked {
                     c.revoked = true;
@@ -1113,13 +1151,14 @@ impl Backend {
                     c.revision += 1;
                     c.updated_at = now_iso.clone();
                     db.upsert_remote_client(c)?;
+                    revoked_ids.push(c.id.clone());
                     revoked_clients += 1;
                 }
             }
             let mut cfg = db.get_remote_config()?;
             cfg.revision += 1;
             db.put_remote_config(&cfg)?;
-            (revoked_clients, revoked_tokens, cfg.revision)
+            (revoked_clients, revoked_tokens, cfg.revision, revoked_ids, token_hashes)
         };
         self.activity(
             ActivityKind::Remote,
@@ -1129,6 +1168,7 @@ impl Backend {
             true,
         )?;
         drop(_edit);
+        self.record_and_push_hub_revocation("all", "*", revoked_ids, token_hashes, vec![]);
         self.emit_remote_changed();
         Ok(RemoteRevokeAllResult {
             revoked_clients,

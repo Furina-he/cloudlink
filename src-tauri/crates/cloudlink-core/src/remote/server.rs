@@ -105,7 +105,7 @@ pub async fn start_public_server(
     })
 }
 
-enum HttpBody {
+pub(crate) enum HttpBody {
     Full(Full<Bytes>),
     Stream(mpsc::UnboundedReceiver<Bytes>),
 }
@@ -139,11 +139,11 @@ impl Body for HttpBody {
     }
 }
 
-fn full_body(bytes: impl Into<Bytes>) -> HttpBody {
+pub(crate) fn full_body(bytes: impl Into<Bytes>) -> HttpBody {
     HttpBody::Full(Full::new(bytes.into()))
 }
 
-fn json_response(status: StatusCode, body: Value, cors: bool) -> Response<HttpBody> {
+pub(crate) fn json_response(status: StatusCode, body: Value, cors: bool) -> Response<HttpBody> {
     let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     let mut builder = Response::builder()
         .status(status)
@@ -242,7 +242,7 @@ async fn read_bounded_body(req: Request<Incoming>) -> std::result::Result<Bytes,
     Ok(bytes)
 }
 
-async fn handle_http_request(
+pub(crate) async fn handle_http_request(
     req: Request<Incoming>,
     addr: SocketAddr,
     issuer_override: Arc<std::sync::Mutex<Option<String>>>,
@@ -1048,6 +1048,7 @@ mod tests {
             consent_verifier: consent,
             delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
             overview_cache: Default::default(),
+            desktop_bridge: None,
         });
         let mut server = start_public_server(0, Arc::new(std::sync::Mutex::new(None)), ctx)
             .await
@@ -1281,6 +1282,7 @@ mod tests {
             consent_verifier: verifier,
             delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
             overview_cache: Default::default(),
+            desktop_bridge: None,
         });
         let issuer_override = Arc::new(Mutex::new(None));
         let mut server = start_public_server(0, issuer_override, ctx).await.unwrap();

@@ -10,6 +10,7 @@ pub mod env;
 pub mod execution;
 pub mod github;
 pub mod guard;
+pub mod hub;
 pub mod memory;
 pub mod misc;
 pub mod notes;

@@ -19,6 +19,8 @@ pub mod fsx;
 #[cfg(feature = "storage")]
 pub mod guard;
 #[cfg(feature = "storage")]
+pub mod hub;
+#[cfg(feature = "storage")]
 pub mod memory;
 #[cfg(feature = "storage")]
 pub mod model;

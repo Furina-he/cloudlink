@@ -2,8 +2,8 @@
 
 pub mod cli;
 pub use cloudlink_core::{
-    compile, db, delegation, env, error, fsx, guard, memory, model, new_id, notes, operations, params, paths, proc,
-    projects, remote, time, workspace,
+    compile, db, delegation, env, error, fsx, guard, hub, memory, model, new_id, notes, operations, params, paths,
+    proc, projects, remote, time, workspace,
 };
 pub mod deliver;
 mod desktop;
@@ -192,6 +192,18 @@ pub fn run() {
             ipc::commands::delegate_task,
             ipc::commands::switch_task_executor,
             ipc::commands::cancel_task_run,
+            ipc::commands::register_remote_executor,
+            ipc::commands::verify_remote_executor,
+            ipc::commands::remove_remote_executor,
+            ipc::commands::get_hub_overview,
+            ipc::commands::deploy_hub_to_vps,
+            ipc::commands::pair_existing_hub,
+            ipc::commands::disconnect_hub,
+            ipc::commands::sync_hub_now,
+            ipc::commands::set_offline_server_access,
+            ipc::commands::save_offline_cloud_adapter,
+            ipc::commands::verify_offline_cloud_adapter,
+            ipc::commands::resolve_hub_conflict,
             ipc::commands::list_activity,
             ipc::commands::get_settings,
             ipc::commands::update_settings,

@@ -34,7 +34,11 @@ readOnlyPhase: boolean, deviceLabel: string, envId?: EnvId, revision: number, id
  */
 export type TaskChannel = "local-skill" | "local-cli" | "desktop" | "remote-mcp" | "delegated";
 
-export type TaskDeliveryChecks = { codeChange: TaskDeliveryStep, testBuild: TaskDeliveryStep, commitPush: TaskDeliveryStep, deploy: TaskDeliveryStep, onlineVerify: TaskDeliveryStep, };
+export type TaskDeliveryChecks = { codeChange: TaskDeliveryStep, testBuild: TaskDeliveryStep, commitPush: TaskDeliveryStep, deploy: TaskDeliveryStep, onlineVerify: TaskDeliveryStep, 
+/**
+ * P13c：区分执行结束、测试结果与用户目标达成情况
+ */
+userGoal: TaskDeliveryStep, };
 
 export type TaskDeliveryStep = { status: DeliveryStepStatus, summary?: string, evidence?: string, verifiedAt?: string, };
 

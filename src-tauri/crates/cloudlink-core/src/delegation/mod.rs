@@ -5,7 +5,8 @@ pub mod manager;
 pub mod policy;
 
 pub use executors::{
-    ExecutorProbe, FakeExecutorProbe, SystemExecutorProbe, detect_and_merge_executors,
+    ExecutorProbe, FakeExecutorProbe, SystemExecutorProbe, apply_remote_executor_verification,
+    build_remote_executor, detect_and_merge_executors, evaluate_orca_experimental_cli,
 };
 pub use manager::{
     DelegatedRunEvent, DelegatedRunHandle, DelegatedRunRequest, DelegatedRunStatus,

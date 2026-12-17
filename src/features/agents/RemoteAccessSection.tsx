@@ -1,7 +1,7 @@
 import { DownloadIcon, PlayIcon, PlusIcon, RotateCcwIcon, SquareIcon } from "lucide-react"
 import { useState } from "react"
 
-import type { RemoteClient, RemoteTunnelMode, RemoteTunnelState } from "@/bindings"
+import type { RemoteClient, RemoteRunningMode, RemoteTunnelMode, RemoteTunnelState } from "@/bindings"
 import { CopyValue, FoldRow, ListGroup, PrefRow } from "@/components/app/SettingsList"
 import { StatusDot, type DotTone } from "@/components/app/StatusDot"
 import {
@@ -19,12 +19,16 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toast } from "@/components/ui/toast"
 import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
 import { formatRelative } from "@/lib/format"
 import { useRemoteStore } from "@/stores/remote"
+import { HubAccessSection } from "./HubAccessSection"
 import { NewRemoteClientDialog, RemoteClientGrantsDialog } from "./RemoteClientDialogs"
+
+const RUNNING_MODES: RemoteRunningMode[] = ["local-tunnel", "self-hosted-hub"]
 
 function tunnelTone(state: RemoteTunnelState): DotTone {
   if (state === "running") return "ok"
@@ -58,6 +62,14 @@ export function RemoteAccessSection() {
       .getState()
       .updateConfig({ expectedRevision: config.revision, enabled })
       .then(() => toast.add({ title: enabled ? copy.remote.enabledToast : copy.remote.disabledToast }))
+      .catch(toastError)
+  }
+
+  const changeRunningMode = (runningMode: RemoteRunningMode) => {
+    if (runningMode === config.runningMode) return
+    void useRemoteStore
+      .getState()
+      .updateConfig({ expectedRevision: config.revision, runningMode })
       .catch(toastError)
   }
 
@@ -203,6 +215,32 @@ export function RemoteAccessSection() {
 
         {config.enabled && (
           <>
+            <PrefRow
+              label={copy.remote.runningModeTitle}
+              hint={copy.remote.runningModeHint[config.runningMode]}
+            >
+              <ToggleGroup
+                aria-label={copy.remote.runningModeTitle}
+                variant="outline"
+                size="sm"
+                spacing={0}
+                value={[config.runningMode]}
+                onValueChange={(vals) => {
+                  if (vals[0]) changeRunningMode(vals[0] as RemoteRunningMode)
+                }}
+              >
+                {RUNNING_MODES.map((m) => (
+                  <ToggleGroupItem key={m} value={m} disabled={busy} className="px-2.5">
+                    {copy.remote.runningMode[m]}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            </PrefRow>
+
+            {config.runningMode === "self-hosted-hub" ? (
+              <HubAccessSection />
+            ) : (
+              <>
             <PrefRow
               label={copy.remote.tunnelModeTitle}
               hint={
@@ -357,6 +395,8 @@ export function RemoteAccessSection() {
                 />
               </PrefRow>
             </FoldRow>
+              </>
+            )}
 
             <PrefRow label={copy.remote.clientsTitle} hint={copy.remote.clientsHint}>
               <Button type="button" size="xs" onClick={() => setNewClientOpen(true)}>
@@ -394,12 +434,18 @@ export function RemoteAccessSection() {
                 return (
                   <PrefRow
                     key={client.id}
+                    warn={client.hubSyncState === "pending-sync"}
                     label={
                       <span className="flex flex-wrap items-baseline gap-x-1.5">
                         <span className={client.revoked ? "text-muted-foreground line-through" : undefined}>
                           {client.name}
                         </span>
                         <span className="text-xs font-normal text-muted-foreground">· {meta}</span>
+                        {client.hubSyncState === "pending-sync" && (
+                          <span className="text-xs font-normal text-warning">
+                            · {copy.remote.clientRevokePendingSync}
+                          </span>
+                        )}
                       </span>
                     }
                     hint={
@@ -409,7 +455,17 @@ export function RemoteAccessSection() {
                     }
                   >
                     {client.revoked ? (
-                      <span className="text-xs text-muted-foreground">{copy.remote.clientRevoked}</span>
+                      <span
+                        className={
+                          client.hubSyncState === "pending-sync"
+                            ? "text-xs text-warning"
+                            : "text-xs text-muted-foreground"
+                        }
+                      >
+                        {client.hubSyncState === "pending-sync"
+                          ? copy.remote.clientRevokePendingSync
+                          : copy.remote.clientRevoked}
+                      </span>
                     ) : (
                       <>
                         <Button

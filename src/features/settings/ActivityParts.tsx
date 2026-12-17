@@ -12,6 +12,7 @@ import {
   PlugIcon,
   RadarIcon,
   RadioIcon,
+  ServerIcon,
   ShieldIcon,
   SquareTerminalIcon,
   TerminalIcon,
@@ -52,6 +53,7 @@ const KIND_ICON: Record<ActivityKind, LucideIcon> = {
   task: ListChecksIcon,
   remote: RadioIcon,
   executor: CpuIcon,
+  hub: ServerIcon,
   update: CircleArrowUpIcon,
 }
 

@@ -71,6 +71,7 @@ impl Backend {
 
     pub fn stop_execution(&self) {
         self.stop_delegation_watcher();
+        self.stop_hub_on_exit();
         self.stop_remote_on_exit();
         let Ok(_edit) = self.mutation.lock() else { return };
         let Ok(mut service) = self.execution() else { return };

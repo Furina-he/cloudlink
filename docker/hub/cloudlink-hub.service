@@ -1,0 +1,21 @@
+[Unit]
+Description=CloudLink Self-Hosted Hub (MCP, OAuth 2.1, Offline SSH & Cloud APIs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudlink
+Group=cloudlink
+EnvironmentFile=/etc/cloudlink-hub/hub.env
+ExecStart=/usr/local/bin/cloudlink-hub
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/cloudlink-hub
+
+[Install]
+WantedBy=multi-user.target

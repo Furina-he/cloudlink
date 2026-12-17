@@ -8,8 +8,10 @@ import type {
   GlobalExecutionConfig,
   IpcError,
   ProjectExecutionPreference,
+  RegisterRemoteExecutorRequest,
   SetExecutorEnabledRequest,
   UpdateExecutionConfigRequest,
+  VerifyRemoteExecutorRequest,
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import type { LoadStatus } from "./assets"
@@ -64,6 +66,9 @@ interface DelegationState {
   detect: () => Promise<ExecutionOverview>
   updateConfig: (req: UpdateExecutionConfigRequest) => Promise<ExecutionOverview>
   setExecutorEnabled: (req: SetExecutorEnabledRequest) => Promise<Executor>
+  registerRemoteExecutor: (req: RegisterRemoteExecutorRequest) => Promise<ExecutionOverview>
+  verifyRemoteExecutor: (req: VerifyRemoteExecutorRequest) => Promise<ExecutionOverview>
+  removeRemoteExecutor: (executorId: string) => Promise<ExecutionOverview>
 }
 
 export const useDelegationStore = create<DelegationState>()((set, get) => ({
@@ -119,6 +124,36 @@ export const useDelegationStore = create<DelegationState>()((set, get) => ({
       const executor = await ipc.setExecutorEnabled(req)
       await get().refresh()
       return executor
+    } catch (e) {
+      throw toIpcError(e)
+    }
+  },
+
+  registerRemoteExecutor: async (req) => {
+    try {
+      const overview = await ipc.registerRemoteExecutor(req)
+      set({ overview, status: "ready", error: null })
+      return overview
+    } catch (e) {
+      throw toIpcError(e)
+    }
+  },
+
+  verifyRemoteExecutor: async (req) => {
+    try {
+      const overview = await ipc.verifyRemoteExecutor(req)
+      set({ overview, status: "ready", error: null })
+      return overview
+    } catch (e) {
+      throw toIpcError(e)
+    }
+  },
+
+  removeRemoteExecutor: async (executorId) => {
+    try {
+      const overview = await ipc.removeRemoteExecutor(executorId)
+      set({ overview, status: "ready", error: null })
+      return overview
     } catch (e) {
       throw toIpcError(e)
     }

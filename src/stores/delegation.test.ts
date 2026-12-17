@@ -14,6 +14,8 @@ function makeExecutor(overrides: Partial<Executor> = {}): Executor {
     enabled: true,
     online: true,
     available: true,
+    remote: false,
+    experimental: false,
     capabilities: {
       canStart: true,
       canQuery: true,

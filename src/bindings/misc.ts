@@ -30,6 +30,8 @@ export type ActivityKind =
   | "remote"
   /** P12c 执行端与任务委派 */
   | "executor"
+  /** P13a–b 自托管 Hub 与离机能力 */
+  | "hub"
 
 export type ActivityMessageId =
   | "test-ok"
@@ -91,6 +93,19 @@ export type ActivityMessageId =
   | "task-delegated"
   | "task-switched"
   | "task-cancel-requested"
+  | "hub-deployed"
+  | "hub-paired"
+  | "hub-connected"
+  | "hub-disconnected"
+  | "hub-synced"
+  | "hub-conflict-detected"
+  | "hub-conflict-resolved"
+  | "hub-ssh-enabled"
+  | "hub-ssh-revoked"
+  | "hub-cloud-configured"
+  | "hub-cloud-verified"
+  | "remote-executor-registered"
+  | "remote-executor-verified"
 
 export interface ActivityItem {
   id: string
@@ -248,6 +263,16 @@ export type IpcErrorId =
   | "workspace-conflict"
   | "workspace-path-blocked"
   | "preference-intent-required"
+  | "hub-not-configured"
+  | "hub-pair-failed"
+  | "hub-unreachable"
+  | "hub-deploy-failed"
+  | "hub-auth-failed"
+  | "hub-conflict"
+  | "cloud-credential-invalid"
+  | "cloud-identity-mismatch"
+  | "cloud-adapter-unsupported"
+  | "remote-executor-unverified"
   | "internal"
 
 export interface Detail<I> {

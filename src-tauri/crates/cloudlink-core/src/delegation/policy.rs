@@ -620,6 +620,10 @@ mod tests {
             enabled: true,
             online,
             available: true,
+            remote: false,
+            experimental: false,
+            endpoint_url: None,
+            ssh_asset_id: None,
             capabilities: ExecutorCapabilities {
                 can_start: true,
                 can_query: true,

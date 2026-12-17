@@ -137,6 +137,8 @@ pub enum ExecutorUnavailableReason {
     ScopeNotEnforceable,
     Disabled,
     DeviceOffline,
+    ExperimentalUnverified,
+    RemoteUnreachable,
 }
 
 /// 经探测与分项能力验证的执行端（首批评估 Codex 与 Claude Code，PRD P12c）
@@ -162,6 +164,18 @@ pub struct Executor {
     pub online: bool,
     #[serde(default)]
     pub available: bool,
+    /// P13b：true 表示按设备单独登记的远程执行端（须额外验证，Hub 在线不等于执行端可用）
+    #[serde(default)]
+    pub remote: bool,
+    /// P13c：true 表示实验性外部编排接口（如 Orca），未通过当前版本核验前保持不可用
+    #[serde(default)]
+    pub experimental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ssh_asset_id: Option<String>,
     #[serde(default)]
     pub capabilities: ExecutorCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]

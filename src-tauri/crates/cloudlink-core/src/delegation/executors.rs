@@ -29,9 +29,246 @@ pub fn executor_id(env_id: &EnvId, agent: AgentBrand) -> String {
     let agent_slug = match agent {
         AgentBrand::Codex => "codex",
         AgentBrand::ClaudeCode => "claude_code",
+        AgentBrand::Orca => "orca",
         _ => "other",
     };
     format!("exec_{env_slug}_{agent_slug}")
+}
+
+/// P13c：核验 Orca 实验性调度 CLI 能力（必须同时核实版本、启动/查询/取消/恢复、范围约束与产物回传，缺一即标为未验证不可用）
+pub fn evaluate_orca_experimental_cli(
+    device_id: &str,
+    device_label: &str,
+    env_id: EnvId,
+    binary_path: Option<String>,
+    version: Option<String>,
+    help_output: &str,
+    now_iso: &str,
+) -> Executor {
+    let id = executor_id(&env_id, AgentBrand::Orca);
+    let label = if env_id.is_windows() {
+        "Orca · Windows".to_string()
+    } else if let Some(distro) = env_id.wsl_distro() {
+        format!("Orca · WSL {distro}")
+    } else {
+        format!("Orca · {}", device_label)
+    };
+    let Some(bin) = binary_path else {
+        return Executor {
+            id,
+            device_id: device_id.into(),
+            device_label: device_label.into(),
+            env_id,
+            agent: AgentBrand::Orca,
+            label,
+            binary_path: None,
+            version: None,
+            enabled: false,
+            online: true,
+            available: false,
+            remote: false,
+            experimental: true,
+            endpoint_url: None,
+            ssh_asset_id: None,
+            capabilities: ExecutorCapabilities::default(),
+            unavailable_reason: Some(ExecutorUnavailableReason::BinaryMissing),
+            verified_at: Some(now_iso.into()),
+            evidence: Some("Orca CLI not detected; external orchestration remains experimental".into()),
+        };
+    };
+
+    let lower = help_output.to_ascii_lowercase();
+    let can_start = version.is_some()
+        && (lower.contains("orchestrate") || lower.contains("task run") || lower.contains("dispatch"));
+    let can_query = can_start && (lower.contains("status") || lower.contains("inspect"));
+    let can_cancel = can_start && (lower.contains("cancel") || lower.contains("stop"));
+    let can_resume = can_start && lower.contains("resume");
+    let enforces_scope = lower.contains("--workspace")
+        || lower.contains("--cwd")
+        || lower.contains("--scope")
+        || lower.contains("--allowed-tools");
+    let returns_diff = can_start && (lower.contains("--diff") || lower.contains("--artifacts") || lower.contains("--json"));
+    let supports_summary_only = can_start && (lower.contains("--summary") || lower.contains("--json"));
+
+    // P13c 严格闸门：所有受控调度必需项均通过核验后才允许开放委派
+    let available = can_start && can_query && can_cancel && enforces_scope;
+    Executor {
+        id,
+        device_id: device_id.into(),
+        device_label: device_label.into(),
+        env_id,
+        agent: AgentBrand::Orca,
+        label,
+        binary_path: Some(bin),
+        version: version.clone(),
+        enabled: false,
+        online: true,
+        available,
+        remote: false,
+        experimental: true,
+        endpoint_url: None,
+        ssh_asset_id: None,
+        capabilities: ExecutorCapabilities {
+            can_start,
+            can_query,
+            can_cancel,
+            can_resume,
+            enforces_scope,
+            returns_diff,
+            supports_summary_only,
+        },
+        unavailable_reason: (!available).then_some(if !can_start || !can_query || !can_cancel {
+            ExecutorUnavailableReason::ExperimentalUnverified
+        } else {
+            ExecutorUnavailableReason::ScopeNotEnforceable
+        }),
+        verified_at: Some(now_iso.into()),
+        evidence: Some(if available {
+            format!(
+                "Verified Orca experimental orchestration {} (start/status/cancel/scope flags confirmed)",
+                version.as_deref().unwrap_or("unknown")
+            )
+        } else {
+            format!(
+                "Detected Orca {} but experimental orchestration flags (start/status/cancel/scope) were not fully verified",
+                version.as_deref().unwrap_or("unknown")
+            )
+        }),
+    }
+}
+
+/// P13b：登记一个远程执行端（初始必为 `available=false, online=false, enabled=false`，须独立核验后才可启用）
+pub fn build_remote_executor(
+    req: &crate::model::hub::RegisterRemoteExecutorRequest,
+    now_iso: &str,
+) -> Executor {
+    let dev_slug: String = req
+        .device_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .take(24)
+        .collect();
+    let agent_slug = match req.agent {
+        AgentBrand::Codex => "codex",
+        AgentBrand::ClaudeCode => "claude_code",
+        AgentBrand::Orca => "orca",
+        _ => "agent",
+    };
+    let id = format!("exec_remote_{dev_slug}_{agent_slug}_{}", crate::new_id("x").chars().take(10).collect::<String>());
+    Executor {
+        id,
+        device_id: req.device_id.trim().to_string(),
+        device_label: req.device_label.trim().to_string(),
+        env_id: req.env_id.clone(),
+        agent: req.agent,
+        label: req.label.trim().to_string(),
+        binary_path: req.binary_path.clone(),
+        version: None,
+        enabled: false,
+        online: false,
+        available: false,
+        remote: true,
+        experimental: req.experimental || req.agent == AgentBrand::Orca,
+        endpoint_url: req.endpoint_url.clone(),
+        ssh_asset_id: req.ssh_asset_id.clone(),
+        capabilities: ExecutorCapabilities::default(),
+        unavailable_reason: Some(if req.experimental || req.agent == AgentBrand::Orca {
+            ExecutorUnavailableReason::ExperimentalUnverified
+        } else {
+            ExecutorUnavailableReason::RemoteUnreachable
+        }),
+        verified_at: Some(now_iso.into()),
+        evidence: Some("Registered remote executor; independent capability verification required before enabling".into()),
+    }
+}
+
+/// P13b/c：应用远程执行端独立探测结果（Hub 在线仅说明接入可达，不代表执行端可用）
+pub fn apply_remote_executor_verification(
+    mut ex: Executor,
+    reachable: bool,
+    version: Option<String>,
+    help_output: &str,
+    now_iso: &str,
+) -> Executor {
+    ex.verified_at = Some(now_iso.into());
+    if !reachable {
+        ex.online = false;
+        ex.available = false;
+        ex.enabled = false;
+        ex.capabilities = ExecutorCapabilities::default();
+        ex.unavailable_reason = Some(ExecutorUnavailableReason::RemoteUnreachable);
+        ex.evidence = Some("Remote executor endpoint or SSH host was unreachable during verification".into());
+        return ex;
+    }
+    ex.online = true;
+    ex.version = version.clone();
+
+    if ex.agent == AgentBrand::Orca || ex.experimental {
+        let evaluated = evaluate_orca_experimental_cli(
+            &ex.device_id,
+            &ex.device_label,
+            ex.env_id.clone(),
+            ex.binary_path.clone().or_else(|| Some("orca".into())),
+            version,
+            help_output,
+            now_iso,
+        );
+        ex.available = evaluated.available;
+        ex.capabilities = evaluated.capabilities;
+        ex.unavailable_reason = evaluated.unavailable_reason;
+        ex.evidence = evaluated.evidence;
+        if !ex.available {
+            ex.enabled = false;
+        }
+        return ex;
+    }
+
+    let lower = help_output.to_ascii_lowercase();
+    let (can_start, enforces_scope) = match ex.agent {
+        AgentBrand::Codex => (
+            version.is_some() && !lower.trim().is_empty(),
+            lower.contains("--cd") || lower.contains("-c") || lower.contains("--sandbox"),
+        ),
+        AgentBrand::ClaudeCode => (
+            version.is_some() && (lower.contains("--print") || lower.contains("-p")),
+            lower.contains("--allowedtools")
+                || lower.contains("--permission-mode")
+                || lower.contains("--add-dir"),
+        ),
+        _ => (
+            version.is_some() && lower.contains("run"),
+            lower.contains("--cwd") || lower.contains("--scope"),
+        ),
+    };
+    let available = can_start && enforces_scope;
+    ex.available = available;
+    ex.capabilities = ExecutorCapabilities {
+        can_start,
+        can_query: can_start,
+        can_cancel: can_start,
+        can_resume: lower.contains("resume"),
+        enforces_scope,
+        returns_diff: can_start,
+        supports_summary_only: can_start,
+    };
+    ex.unavailable_reason = (!available).then_some(if !can_start {
+        ExecutorUnavailableReason::UnsupportedCli
+    } else {
+        ExecutorUnavailableReason::ScopeNotEnforceable
+    });
+    ex.evidence = Some(if available {
+        format!(
+            "Independently verified remote executor on {} ({})",
+            ex.device_label,
+            version.as_deref().unwrap_or("unknown")
+        )
+    } else {
+        "Remote host reachable, but required non-interactive/scope flags were not verified".into()
+    });
+    if !available {
+        ex.enabled = false;
+    }
+    ex
 }
 
 /// 真实系统探测器（仅在非隔离桌面环境检查 Windows/WSL 下的 `codex` 与 `claude` CLI 能力）
@@ -120,6 +357,10 @@ impl SystemExecutorProbe {
             enabled: false,
             online: true,
             available,
+            remote: false,
+            experimental: false,
+            endpoint_url: None,
+            ssh_asset_id: None,
             capabilities: caps,
             unavailable_reason: (!available).then_some(if !can_start {
                 ExecutorUnavailableReason::UnsupportedCli
@@ -185,6 +426,10 @@ impl SystemExecutorProbe {
             enabled: false,
             online: true,
             available,
+            remote: false,
+            experimental: false,
+            endpoint_url: None,
+            ssh_asset_id: None,
             capabilities: caps,
             unavailable_reason: (!available).then_some(if !can_start {
                 ExecutorUnavailableReason::UnsupportedCli
@@ -291,6 +536,10 @@ impl SystemExecutorProbe {
             enabled: false,
             online: true,
             available,
+            remote: false,
+            experimental: false,
+            endpoint_url: None,
+            ssh_asset_id: None,
             capabilities: ExecutorCapabilities {
                 can_start,
                 can_query: can_start,
@@ -342,6 +591,10 @@ fn unavailable_executor(
         enabled: false,
         online: true,
         available: false,
+        remote: false,
+        experimental: false,
+        endpoint_url: None,
+        ssh_asset_id: None,
         capabilities: ExecutorCapabilities::default(),
         unavailable_reason: Some(reason),
         verified_at: Some(now_iso.into()),
@@ -349,7 +602,41 @@ fn unavailable_executor(
     }
 }
 
+impl SystemExecutorProbe {
+    fn probe_orca_windows(device_id: &str, device_label: &str, now_iso: &str) -> Executor {
+        let Some(bin) = Self::find_windows_binary(&["orca.exe", "orca.cmd", "orca"]) else {
+            return evaluate_orca_experimental_cli(
+                device_id,
+                device_label,
+                EnvId::windows(),
+                None,
+                None,
+                "",
+                now_iso,
+            );
+        };
+        let bin_str = bin.to_string_lossy().into_owned();
+        let version = Self::run_capture(&bin_str, &["--version"])
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let help = Self::run_capture(&bin_str, &["orchestrate", "--help"])
+            .or_else(|| Self::run_capture(&bin_str, &["task", "--help"]))
+            .or_else(|| Self::run_capture(&bin_str, &["--help"]))
+            .unwrap_or_default();
+        evaluate_orca_experimental_cli(
+            device_id,
+            device_label,
+            EnvId::windows(),
+            Some(bin_str),
+            version,
+            &help,
+            now_iso,
+        )
+    }
+}
+
 impl ExecutorProbe for SystemExecutorProbe {
+
     fn probe_environment(
         &self,
         device_id: &str,
@@ -361,6 +648,7 @@ impl ExecutorProbe for SystemExecutorProbe {
             vec![
                 Self::probe_codex_windows(device_id, device_label, now_iso),
                 Self::probe_claude_windows(device_id, device_label, now_iso),
+                Self::probe_orca_windows(device_id, device_label, now_iso),
             ]
         } else {
             vec![
@@ -392,6 +680,10 @@ impl Default for FakeExecutorProbe {
                     enabled: false,
                     online: true,
                     available: true,
+                    remote: false,
+                    experimental: false,
+                    endpoint_url: None,
+                    ssh_asset_id: None,
                     capabilities: ExecutorCapabilities {
                         can_start: true,
                         can_query: true,
@@ -417,6 +709,10 @@ impl Default for FakeExecutorProbe {
                     enabled: false,
                     online: true,
                     available: true,
+                    remote: false,
+                    experimental: false,
+                    endpoint_url: None,
+                    ssh_asset_id: None,
                     capabilities: ExecutorCapabilities {
                         can_start: true,
                         can_query: true,
@@ -430,6 +726,15 @@ impl Default for FakeExecutorProbe {
                     verified_at: Some("2026-12-17T00:00:00Z".into()),
                     evidence: Some("Isolated fixture verified".into()),
                 },
+                evaluate_orca_experimental_cli(
+                    "local",
+                    "本机",
+                    EnvId::windows(),
+                    Some("orca.exe".into()),
+                    Some("0.4.0-exp".into()),
+                    "orca --help (mcp client only; orchestration flags unverified)",
+                    "2026-12-18T00:00:00Z",
+                ),
             ],
         }
     }
@@ -457,7 +762,7 @@ impl ExecutorProbe for FakeExecutorProbe {
     }
 }
 
-/// 合并最新探测结果并保留用户先前的启用开关（不可用的执行端自动保持未启用）
+/// 合并最新探测结果并保留用户先前的启用开关与已登记的远程执行端（不可用的执行端自动保持未启用）
 pub fn detect_and_merge_executors(
     probe: &dyn ExecutorProbe,
     device_id: &str,
@@ -473,6 +778,12 @@ pub fn detect_and_merge_executors(
                 ex.enabled = ex.available && prev.enabled;
             }
             out.push(ex);
+        }
+    }
+    // 保留所有已按设备单独登记的远程执行端（绝不因本机重新检测而清除）
+    for prev in previous {
+        if prev.remote && !out.iter().any(|e| e.id == prev.id) {
+            out.push(prev.clone());
         }
     }
     out

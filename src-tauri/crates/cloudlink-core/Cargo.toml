@@ -11,26 +11,34 @@ storage = [
     "dep:base64",
     "dep:bytes",
     "dep:dirs",
+    "dep:futures-util",
     "dep:http",
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
     "dep:log",
     "dep:minijinja",
+    "dep:pem-rfc7468",
     "dep:percent-encoding",
     "dep:regex",
     "dep:reqwest",
+    "dep:ring",
     "dep:rusqlite",
     "dep:rustls",
+    "dep:rustls-pki-types",
     "dep:serde",
     "dep:sha2",
+    "dep:ssh-key",
     "dep:subtle",
     "dep:tempfile",
     "dep:thiserror",
     "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
     "dep:ts-rs",
     "dep:ulid",
     "dep:url",
+    "dep:zeroize",
 ]
 testkit = ["storage"]
 
@@ -40,23 +48,31 @@ serde_json = { version = "1", features = ["preserve_order"] }
 base64 = { version = "0.23", optional = true }
 bytes = { version = "1", optional = true }
 dirs = { version = "7", optional = true }
+futures-util = { version = "0.3", optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["http1", "server", "tokio"], optional = true }
 log = { version = "0.4", optional = true }
 minijinja = { version = "3", features = ["serde"], optional = true }
+pem-rfc7468 = { version = "0.7", optional = true }
 percent-encoding = { version = "2", optional = true }
 regex = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
+ring = { version = "0.17", optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = { version = "0.11", optional = true }
+ssh-key = { version = "0.6", features = ["ed25519", "getrandom"], optional = true }
 subtle = { version = "2", optional = true }
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"], optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"], optional = true }
 ts-rs = { version = "12", features = ["no-serde-warnings"], optional = true }
 ulid = { version = "3", optional = true }
 url = { version = "2", optional = true }
+zeroize = { version = "1", optional = true }

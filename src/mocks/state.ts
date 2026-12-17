@@ -14,12 +14,17 @@ import type {
   Executor,
   GlobalExecutionConfig,
   HandoffRevision,
+  HubConfig,
+  HubRuntimeStatus,
+  HubSyncConflict,
   RuntimeStatus,
   Inclusion,
   IpcError,
   MemoryEntry,
   MemoryMigrationStatus,
   MemoryRevision,
+  OfflineCloudAdapterConfig,
+  OfflineServerAccess,
   Project,
   ProjectExecutionPreference,
   ProjectRemoteAccess,
@@ -62,6 +67,8 @@ export function defaultExecutors(ts = new Date().toISOString()): Executor[] {
       enabled: false,
       online: true,
       available: true,
+      remote: false,
+      experimental: false,
       capabilities: {
         canStart: true,
         canQuery: true,
@@ -86,6 +93,8 @@ export function defaultExecutors(ts = new Date().toISOString()): Executor[] {
       enabled: false,
       online: true,
       available: true,
+      remote: false,
+      experimental: false,
       capabilities: {
         canStart: true,
         canQuery: true,
@@ -108,6 +117,8 @@ export function defaultExecutors(ts = new Date().toISOString()): Executor[] {
       enabled: false,
       online: true,
       available: false,
+      remote: false,
+      experimental: false,
       capabilities: {
         canStart: false,
         canQuery: false,
@@ -120,6 +131,32 @@ export function defaultExecutors(ts = new Date().toISOString()): Executor[] {
       unavailableReason: "binary-missing",
       verifiedAt: ts,
       evidence: "codex binary not found in WSL PATH",
+    },
+    {
+      id: "exec_win_orca",
+      deviceId: "local",
+      deviceLabel: "本机",
+      envId: "windows",
+      agent: "orca",
+      label: "Orca · Windows",
+      version: "0.4.0-exp",
+      enabled: false,
+      online: true,
+      available: false,
+      remote: false,
+      experimental: true,
+      capabilities: {
+        canStart: false,
+        canQuery: false,
+        canCancel: false,
+        canResume: false,
+        enforcesScope: false,
+        returnsDiff: false,
+        supportsSummaryOnly: false,
+      },
+      unavailableReason: "experimental-unverified",
+      verifiedAt: ts,
+      evidence: "experimental orchestration flags missing",
     },
   ]
 }
@@ -169,6 +206,7 @@ export const db = {
   runtime: { state: "active", epoch: "mock-session", revision: 1, checkedAt: new Date().toISOString() } as RuntimeStatus,
   remoteConfig: {
     enabled: false,
+    runningMode: "local-tunnel",
     tunnelMode: "quick",
     namedTunnelTokenConfigured: false,
     publicPort: 0,
@@ -176,6 +214,30 @@ export const db = {
     revision: 1,
   } as RemoteConfig,
   namedTunnelToken: null as string | null,
+  hubConfig: {
+    enabled: false,
+    deployMode: "systemd-binary",
+    tlsMode: "acme",
+    pairingConfigured: false,
+    lastSyncSeq: 0,
+    revision: 1,
+  } as HubConfig,
+  hubStatus: {
+    connectionState: "disconnected",
+    syncState: "idle",
+    desktopOnlineOnHub: false,
+    hubReachable: false,
+    pendingRevocations: 0,
+    pendingSyncItems: 0,
+    unresolvedConflicts: 0,
+    reconnectAttempt: 0,
+    checkedAt: new Date().toISOString(),
+  } as HubRuntimeStatus,
+  hubPairingSecret: null as string | null,
+  hubCloudSecrets: new Map<string, { apiToken?: string; ociPrivateKeyPem?: string }>(),
+  offlineServers: [] as OfflineServerAccess[],
+  offlineClouds: [] as OfflineCloudAdapterConfig[],
+  hubConflicts: [] as HubSyncConflict[],
   remoteStatus: {
     running: false,
     tunnelState: "stopped",
@@ -258,7 +320,7 @@ if (scenario === "delivery-failed") {
   d.status = "broken"
   d.statusDetail = { id: "path-unavailable" }
 }
-if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12") {
+if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13") {
   const cf = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")
   if (cf) {
     cf.cli.scope.push(
@@ -274,7 +336,7 @@ if (scenario === "website" || scenario === "projects" || scenario === "p11c" || 
     )
   }
 }
-if (scenario === "projects" || scenario === "p11c" || scenario === "p12") {
+if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13") {
   const ts = fx.ago(2 * fx.HOUR)
   db.projects = [
     {
@@ -419,7 +481,7 @@ if (scenario === "projects" || scenario === "p11c" || scenario === "p12") {
     },
   ]
 }
-if (scenario === "p11c" || scenario === "projects" || scenario === "p12") {
+if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scenario === "p13") {
   const t1 = fx.ago(12 * 60 * 1000)
   const t0 = fx.ago(50 * 60 * 1000)
   const d1 = t1.slice(0, 10)
@@ -596,9 +658,10 @@ if (scenario === "p11c" || scenario === "projects" || scenario === "p12") {
         commitPush: { status: "not-started", summary: "待线上核实后提交推送" },
         deploy: { status: "unknown", summary: "上次发布超时，结果待核实" },
         onlineVerify: { status: "not-started", summary: "等待先核实部署结果" },
+        userGoal: { status: "not-started", summary: "等待线上验证通过后确认用户目标达成" },
       },
       workspaceDiffs:
-        scenario === "p12"
+        scenario === "p12" || scenario === "p13"
           ? [
               {
                 id: "diff_worker_1",
@@ -684,10 +747,11 @@ if (scenario === "p11c" || scenario === "projects" || scenario === "p12") {
     ],
   }
 }
-if (scenario === "p12") {
+if (scenario === "p12" || scenario === "p13") {
   const ts = fx.ago(5 * 60 * 1000)
   db.remoteConfig = {
     enabled: true,
+    runningMode: scenario === "p13" ? "self-hosted-hub" : "local-tunnel",
     tunnelMode: "quick",
     namedTunnelTokenConfigured: false,
     publicPort: 0,
@@ -872,6 +936,139 @@ if (scenario === "p12") {
     workspaceId: "ws_website",
     diff: "--- a/worker/index.js\n+++ b/worker/index.js\n@@ -42,3 +42,3 @@\n-const asset = assets.find((a) => a.name.endsWith('.exe'))\n+const asset = assets.find((a) => a.name.endsWith('x64-setup.exe'))\n",
     returnScope: "full",
+  })
+}
+if (scenario === "p13") {
+  const ts = fx.ago(3 * 60 * 1000)
+  db.assets.push({
+    id: "ast_oracle",
+    type: "cli",
+    cliProvider: "oracle",
+    handle: "oracle",
+    account: "tenancy-demo",
+    name: "Oracle Cloud",
+    summary: "OCI compute instances in ap-singapore-1",
+    cli: {
+      binary: "oci",
+      envStates: {
+        windows: { installed: false, authenticated: false, expired: false, checkedAt: ts },
+        [fx.WSL]: {
+          installed: true,
+          authenticated: true,
+          expired: false,
+          version: "3.50.0",
+          path: "/home/me/bin/oci",
+          account: "tenancy-demo",
+          checkedAt: ts,
+        },
+      },
+      scope: [
+        { id: "ocid1.instance.oc1.ap-singapore-1.demo1", kind: "instance", name: "instance-sg-edge", selected: true },
+      ],
+    },
+    agent: { agents: ["claude-code"], mode: "confirm-changes" },
+    guardrails: { rules: [] },
+    notes: "",
+    createdAt: fx.ago(fx.DAY),
+    updatedAt: ts,
+  })
+  db.hubPairingSecret = "hubsec_demo_p13_secret_0123456789"
+  db.hubConfig = {
+    enabled: true,
+    hubId: "hub_demo_p13",
+    hubUrl: "https://hub.example.test",
+    deployedAssetId: "ast_hk_edge",
+    deployMode: "systemd-binary",
+    tlsMode: "acme",
+    pairingConfigured: true,
+    hubSshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHubKeyP13 cloudlink-hub-hub_demo_p13",
+    hubSshFingerprint: "SHA256:cloudlinkHubDemoP13Fingerprint",
+    lastSyncedAt: ts,
+    lastSyncSeq: 4,
+    revision: 2,
+  }
+  db.hubStatus = {
+    connectionState: "connected",
+    syncState: "conflict",
+    desktopOnlineOnHub: true,
+    hubVersion: "0.9.0",
+    hubReachable: true,
+    pendingRevocations: 0,
+    pendingSyncItems: 0,
+    unresolvedConflicts: 1,
+    reconnectAttempt: 0,
+    lastSyncedAt: ts,
+    checkedAt: ts,
+  }
+  db.offlineServers = [
+    {
+      assetId: "ast_hk_edge",
+      enabled: true,
+      keyInstalled: true,
+      keyFingerprint: "SHA256:cloudlinkHubDemoP13Fingerprint",
+      verifiedAt: ts,
+      syncState: "synced",
+      revision: 1,
+    },
+  ]
+  db.hubCloudSecrets.set("ast_cloudflare", { apiToken: "cf_mock_verified_token" })
+  db.offlineClouds = [
+    {
+      assetId: "ast_cloudflare",
+      provider: "cloudflare",
+      enabled: true,
+      authKind: "bearer-token",
+      credentialConfigured: true,
+      verifiedIdentity: "blessc.com",
+      verifiedOperations: ["zones:list", "dns:list", "workers:list"],
+      status: "verified",
+      verifiedAt: ts,
+      syncState: "synced",
+      revision: 1,
+    },
+  ]
+  db.hubConflicts = [
+    {
+      id: "hconf_demo_1",
+      entityKind: "memory",
+      entityId: "mem_hk_deploy",
+      title: "API 容器部署目录与重载顺序",
+      localRevision: 2,
+      remoteRevision: 2,
+      localSummary: "本机更新：重载前先运行 nginx -t 并检查 1Panel 面板日志",
+      remoteSummary: "Hub 离线更新：确认 compose 文件位于 /opt/1panel/docker/compose/api",
+      localUpdatedAt: ts,
+      remoteUpdatedAt: ts,
+      detectedAt: ts,
+      resolved: false,
+    },
+  ]
+  db.executors.push({
+    id: "exec_remote_hk_codex",
+    deviceId: "dev_hk_build",
+    deviceLabel: "香港边缘节点",
+    envId: "linux",
+    agent: "codex",
+    label: "Codex · 香港边缘节点",
+    binaryPath: "/usr/local/bin/codex",
+    version: "codex-cli 0.34.0",
+    enabled: true,
+    online: true,
+    available: true,
+    remote: true,
+    experimental: false,
+    sshAssetId: "ast_hk_edge",
+    capabilities: {
+      canStart: true,
+      canQuery: true,
+      canCancel: true,
+      canResume: true,
+      enforcesScope: true,
+      returnsDiff: true,
+      supportsSummaryOnly: true,
+    },
+    verifiedAt: ts,
+    evidence: "remote ssh codex exec --help verified",
   })
 }
 export const LATENCY = scenario === "slow" ? 1500 : 120

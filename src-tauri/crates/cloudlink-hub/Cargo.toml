@@ -1,0 +1,24 @@
+[package]
+name = "cloudlink-hub"
+version = "0.9.0"
+description = "CloudLink self-hosted headless Hub (MCP, OAuth 2.1, mutual-auth desktop uplink, offline SSH & cloud REST adapters)"
+license = "MIT"
+edition = "2024"
+rust-version = "1.90"
+
+[dependencies]
+cloudlink-core = { path = "../cloudlink-core" }
+guard-rules = { path = "../guard-rules" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "signal"] }
+
+[dev-dependencies]
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rsa = { version = "0.9", features = ["pem"] }
+serde_json = "1"
+tempfile = "3"

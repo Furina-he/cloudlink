@@ -1,0 +1,74 @@
+# P13a: Build Linux x86_64 & arm64 cloudlink-hub single binaries and verify Docker image build
+name: Hub Artifacts
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main, "feat/**"]
+    paths:
+      - "src-tauri/crates/cloudlink-hub/**"
+      - "src-tauri/crates/cloudlink-core/src/hub/**"
+      - "docker/hub/**"
+      - ".github/workflows/hub-artifacts.yml"
+  pull_request:
+    paths:
+      - "src-tauri/crates/cloudlink-hub/**"
+      - "src-tauri/crates/cloudlink-core/src/hub/**"
+      - "docker/hub/**"
+      - ".github/workflows/hub-artifacts.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Build cloudlink-hub (${{ matrix.target }})
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-hub --target ${{ matrix.target }}
+      - name: Run cloudlink-hub tests (${{ matrix.target }})
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-hub --target ${{ matrix.target }} -- --test-threads=1
+      - name: Package single binary
+        run: |
+          mkdir -p dist-hub
+          cp "src-tauri/target/${{ matrix.target }}/release/cloudlink-hub" "dist-hub/cloudlink-hub-linux-${{ matrix.arch }}"
+          sha256sum "dist-hub/cloudlink-hub-linux-${{ matrix.arch }}" > "dist-hub/cloudlink-hub-linux-${{ matrix.arch }}.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cloudlink-hub-linux-${{ matrix.arch }}
+          path: dist-hub/*
+
+  docker:
+    name: Docker image (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build Hub Docker image
+        run: docker build -f docker/hub/Dockerfile -t cloudlink-hub:ci .
+      - name: Smoke test binary in container
+        run: docker run --rm cloudlink-hub:ci --version

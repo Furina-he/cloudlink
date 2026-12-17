@@ -159,6 +159,15 @@ impl ProcessDelegationDriver {
                         wsl.args(["--permission-mode", "plan"]);
                     }
                 }
+                AgentBrand::Orca => {
+                    wsl.args(["orchestrate", "run", "--json"]);
+                    if req.read_only_phase {
+                        wsl.arg("--read-only");
+                    }
+                    if let Some(ws) = &wsl_ws {
+                        wsl.args(["--workspace", ws]);
+                    }
+                }
                 _ => return Err(AppError::ipc(IpcErrorId::ExecutorUnavailable)),
             }
             wsl
@@ -182,6 +191,16 @@ impl ProcessDelegationDriver {
                         win.args(["--permission-mode", "plan"]);
                     }
                     if let Some(ws) = &req.workspace_path {
+                        win.current_dir(Path::new(ws));
+                    }
+                }
+                AgentBrand::Orca => {
+                    win.args(["orchestrate", "run", "--json"]);
+                    if req.read_only_phase {
+                        win.arg("--read-only");
+                    }
+                    if let Some(ws) = &req.workspace_path {
+                        win.args(["--workspace", ws]);
                         win.current_dir(Path::new(ws));
                     }
                 }
@@ -2080,6 +2099,7 @@ pub fn sanitize_task_for_return_scope(task: &Task, scope: RemoteReturnScope) -> 
         commit_push: sanitize_step(&out.delivery.commit_push),
         deploy: sanitize_step(&out.delivery.deploy),
         online_verify: sanitize_step(&out.delivery.online_verify),
+        user_goal: sanitize_step(&out.delivery.user_goal),
     };
     out
 }

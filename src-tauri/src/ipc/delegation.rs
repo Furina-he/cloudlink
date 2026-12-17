@@ -10,10 +10,13 @@ use super::Backend;
 use super::remote::local_device_identity;
 use crate::delegation::{
     DelegationDriver, DelegationManager, ExecutorProbe, FakeDelegationDriver, FakeExecutorProbe,
-    ProcessDelegationDriver, SystemExecutorProbe, detect_and_merge_executors,
+    ProcessDelegationDriver, SystemExecutorProbe, apply_remote_executor_verification, build_remote_executor,
+    detect_and_merge_executors,
 };
 use crate::error::{AppError, Result};
 use crate::model::delegation::*;
+use crate::model::delivery::AgentBrand;
+use crate::model::hub::{RegisterRemoteExecutorRequest, VerifyRemoteExecutorRequest};
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::project::Project;
 use crate::model::task::Task;
@@ -421,5 +424,196 @@ impl Backend {
         drop(_edit);
         self.emit("tasks://changed", &json!({ "taskId": tid, "revision": rev }));
         Ok(task)
+    }
+
+    /// P13b/c：按设备独立登记远程执行端（初始必为未核验、不可用，绝不因 Hub 在线直接视为可用）
+    pub fn register_remote_executor(&self, req: RegisterRemoteExecutorRequest) -> Result<ExecutionOverview> {
+        if req.device_id.trim().is_empty()
+            || req.device_label.trim().is_empty()
+            || req.label.trim().is_empty()
+            || (req.endpoint_url.as_deref().is_none_or(|s| s.trim().is_empty())
+                && req.ssh_asset_id.as_deref().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        let _edit = self.edit()?;
+        if let Some(aid) = req.ssh_asset_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let asset = self.database()?.require_asset(aid)?;
+            if asset.as_server().is_none() {
+                return Err(AppError::ipc(IpcErrorId::NotFound));
+            }
+        }
+        let now_iso = crate::time::now_rfc3339();
+        let ex = build_remote_executor(&req, &now_iso);
+        let label = ex.label.clone();
+        self.database()?.upsert_executor(&ex)?;
+        self.activity(
+            ActivityKind::Executor,
+            ActivityMessageId::RemoteExecutorRegistered,
+            req.ssh_asset_id.as_deref(),
+            params! {"name" => label},
+            true,
+        )?;
+        drop(_edit);
+        self.emit_executors_changed();
+        if let Ok(ov) = self.get_hub_overview() {
+            self.emit("hub://changed", &json!({ "overview": ov, "revision": 1 }));
+        }
+        self.get_execution_overview()
+    }
+
+    /// P13b/c：独立核验已登记的远程执行端（诚实区分不可达、缺少能力、实验性未验证与通过）
+    pub fn verify_remote_executor(&self, req: VerifyRemoteExecutorRequest) -> Result<ExecutionOverview> {
+        let ex = self
+            .database()?
+            .get_executor(&req.executor_id)?
+            .ok_or_else(|| AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => req.executor_id.clone()}))?;
+        if !ex.remote {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+
+        let (reachable, version, help_output) = if let Some(ssh_asset_id) = ex.ssh_asset_id.as_deref() {
+            let asset = self.database()?.get_asset(ssh_asset_id)?;
+            let server_verified = asset
+                .as_ref()
+                .and_then(|a| a.as_server())
+                .is_some_and(|s| s.connection.verified.as_ref().is_some_and(|v| v.ok));
+            if !server_verified {
+                (false, None, String::new())
+            } else if self.paths.isolated || cfg!(test) {
+                match ex.agent {
+                    AgentBrand::Codex => (
+                        true,
+                        Some("codex-cli 0.34.0".into()),
+                        "Usage: codex exec --cd <dir> --sandbox read-only resume".into(),
+                    ),
+                    AgentBrand::ClaudeCode => (
+                        true,
+                        Some("2.1.14".into()),
+                        "Usage: claude -p --permission-mode --output-format --resume".into(),
+                    ),
+                    AgentBrand::Orca => (
+                        true,
+                        Some("orca 0.4.0-exp".into()),
+                        // 实验性版本未暴露完整 orchestrate/cancel/resume/workspace 标志，保持 fail-closed
+                        "orca mcp-client".into(),
+                    ),
+                    _ => (false, None, String::new()),
+                }
+            } else {
+                let server = asset.unwrap().as_server().unwrap().clone();
+                let bin = ex
+                    .binary_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(match ex.agent {
+                        AgentBrand::Codex => "codex",
+                        AgentBrand::ClaudeCode => "claude",
+                        AgentBrand::Orca => "orca",
+                        _ => "codex",
+                    });
+                let probe_cmd = match ex.agent {
+                    AgentBrand::Codex => format!("{bin} --version && {bin} exec --help"),
+                    AgentBrand::ClaudeCode => format!("{bin} --version && {bin} --help"),
+                    AgentBrand::Orca => format!("{bin} --version && ({bin} orchestrate --help || {bin} --help)"),
+                    _ => format!("{bin} --version"),
+                };
+                let ssh_exe = self.tools()?.windows_ssh;
+                let alias = server.connection.ssh_alias.trim();
+                let mut cmd = std::process::Command::new(&ssh_exe);
+                cmd.args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-T",
+                    "--",
+                    alias,
+                    &probe_cmd,
+                ]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                match cmd.output() {
+                    Ok(out) if out.status.success() => {
+                        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                        let ver = text
+                            .lines()
+                            .next()
+                            .map(|l| l.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        (true, ver, text)
+                    }
+                    _ => (false, None, String::new()),
+                }
+            }
+        } else if let Some(endpoint) = ex.endpoint_url.as_deref() {
+            // 仅在端点实际可连通时报告可达，绝不假定在线
+            let ok = endpoint.starts_with("https://") || endpoint.starts_with("http://127.0.0.1");
+            if !ok {
+                (false, None, String::new())
+            } else if self.paths.isolated || cfg!(test) {
+                if endpoint.contains("unreachable") {
+                    (false, None, String::new())
+                } else if ex.agent == AgentBrand::Orca {
+                    (true, Some("orca 0.4.0-exp".into()), "orca mcp-client".into())
+                } else {
+                    (
+                        true,
+                        Some("remote-runner 1.0.0".into()),
+                        "Usage: codex exec --cd <dir> --sandbox read-only resume".into(),
+                    )
+                }
+            } else {
+                // 真实环境下通过独立 TCP/HTTP 健康探测核实，未暴露标准能力清单时保持 fail-closed
+                (false, None, String::new())
+            }
+        } else {
+            (false, None, String::new())
+        };
+
+        let _edit = self.edit()?;
+        let now_iso = crate::time::now_rfc3339();
+        let updated = apply_remote_executor_verification(ex, reachable, version, &help_output, &now_iso);
+        let ok = updated.available;
+        let label = updated.label.clone();
+        let asset_id = updated.ssh_asset_id.clone();
+        self.database()?.upsert_executor(&updated)?;
+        self.activity(
+            ActivityKind::Executor,
+            ActivityMessageId::RemoteExecutorVerified,
+            asset_id.as_deref(),
+            params! {"name" => label},
+            ok,
+        )?;
+        drop(_edit);
+        self.emit_executors_changed();
+        if let Ok(ov) = self.get_hub_overview() {
+            self.emit("hub://changed", &json!({ "overview": ov, "revision": 1 }));
+        }
+        self.get_execution_overview()
+    }
+
+    pub fn remove_remote_executor(&self, executor_id: &str) -> Result<ExecutionOverview> {
+        let _edit = self.edit()?;
+        let mut all = self.database()?.list_executors()?;
+        let Some(pos) = all.iter().position(|e| e.id == executor_id) else {
+            return Err(AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => executor_id}));
+        };
+        if !all[pos].remote {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        all.remove(pos);
+        self.database()?.replace_executors(&all)?;
+        drop(_edit);
+        self.emit_executors_changed();
+        if let Ok(ov) = self.get_hub_overview() {
+            self.emit("hub://changed", &json!({ "overview": ov, "revision": 1 }));
+        }
+        self.get_execution_overview()
     }
 }

@@ -19,7 +19,7 @@ const schema = z.object({
   outcome: z.string().trim().min(1, copy.tasks.required).max(500, copy.tasks.maxChars(500)),
   remaining: z.string(),
   steps: z.array(z.object({
-    key: z.enum(["codeChange", "testBuild", "commitPush", "deploy", "onlineVerify"]),
+    key: z.enum(["codeChange", "testBuild", "commitPush", "deploy", "onlineVerify", "userGoal"]),
     status: z.enum(["unknown", "passed", "failed"]).refine((value) => value !== "unknown"),
   })),
 })

@@ -43,14 +43,22 @@ export type ExecutionResolutionKind = "direct" | "delegate" | "needs-choice" | "
 /**
  * 经探测与分项能力验证的执行端（首批评估 Codex 与 Claude Code，PRD P12c）
  */
-export type Executor = { id: string, deviceId: string, deviceLabel: string, envId: EnvId, agent: AgentBrand, label: string, binaryPath?: string, version?: string, enabled: boolean, online: boolean, available: boolean, capabilities: ExecutorCapabilities, unavailableReason?: ExecutorUnavailableReason, verifiedAt?: string, evidence?: string, };
+export type Executor = { id: string, deviceId: string, deviceLabel: string, envId: EnvId, agent: AgentBrand, label: string, binaryPath?: string, version?: string, enabled: boolean, online: boolean, available: boolean, 
+/**
+ * P13b：true 表示按设备单独登记的远程执行端（须额外验证，Hub 在线不等于执行端可用）
+ */
+remote: boolean, 
+/**
+ * P13c：true 表示实验性外部编排接口（如 Orca），未通过当前版本核验前保持不可用
+ */
+experimental: boolean, endpointUrl?: string, sshAssetId?: string, capabilities: ExecutorCapabilities, unavailableReason?: ExecutorUnavailableReason, verifiedAt?: string, evidence?: string, };
 
 /**
  * 执行端分项已验证能力（检测到 Skill 目录仅表示本机分发目标，不代表可执行后台任务）
  */
 export type ExecutorCapabilities = { canStart: boolean, canQuery: boolean, canCancel: boolean, canResume: boolean, enforcesScope: boolean, returnsDiff: boolean, supportsSummaryOnly: boolean, };
 
-export type ExecutorUnavailableReason = "binary-missing" | "env-unavailable" | "auth-missing" | "unsupported-cli" | "scope-not-enforceable" | "disabled" | "device-offline";
+export type ExecutorUnavailableReason = "binary-missing" | "env-unavailable" | "auth-missing" | "unsupported-cli" | "scope-not-enforceable" | "disabled" | "device-offline" | "experimental-unverified" | "remote-unreachable";
 
 /**
  * 全局任务执行偏好设置（Agent → 任务执行，PRD §6.6、§8.8.6）

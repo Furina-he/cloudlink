@@ -22,6 +22,7 @@ const EMPTY_DELIVERY: TaskDeliveryChecks = {
   commitPush: { status: "not-started" },
   deploy: { status: "not-started" },
   onlineVerify: { status: "not-started" },
+  userGoal: { status: "not-started" },
 }
 
 function checkText(text?: string) {

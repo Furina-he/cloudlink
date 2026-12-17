@@ -23,6 +23,7 @@ import { useConnectionStore } from "@/stores/connection"
 import { useDelegationStore } from "@/stores/delegation"
 import { useDeliveryStore } from "@/stores/deliveries"
 import { useGuardStore } from "@/stores/guard"
+import { useHubStore } from "@/stores/hub"
 import { useMemoryStore } from "@/stores/memory"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
@@ -80,6 +81,9 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
     }),
     listen<{ revision: number }>("remote://changed", ({ payload }) => {
       if (newer("remote", payload.revision)) void useRemoteStore.getState().refresh()
+    }),
+    listen<{ revision: number }>("hub://changed", ({ payload }) => {
+      if (newer("hub", payload.revision)) void useHubStore.getState().refresh()
     }),
     listen<{ revision: number }>("executors://changed", ({ payload }) => {
       if (newer("executors", payload.revision)) void useDelegationStore.getState().refresh()

@@ -25,6 +25,8 @@ import type {
   DelegateTaskRequest,
   Delivery,
   DeleteResult,
+  DeployHubRequest,
+  DeployHubResult,
   DistributeResult,
   EnvId,
   Environment,
@@ -35,6 +37,7 @@ import type {
   GithubScopeRequest,
   GithubScopeResult,
   GithubScopeSaveRequest,
+  HubOverview,
   RuntimeStatus,
   ImportHost,
   Inclusion,
@@ -50,6 +53,7 @@ import type {
   Mode,
   Operation,
   OperationQuery,
+  PairHubRequest,
   PreviewRequest,
   PromoteLegacyNoteRequest,
   Project,
@@ -58,14 +62,18 @@ import type {
   ProjectDiscoverResult,
   ProjectInput,
   ProjectSaveResult,
+  RegisterRemoteExecutorRequest,
   Relation,
   RemoteClient,
   RemoteConfigPatch,
   RemoteOverview,
   RemoteRevokeAllResult,
+  ResolveHubConflictRequest,
+  SaveOfflineCloudAdapterRequest,
   SaveResult,
   SetAssetRemoteGrantRequest,
   SetExecutorEnabledRequest,
+  SetOfflineServerAccessRequest,
   Settings,
   SkillConfig,
   SshConfigStatus,
@@ -84,6 +92,7 @@ import type {
   UpdateProjectRemoteAccessRequest,
   UpdateRemoteClientGrantsRequest,
   UpdateStatus,
+  VerifyRemoteExecutorRequest,
   Theme,
 } from "@/bindings"
 
@@ -264,6 +273,27 @@ export const ipc = {
   switchTaskExecutor: (req: SwitchTaskExecutorRequest, workspaceId?: string) =>
     invoke<Task>("switch_task_executor", { req, workspaceId }),
   cancelTaskRun: (req: CancelTaskRunRequest) => invoke<Task>("cancel_task_run", { req }),
+  /** P13b/c：远程执行端登记、独立核验与移除 */
+  registerRemoteExecutor: (req: RegisterRemoteExecutorRequest) =>
+    invoke<ExecutionOverview>("register_remote_executor", { req }),
+  verifyRemoteExecutor: (req: VerifyRemoteExecutorRequest) =>
+    invoke<ExecutionOverview>("verify_remote_executor", { req }),
+  removeRemoteExecutor: (executorId: string) =>
+    invoke<ExecutionOverview>("remove_remote_executor", { executorId }),
+  /** P13a–b：自托管 Hub、离机 SSH 公钥与云平台官方 API 适配器 */
+  getHubOverview: () => invoke<HubOverview>("get_hub_overview"),
+  deployHubToVps: (req: DeployHubRequest) => invoke<DeployHubResult>("deploy_hub_to_vps", { req }),
+  pairExistingHub: (req: PairHubRequest) => invoke<HubOverview>("pair_existing_hub", { req }),
+  disconnectHub: () => invoke<HubOverview>("disconnect_hub"),
+  syncHubNow: () => invoke<HubOverview>("sync_hub_now"),
+  setOfflineServerAccess: (req: SetOfflineServerAccessRequest) =>
+    invoke<HubOverview>("set_offline_server_access", { req }),
+  saveOfflineCloudAdapter: (req: SaveOfflineCloudAdapterRequest) =>
+    invoke<HubOverview>("save_offline_cloud_adapter", { req }),
+  verifyOfflineCloudAdapter: (assetId: string) =>
+    invoke<HubOverview>("verify_offline_cloud_adapter", { assetId }),
+  resolveHubConflict: (req: ResolveHubConflictRequest) =>
+    invoke<HubOverview>("resolve_hub_conflict", { req }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),
   getSettings: () => invoke<Settings>("get_settings"),

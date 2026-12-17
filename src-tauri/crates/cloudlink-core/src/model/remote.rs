@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::hub::{HubSyncState, RemoteRunningMode};
+
 /// 隧道模式：Quick 临时域名或 Named 固定域名（PRD §8.8.4）
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
@@ -56,6 +58,9 @@ pub struct RemoteConfig {
     /// 远程入口默认关闭（PRD F-313 AC1）
     #[serde(default)]
     pub enabled: bool,
+    /// 运行方式：模式 A 本机隧道（默认）或模式 B 自托管 Hub（P13a）
+    #[serde(default)]
+    pub running_mode: RemoteRunningMode,
     #[serde(default)]
     pub tunnel_mode: RemoteTunnelMode,
     /// Named Tunnel Token 保存在凭据库，此处只记录是否已配置
@@ -82,6 +87,7 @@ impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            running_mode: RemoteRunningMode::LocalTunnel,
             tunnel_mode: RemoteTunnelMode::Quick,
             named_tunnel_token_configured: false,
             named_tunnel_hostname: None,
@@ -290,6 +296,10 @@ pub struct RemoteClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revoked_at: Option<String>,
+    /// 当配置了自托管 Hub 时记录授权/撤销同步回执状态（无法确认 Hub 收到撤销时标为 `pending-sync`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hub_sync_state: Option<HubSyncState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_used_at: Option<String>,
@@ -347,6 +357,9 @@ pub struct RemoteConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub running_mode: Option<RemoteRunningMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tunnel_mode: Option<RemoteTunnelMode>,

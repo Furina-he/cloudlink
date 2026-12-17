@@ -7,13 +7,16 @@ import type {
   ExecutionOverview,
   Executor,
   Project,
+  RegisterRemoteExecutorRequest,
   SetExecutorEnabledRequest,
   SwitchTaskExecutorRequest,
   Task,
   UpdateExecutionConfigRequest,
   UpdateProjectExecutionPrefRequest,
   UpdateProjectRemoteAccessRequest,
+  VerifyRemoteExecutorRequest,
 } from "@/bindings"
+import { emitHubChanged } from "./handlers-hub"
 import { db, defaultExecutors, fail, logActivity, newId, now } from "./state"
 
 function executionOverview(): ExecutionOverview {
@@ -40,10 +43,14 @@ function emitTaskChanged(taskId: string, revision: number) {
 function detectExecutors(): ExecutionOverview {
   const ts = now()
   const enabledById = new Map(db.executors.map((e) => [e.id, e.enabled]))
-  db.executors = defaultExecutors(ts).map((e) => ({
-    ...e,
-    enabled: e.available ? (enabledById.get(e.id) ?? false) : false,
-  }))
+  const remotes = db.executors.filter((e) => e.remote)
+  db.executors = [
+    ...defaultExecutors(ts).map((e) => ({
+      ...e,
+      enabled: e.available ? (enabledById.get(e.id) ?? false) : false,
+    })),
+    ...remotes,
+  ]
   const available = db.executors.filter((e) => e.available).length
   logActivity({
     kind: "executor",
@@ -184,6 +191,7 @@ function delegateTask(req: DelegateTaskRequest): Task {
         commitPush: { status: "not-started" },
         deploy: { status: "not-started" },
         onlineVerify: { status: "not-started" },
+        userGoal: { status: "not-started" },
       },
       workspaceDiffs: [],
       runs: [],
@@ -327,6 +335,97 @@ function cancelTaskRun(req: CancelTaskRunRequest): Task {
   return task
 }
 
+function registerRemoteExecutor(req: RegisterRemoteExecutorRequest): ExecutionOverview {
+  if (!req.deviceId.trim() || !req.deviceLabel.trim() || !req.label.trim()) fail("settings-invalid")
+  const ts = now()
+  const ex: Executor = {
+    id: newId("exec_rem"),
+    deviceId: req.deviceId.trim(),
+    deviceLabel: req.deviceLabel.trim(),
+    envId: req.envId,
+    agent: req.agent,
+    label: req.label.trim(),
+    binaryPath: req.binaryPath,
+    enabled: false,
+    online: false,
+    available: false,
+    remote: true,
+    experimental: req.experimental || req.agent === "orca",
+    endpointUrl: req.endpointUrl,
+    sshAssetId: req.sshAssetId,
+    capabilities: {
+      canStart: false,
+      canQuery: false,
+      canCancel: false,
+      canResume: false,
+      enforcesScope: false,
+      returnsDiff: false,
+      supportsSummaryOnly: false,
+    },
+    unavailableReason: req.experimental || req.agent === "orca" ? "experimental-unverified" : "remote-unreachable",
+    verifiedAt: ts,
+  }
+  db.executors.push(ex)
+  logActivity({
+    kind: "executor",
+    assetId: req.sshAssetId,
+    messageId: "remote-executor-registered",
+    params: { name: ex.label },
+    ok: true,
+  })
+  emitExecutorsChanged()
+  emitHubChanged()
+  return executionOverview()
+}
+
+function verifyRemoteExecutor(req: VerifyRemoteExecutorRequest): ExecutionOverview {
+  const ex = db.executors.find((e) => e.id === req.executorId && e.remote) ?? fail("not-found")
+  const ts = now()
+  ex.verifiedAt = ts
+  if (ex.agent === "orca" || ex.experimental) {
+    ex.online = true
+    ex.available = false
+    ex.unavailableReason = "experimental-unverified"
+  } else if (ex.endpointUrl?.includes("unreachable")) {
+    ex.online = false
+    ex.available = false
+    ex.unavailableReason = "remote-unreachable"
+  } else {
+    ex.online = true
+    ex.available = true
+    ex.version = ex.agent === "codex" ? "codex-cli 0.34.0" : "2.1.14"
+    ex.unavailableReason = undefined
+    ex.capabilities = {
+      canStart: true,
+      canQuery: true,
+      canCancel: true,
+      canResume: true,
+      enforcesScope: true,
+      returnsDiff: true,
+      supportsSummaryOnly: true,
+    }
+  }
+  logActivity({
+    kind: "executor",
+    assetId: ex.sshAssetId,
+    messageId: "remote-executor-verified",
+    params: { name: ex.label },
+    ok: ex.available,
+  })
+  emitExecutorsChanged()
+  emitHubChanged()
+  return executionOverview()
+}
+
+function removeRemoteExecutor(executorId: string): ExecutionOverview {
+  const idx = db.executors.findIndex((e) => e.id === executorId && e.remote)
+  if (idx < 0) fail("not-found")
+  db.executors.splice(idx, 1)
+  emitExecutorsChanged()
+  emitHubChanged()
+  return executionOverview()
+}
+
 type Args = Record<string, unknown>
 
 export const delegationHandlers: Record<string, (a: Args) => unknown> = {
@@ -340,4 +439,7 @@ export const delegationHandlers: Record<string, (a: Args) => unknown> = {
   switch_task_executor: (a) =>
     switchTaskExecutor(a.req as SwitchTaskExecutorRequest, a.workspaceId as string | undefined),
   cancel_task_run: (a) => cancelTaskRun(a.req as CancelTaskRunRequest),
+  register_remote_executor: (a) => registerRemoteExecutor(a.req as RegisterRemoteExecutorRequest),
+  verify_remote_executor: (a) => verifyRemoteExecutor(a.req as VerifyRemoteExecutorRequest),
+  remove_remote_executor: (a) => removeRemoteExecutor(a.executorId as string),
 }

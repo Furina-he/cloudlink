@@ -27,6 +27,12 @@ impl Db {
             [],
         )?;
         for table in [
+            "hub_device_links",
+            "hub_processed_deliveries",
+            "hub_pending_revocations",
+            "hub_sync_conflicts",
+            "hub_offline_clouds",
+            "hub_offline_servers",
             "remote_sessions",
             "remote_tokens",
             "remote_oauth_codes",

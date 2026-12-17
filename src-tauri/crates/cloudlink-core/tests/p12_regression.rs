@@ -209,6 +209,7 @@ fn workspace_only_context() -> (tempfile::TempDir, McpToolContext, String) {
         consent_verifier: Arc::new(FailClosedConsentVerifier),
         delegation: Arc::new(DelegationManager::new(Arc::new(ControlledDriver::default()))),
         overview_cache: Default::default(),
+        desktop_bridge: None,
     };
     (dir, ctx, ws_id)
 }

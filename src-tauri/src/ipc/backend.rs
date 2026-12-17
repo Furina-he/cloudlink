@@ -104,6 +104,8 @@ pub struct Backend {
     pub(super) remote: super::remote::RemoteService,
     /// P12c：执行端探测与后台委派运行管理
     pub(super) delegation: super::delegation::DelegationService,
+    /// P13a–b：自托管 Hub 反向挂载与离机能力编排
+    pub(super) hub: super::hub::HubService,
 }
 
 pub type AutostartHook = Box<dyn Fn(bool) -> bool + Send + Sync>;
@@ -269,6 +271,7 @@ impl Backend {
         let isolated = paths.isolated || cfg!(test);
         let remote = super::remote::RemoteService::new(&paths, isolated);
         let delegation = super::delegation::DelegationService::new(isolated);
+        let hub = super::hub::HubService::new(isolated);
         let backend = Arc::new(Self {
             paths,
             db: Arc::new(Mutex::new(db)),
@@ -296,6 +299,7 @@ impl Backend {
             execution: Mutex::new(execution),
             remote,
             delegation,
+            hub,
         });
         Ok(backend)
     }

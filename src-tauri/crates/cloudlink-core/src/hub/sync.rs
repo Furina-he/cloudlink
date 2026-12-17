@@ -1,0 +1,903 @@
+//! 自托管 Hub 双向增量合并、并发冲突保留、权威授权防回流与离机能力预览计算（PRD F-313、F-315、§8.8.5）。
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::db::Db;
+use crate::error::Result;
+use crate::model::asset::Asset;
+use crate::model::hub::{
+    CloudOfflineCredentialStatus, HubConfig, HubConflictResolution, HubConnectionState,
+    HubRuntimeStatus, HubSyncConflict, HubSyncEntityKind, HubSyncState, OfflineCapabilityStatus,
+    OfflineReasonId, OfflineResourceKind, OfflineResourcePreview,
+};
+use crate::model::memory::{MemoryEntry, MemoryStaleReasonId, MemoryStatus};
+use crate::model::misc::IpcErrorId;
+use crate::model::task::{Task, TaskStatus};
+use crate::model::Detail;
+use crate::hub::protocol::{HubRevocationPayload, HubSyncBundle, HubSyncDelta, TaskReconcileItem};
+use crate::error::AppError;
+
+/// 从桌面端构造受控同步包：只包含已授权给至少一个未撤销远程客户端或已显式开启离机访问的资源与项目，
+/// 绝不导出本机未授权资源、密码或本机私钥路径内容。
+pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle> {
+    let auth_revision = db.get_hub_auth_revision()?;
+    let hub_cfg = db.get_hub_config()?;
+    let clients = db.list_remote_clients()?;
+    let offline_servers = db.list_offline_servers()?;
+    let offline_clouds = db.list_offline_clouds()?;
+    let pending_revs = db.list_pending_revocations(true)?;
+
+    let mut allowed_assets = BTreeSet::new();
+    let mut allowed_projects = BTreeSet::new();
+    for c in &clients {
+        if c.revoked {
+            continue;
+        }
+        for g in &c.asset_grants {
+            if g.has_any() {
+                allowed_assets.insert(g.asset_id.clone());
+            }
+        }
+        for g in &c.project_grants {
+            if g.has_any() {
+                allowed_projects.insert(g.project_id.clone());
+            }
+        }
+    }
+    for s in &offline_servers {
+        if s.enabled {
+            allowed_assets.insert(s.asset_id.clone());
+        }
+    }
+    for cl in &offline_clouds {
+        if cl.enabled {
+            allowed_assets.insert(cl.asset_id.clone());
+        }
+    }
+
+    let all_assets = db.list_assets()?;
+    let assets: Vec<Asset> = all_assets
+        .into_iter()
+        .filter(|a| allowed_assets.contains(a.id()))
+        .map(sanitize_asset_for_hub)
+        .collect();
+
+    let all_projects = db.list_projects()?;
+    let projects = all_projects
+        .into_iter()
+        .filter(|p| allowed_projects.contains(&p.id))
+        .collect();
+
+    let memory_entries: Vec<MemoryEntry> = db
+        .list_memory_entries()?
+        .into_iter()
+        .filter(|m| memory_visible_for_hub(m, &allowed_assets, &allowed_projects))
+        .collect();
+    let mut memory_revisions = Vec::new();
+    for entry in &memory_entries {
+        if let Ok(revs) = db.list_memory_revisions(&entry.id) {
+            memory_revisions.extend(revs);
+        }
+    }
+
+    let all_tasks = db.list_tasks()?;
+    let tasks: Vec<Task> = all_tasks
+        .into_iter()
+        .filter(|t| task_visible_for_hub(t, &allowed_assets, &allowed_projects))
+        .collect();
+    let mut handoffs = Vec::new();
+    for t in &tasks {
+        if let Ok(list) = db.list_handoff_revisions(&t.id) {
+            handoffs.extend(list);
+        }
+    }
+
+    let operations = db
+        .list_operations(&crate::model::guard::OperationQuery {
+            asset_id: None,
+            before: None,
+            limit: 200,
+        })?
+        .into_iter()
+        .filter(|op| allowed_assets.contains(&op.asset_id))
+        .collect();
+
+    let remote_tokens = db.list_active_remote_tokens(None)?;
+    let executors = db.list_executors()?;
+    let execution_config = Some(db.get_execution_config()?);
+
+    Ok(HubSyncBundle {
+        auth_revision,
+        sync_seq: hub_cfg.last_sync_seq.saturating_add(1),
+        sent_at: now_iso.to_string(),
+        assets,
+        projects,
+        memory_entries,
+        memory_revisions,
+        tasks,
+        handoffs,
+        operations,
+        remote_clients: clients,
+        remote_tokens,
+        oauth_clients: Vec::new(),
+        offline_servers,
+        offline_clouds,
+        executors,
+        execution_config,
+        pending_revocation_ids: pending_revs.into_iter().map(|r| r.id).collect(),
+    })
+}
+
+fn sanitize_asset_for_hub(mut asset: Asset) -> Asset {
+    // 清理桌面本机私钥文件路径与密码保存状态，不向 Hub 泄漏宿主机用户目录
+    if let Asset::Vps(ref mut vps) = asset {
+        if let Some(ref mut auth) = vps.connection.auth {
+            auth.identity_file.clear();
+            auth.password_saved = false;
+        }
+    }
+    asset
+}
+
+fn memory_visible_for_hub(
+    entry: &MemoryEntry,
+    allowed_assets: &BTreeSet<String>,
+    allowed_projects: &BTreeSet<String>,
+) -> bool {
+    if !entry.asset_ids.is_empty() && !entry.asset_ids.iter().all(|id| allowed_assets.contains(id)) {
+        return false;
+    }
+    if let Some(aid) = &entry.asset_id
+        && !allowed_assets.contains(aid)
+    {
+        return false;
+    }
+    if let Some(pid) = &entry.project_id
+        && !allowed_projects.contains(pid)
+    {
+        return false;
+    }
+    true
+}
+
+fn task_visible_for_hub(
+    task: &Task,
+    allowed_assets: &BTreeSet<String>,
+    allowed_projects: &BTreeSet<String>,
+) -> bool {
+    if !task.asset_ids.is_empty() && !task.asset_ids.iter().all(|id| allowed_assets.contains(id)) {
+        return false;
+    }
+    if let Some(pid) = &task.project_id
+        && !allowed_projects.contains(pid)
+    {
+        return false;
+    }
+    true
+}
+
+/// 构造 Hub 侧返回给桌面的离机变更增量包（绝不回传客户端授权，防止旧快照覆盖管理端权威决定）
+pub fn build_hub_delta(db: &Db, now_iso: &str) -> Result<HubSyncDelta> {
+    let hub_cfg = db.get_hub_config()?;
+    let memory_entries = db.list_memory_entries()?;
+    let mut memory_revisions = Vec::new();
+    for entry in &memory_entries {
+        if let Ok(revs) = db.list_memory_revisions(&entry.id) {
+            memory_revisions.extend(revs);
+        }
+    }
+    let tasks = db.list_tasks()?;
+    let mut handoffs = Vec::new();
+    for t in &tasks {
+        if let Ok(list) = db.list_handoff_revisions(&t.id) {
+            handoffs.extend(list);
+        }
+    }
+    let operations = db.list_operations(&crate::model::guard::OperationQuery {
+        asset_id: None,
+        before: None,
+        limit: 200,
+    })?;
+    Ok(HubSyncDelta {
+        sync_seq: hub_cfg.last_sync_seq,
+        generated_at: now_iso.to_string(),
+        memory_entries,
+        memory_revisions,
+        tasks,
+        handoffs,
+        operations,
+    })
+}
+
+pub struct HubSyncApplyOutcome {
+    pub duplicate: bool,
+    pub applied_seq: u64,
+    pub auth_revision: u64,
+    pub conflicts: Vec<HubSyncConflict>,
+    pub acked_revocation_ids: Vec<String>,
+    pub delta: HubSyncDelta,
+}
+
+/// Hub 侧幂等接收桌面端同步包：
+/// 1. 同一 `delivery_id` 重复投递直接返回幂等应答；
+/// 2. `bundle.auth_revision < current_auth_revision` 时拒绝旧快照覆盖客户端授权/令牌（防旧状态回流）；
+/// 3. 对并发修改的记忆和任务保留双方版本并登记 `HubSyncConflict`；
+/// 4. 合并 `TaskRun`（按执行 ID）与 `Operation`（按 ID 幂等插入）。
+pub fn apply_sync_bundle_on_hub(
+    db: &Db,
+    bundle: &HubSyncBundle,
+    delivery_id: &str,
+    now_iso: &str,
+) -> Result<HubSyncApplyOutcome> {
+    let current_auth_rev = db.get_hub_auth_revision()?;
+    let mut cfg = db.get_hub_config()?;
+    if !db.claim_hub_delivery(delivery_id, now_iso)? {
+        let delta = build_hub_delta(db, now_iso)?;
+        return Ok(HubSyncApplyOutcome {
+            duplicate: true,
+            applied_seq: cfg.last_sync_seq,
+            auth_revision: current_auth_rev,
+            conflicts: db.list_hub_conflicts(false)?,
+            acked_revocation_ids: bundle.pending_revocation_ids.clone(),
+            delta,
+        });
+    }
+
+    // 1. 授权与客户端：只接受 auth_revision >= current_auth_rev，绝不让旧快照复活已撤销客户端或扩宽范围
+    let auth_applied = bundle.auth_revision >= current_auth_rev;
+    let effective_auth_rev = if auth_applied {
+        db.advance_hub_auth_revision(bundle.auth_revision)?;
+        // 同步管理端权威客户端状态；已撤销客户端永远不能被同版本或更旧版本还原
+        let existing_clients: HashMap<String, _> = db
+            .list_remote_clients()?
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        for incoming in &bundle.remote_clients {
+            if let Some(prev) = existing_clients.get(&incoming.id)
+                && prev.revoked
+                && !incoming.revoked
+                && incoming.revision <= prev.revision
+            {
+                continue;
+            }
+            db.upsert_remote_client(incoming)?;
+            if incoming.revoked {
+                let _ = db.revoke_tokens_for_client(&incoming.id);
+            }
+        }
+        // 只同步未撤销客户端对应的令牌哈希
+        let revoked_clients: BTreeSet<String> = db
+            .list_remote_clients()?
+            .into_iter()
+            .filter(|c| c.revoked)
+            .map(|c| c.id)
+            .collect();
+        for tok in &bundle.remote_tokens {
+            if revoked_clients.contains(&tok.client_id) || tok.revoked {
+                let _ = db.revoke_remote_token(&tok.token_hash);
+            } else {
+                db.insert_remote_token(tok)?;
+            }
+        }
+        for oc in &bundle.oauth_clients {
+            db.upsert_oauth_client(oc)?;
+        }
+        bundle.auth_revision
+    } else {
+        current_auth_rev
+    };
+
+    // 2. 资产与项目：移除已不在本次权威授权列表中的离线同步资产（避免撤权后残留）
+    if auth_applied {
+        let incoming_asset_ids: BTreeSet<&str> = bundle.assets.iter().map(|a| a.id()).collect();
+        for old in db.list_assets()? {
+            if !incoming_asset_ids.contains(old.id()) {
+                let _ = db.delete_asset(old.id());
+            }
+        }
+        for asset in &bundle.assets {
+            db.upsert_asset(asset)?;
+        }
+        let incoming_project_ids: BTreeSet<&str> = bundle.projects.iter().map(|p| p.id.as_str()).collect();
+        for old in db.list_projects()? {
+            if !incoming_project_ids.contains(old.id.as_str()) {
+                let _ = db.delete_project(&old.id);
+            }
+        }
+        for project in &bundle.projects {
+            db.upsert_project(project)?;
+        }
+        for srv in &bundle.offline_servers {
+            db.upsert_offline_server(srv)?;
+        }
+        for cl in &bundle.offline_clouds {
+            db.upsert_offline_cloud(cl)?;
+        }
+        if let Some(exec_cfg) = &bundle.execution_config {
+            db.put_execution_config(exec_cfg)?;
+        }
+        for ex in &bundle.executors {
+            db.upsert_executor(ex)?;
+        }
+    }
+
+    // 3. 记忆与任务：增量合并 + 并发编辑冲突保留双方版本
+    let mut conflicts = Vec::new();
+    for entry in &bundle.memory_entries {
+        if let Some(conflict) = merge_memory_entry(db, entry, now_iso)? {
+            conflicts.push(conflict);
+        }
+    }
+    for rev in &bundle.memory_revisions {
+        let _ = db.insert_memory_revision_ignore(rev);
+    }
+    for task in &bundle.tasks {
+        if let Some(conflict) = merge_task(db, task, now_iso)? {
+            conflicts.push(conflict);
+        }
+    }
+    for handoff in &bundle.handoffs {
+        let _ = db.insert_handoff_revision_ignore(handoff);
+    }
+    for op in &bundle.operations {
+        let _ = db.add_operation(op);
+    }
+
+    cfg.last_sync_seq = cfg.last_sync_seq.max(bundle.sync_seq);
+    cfg.last_synced_at = Some(now_iso.to_string());
+    db.put_hub_config(&cfg)?;
+
+    let delta = build_hub_delta(db, now_iso)?;
+    Ok(HubSyncApplyOutcome {
+        duplicate: false,
+        applied_seq: cfg.last_sync_seq,
+        auth_revision: effective_auth_rev,
+        conflicts,
+        acked_revocation_ids: if auth_applied {
+            bundle.pending_revocation_ids.clone()
+        } else {
+            Vec::new()
+        },
+        delta,
+    })
+}
+
+/// Hub 侧接收桌面端高优先级撤销推送（立即收紧令牌与授权，防止撤权延迟窗口）
+pub fn apply_revocation_on_hub(
+    db: &Db,
+    payload: &HubRevocationPayload,
+    delivery_id: &str,
+    now_iso: &str,
+) -> Result<u64> {
+    let current = db.get_hub_auth_revision()?;
+    if !db.claim_hub_delivery(delivery_id, now_iso)? {
+        return Ok(current);
+    }
+    if payload.auth_revision < current {
+        return Ok(current);
+    }
+    let next = db.advance_hub_auth_revision(payload.auth_revision)?;
+    for client_id in &payload.revoked_client_ids {
+        let _ = db.revoke_tokens_for_client(client_id);
+        if let Some(mut client) = db.get_remote_client(client_id)? {
+            client.revoked = true;
+            client.revoked_at = Some(now_iso.to_string());
+            client.updated_at = now_iso.to_string();
+            db.upsert_remote_client(&client)?;
+        }
+    }
+    for hash in &payload.revoked_token_hashes {
+        let _ = db.revoke_remote_token(hash);
+    }
+    for narrowed in &payload.narrowed_clients {
+        db.upsert_remote_client(narrowed)?;
+        if narrowed.revoked {
+            let _ = db.revoke_tokens_for_client(&narrowed.id);
+        }
+    }
+    Ok(next)
+}
+
+/// 桌面端合并来自 Hub 的离机增量更新（只合记忆、任务、交接、操作；授权永远以桌面管理端为准）
+pub fn apply_hub_delta_on_desktop(
+    db: &Db,
+    delta: &HubSyncDelta,
+    delivery_id: &str,
+    now_iso: &str,
+) -> Result<Vec<HubSyncConflict>> {
+    if !db.claim_hub_delivery(delivery_id, now_iso)? {
+        return Ok(Vec::new());
+    }
+    let mut conflicts = Vec::new();
+    for entry in &delta.memory_entries {
+        if let Some(conflict) = merge_memory_entry(db, entry, now_iso)? {
+            conflicts.push(conflict);
+        }
+    }
+    for rev in &delta.memory_revisions {
+        let _ = db.insert_memory_revision_ignore(rev);
+    }
+    for task in &delta.tasks {
+        if let Some(conflict) = merge_task(db, task, now_iso)? {
+            conflicts.push(conflict);
+        }
+    }
+    for handoff in &delta.handoffs {
+        let _ = db.insert_handoff_revision_ignore(handoff);
+    }
+    for op in &delta.operations {
+        let _ = db.add_operation(op);
+    }
+    let mut cfg = db.get_hub_config()?;
+    cfg.last_sync_seq = cfg.last_sync_seq.max(delta.sync_seq);
+    cfg.last_synced_at = Some(now_iso.to_string());
+    db.put_hub_config(&cfg)?;
+    Ok(conflicts)
+}
+
+/// 合并单条记忆：同 ID 同修订且内容一致跳过；一方严格领先且内容演进则快进；
+/// 若两端均修改产生分歧（同 revision 内容不同，或内容分叉），保留双方版本并生成 `HubSyncConflict`！
+fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str) -> Result<Option<HubSyncConflict>> {
+    let Some(mut local) = db.get_memory_entry(&incoming.id)? else {
+        db.upsert_memory_entry_synced(incoming)?;
+        return Ok(None);
+    };
+    if local.title == incoming.title && local.content == incoming.content {
+        if incoming.revision > local.revision {
+            db.upsert_memory_entry_synced(incoming)?;
+        }
+        return Ok(None);
+    }
+    // 严格顺序演进且旧版本未在本地被额外改写
+    if incoming.revision > local.revision && local.updated_at <= incoming.updated_at {
+        db.upsert_memory_entry_synced(incoming)?;
+        return Ok(None);
+    }
+    if local.revision > incoming.revision && incoming.updated_at <= local.updated_at {
+        return Ok(None);
+    }
+
+    // 检测到并发编辑分歧：保留本地主条目并把远端版本以冲突副本保存，绝不静默丢弃任一端修改
+    let conflict_id = format!("hcf_mem_{}_{}_{}", local.id, local.revision, incoming.revision);
+    let copy_id = format!("{}_remote_r{}", incoming.id, incoming.revision);
+    let mut remote_copy = incoming.clone();
+    remote_copy.id = copy_id.clone();
+    remote_copy.status = MemoryStatus::Conflicted;
+    remote_copy.stale_reason = Some(Detail::new(MemoryStaleReasonId::ConflictDetected));
+    if !remote_copy.conflict_ids.contains(&local.id) {
+        remote_copy.conflict_ids.push(local.id.clone());
+    }
+    db.upsert_memory_entry_synced(&remote_copy)?;
+
+    local.status = MemoryStatus::Conflicted;
+    local.stale_reason = Some(Detail::new(MemoryStaleReasonId::ConflictDetected));
+    if !local.conflict_ids.contains(&copy_id) {
+        local.conflict_ids.push(copy_id);
+    }
+    db.upsert_memory_entry_synced(&local)?;
+
+    let conflict = HubSyncConflict {
+        id: conflict_id,
+        entity_kind: HubSyncEntityKind::Memory,
+        entity_id: local.id.clone(),
+        title: local.title.clone(),
+        local_revision: local.revision,
+        remote_revision: incoming.revision,
+        local_summary: truncate_summary(&local.content, 160),
+        remote_summary: truncate_summary(&incoming.content, 160),
+        local_updated_at: local.updated_at.clone(),
+        remote_updated_at: incoming.updated_at.clone(),
+        detected_at: now_iso.to_string(),
+        resolved: false,
+    };
+    db.upsert_hub_conflict(&conflict)?;
+    Ok(Some(conflict))
+}
+
+/// 合并单个任务：按执行 ID（`TaskRun.id`）并集去重，冲突时保留双方上下文并标记 `NeedsVerification`
+fn merge_task(db: &Db, incoming: &Task, now_iso: &str) -> Result<Option<HubSyncConflict>> {
+    let Some(mut local) = db.get_task(&incoming.id)? else {
+        db.upsert_task(incoming)?;
+        return Ok(None);
+    };
+    // 合并所有执行记录（按稳定 run.id 去重，更新更晚的完成态）
+    for run in &incoming.runs {
+        if let Some(existing) = local.runs.iter_mut().find(|r| r.id == run.id) {
+            if existing.finished_at.is_none() && run.finished_at.is_some() {
+                *existing = run.clone();
+            }
+        } else {
+            local.runs.push(run.clone());
+        }
+    }
+    for op_id in &incoming.operation_ids {
+        if !local.operation_ids.contains(op_id) {
+            local.operation_ids.push(op_id.clone());
+        }
+    }
+    for diff in &incoming.workspace_diffs {
+        if !local.workspace_diffs.iter().any(|d| d.id == diff.id) {
+            local.workspace_diffs.push(diff.clone());
+        }
+    }
+
+    let same_content = local.status == incoming.status
+        && local.next_steps == incoming.next_steps
+        && local.goal == incoming.goal;
+    if same_content {
+        local.revision = local.revision.max(incoming.revision);
+        db.upsert_task(&local)?;
+        return Ok(None);
+    }
+
+    if incoming.revision > local.revision && local.updated_at <= incoming.updated_at {
+        let mut merged = incoming.clone();
+        merged.runs = local.runs;
+        merged.operation_ids = local.operation_ids;
+        merged.workspace_diffs = local.workspace_diffs;
+        db.upsert_task(&merged)?;
+        return Ok(None);
+    }
+    if local.revision > incoming.revision && incoming.updated_at <= local.updated_at {
+        db.upsert_task(&local)?;
+        return Ok(None);
+    }
+
+    // 并发状态分歧：标记 `NeedsVerification` 并记录冲突供用户核实
+    local.status = TaskStatus::NeedsVerification;
+    local.result_unknown = true;
+    local.revision = local.revision.max(incoming.revision).saturating_add(1);
+    local.updated_at = now_iso.to_string();
+    let note = format!(
+        "Concurrent Hub update detected (remote r{}, status={})",
+        incoming.revision,
+        incoming.status.as_str()
+    );
+    if !local.open_questions.contains(&note) {
+        local.open_questions.push(note);
+    }
+    db.upsert_task(&local)?;
+
+    let conflict = HubSyncConflict {
+        id: format!("hcf_task_{}_{}_{}", local.id, local.revision, incoming.revision),
+        entity_kind: HubSyncEntityKind::Task,
+        entity_id: local.id.clone(),
+        title: local.title.clone(),
+        local_revision: local.revision,
+        remote_revision: incoming.revision,
+        local_summary: format!(
+            "{} · {}",
+            local.status.as_str(),
+            local.next_steps.first().map(String::as_str).unwrap_or(&local.goal)
+        ),
+        remote_summary: format!(
+            "{} · {}",
+            incoming.status.as_str(),
+            incoming.next_steps.first().map(String::as_str).unwrap_or(&incoming.goal)
+        ),
+        local_updated_at: local.updated_at.clone(),
+        remote_updated_at: incoming.updated_at.clone(),
+        detected_at: now_iso.to_string(),
+        resolved: false,
+    };
+    db.upsert_hub_conflict(&conflict)?;
+    Ok(Some(conflict))
+}
+
+/// 解决并发冲突（保留本机、采用 Hub 或保留两版）
+pub fn resolve_hub_conflict(
+    db: &Db,
+    conflict_id: &str,
+    resolution: HubConflictResolution,
+    now_iso: &str,
+) -> Result<HubSyncConflict> {
+    let mut conflict = db
+        .get_hub_conflict(conflict_id)?
+        .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+    if conflict.entity_kind == HubSyncEntityKind::Memory
+        && let Some(mut local) = db.get_memory_entry(&conflict.entity_id)?
+    {
+        let remote_copy_id = format!("{}_remote_r{}", conflict.entity_id, conflict.remote_revision);
+        match resolution {
+            HubConflictResolution::KeepLocal => {
+                local.status = MemoryStatus::Active;
+                local.stale_reason = None;
+                local.conflict_ids.retain(|id| id != &remote_copy_id);
+                local.revision = local.revision.saturating_add(1);
+                local.updated_at = now_iso.to_string();
+                db.upsert_memory_entry_synced(&local)?;
+                let _ = db.delete_memory_entry(&remote_copy_id);
+            }
+            HubConflictResolution::KeepRemote => {
+                if let Some(remote_copy) = db.get_memory_entry(&remote_copy_id)? {
+                    local.title = remote_copy.title;
+                    local.content = remote_copy.content;
+                }
+                local.status = MemoryStatus::Active;
+                local.stale_reason = None;
+                local.conflict_ids.retain(|id| id != &remote_copy_id);
+                local.revision = local.revision.saturating_add(1);
+                local.updated_at = now_iso.to_string();
+                db.upsert_memory_entry_synced(&local)?;
+                let _ = db.delete_memory_entry(&remote_copy_id);
+            }
+            HubConflictResolution::KeepBoth => {
+                local.status = MemoryStatus::Active;
+                local.stale_reason = None;
+                local.revision = local.revision.saturating_add(1);
+                local.updated_at = now_iso.to_string();
+                db.upsert_memory_entry_synced(&local)?;
+                if let Some(mut remote_copy) = db.get_memory_entry(&remote_copy_id)? {
+                    remote_copy.status = MemoryStatus::Active;
+                    remote_copy.stale_reason = None;
+                    remote_copy.updated_at = now_iso.to_string();
+                    db.upsert_memory_entry_synced(&remote_copy)?;
+                }
+            }
+        }
+    }
+    conflict.resolved = true;
+    db.upsert_hub_conflict(&conflict)?;
+    Ok(conflict)
+}
+
+/// 桌面重连 Hub 时，核实 Hub 上标记为进行中的任务是否仍在当前执行端运行；
+/// 若实际运行状态无法核实，标为 `NeedsVerification` 防止重复执行或假成功。
+pub fn apply_task_reconciliation(
+    db: &Db,
+    items: &[TaskReconcileItem],
+    now_iso: &str,
+) -> Result<Vec<Task>> {
+    let mut updated = Vec::new();
+    for item in items {
+        let Some(mut task) = db.get_task(&item.task_id)? else {
+            continue;
+        };
+        if !item.still_running && matches!(task.status, TaskStatus::InProgress | TaskStatus::Cancelling) {
+            task.status = TaskStatus::NeedsVerification;
+            task.result_unknown = true;
+            task.revision = task.revision.saturating_add(1);
+            task.updated_at = now_iso.to_string();
+            let note = item
+                .summary
+                .clone()
+                .unwrap_or_else(|| "Executor disconnected before completion; verify real state before continuing".into());
+            if !task.open_questions.contains(&note) {
+                task.open_questions.push(note);
+            }
+            db.upsert_task(&task)?;
+            updated.push(task);
+        }
+    }
+    Ok(updated)
+}
+
+/// 逐资源计算离机能力预览（PRD §8.8.5：必须与电脑关机后的实测可用性完全一致！）
+pub fn compute_offline_previews(
+    db: &Db,
+    hub_cfg: &HubConfig,
+    hub_status: &HubRuntimeStatus,
+) -> Result<Vec<OfflineResourcePreview>> {
+    let assets = db.list_assets()?;
+    let projects = db.list_projects()?;
+    let offline_servers: HashMap<String, _> = db
+        .list_offline_servers()?
+        .into_iter()
+        .map(|s| (s.asset_id.clone(), s))
+        .collect();
+    let offline_clouds: HashMap<String, _> = db
+        .list_offline_clouds()?
+        .into_iter()
+        .map(|c| (c.asset_id.clone(), c))
+        .collect();
+    let executors = db.list_executors()?;
+    let pending_revs = db.list_pending_revocations(true)?;
+    let hub_paired = hub_cfg.enabled && hub_cfg.pairing_configured && hub_cfg.hub_url.is_some();
+
+    let mut out = Vec::new();
+
+    // 1. SSH 服务器与云平台资源
+    for asset in &assets {
+        match asset {
+            Asset::Vps(vps) => {
+                let off = offline_servers.get(&vps.id);
+                let (status, reason_id, verified_at, detail) = if !hub_paired {
+                    (
+                        OfflineCapabilityStatus::Unavailable,
+                        OfflineReasonId::HubDisconnected,
+                        None,
+                        None,
+                    )
+                } else if let Some(rec) = off {
+                    if !rec.enabled {
+                        (
+                            OfflineCapabilityStatus::RequiresDesktop,
+                            OfflineReasonId::SshOfflineDisabled,
+                            rec.verified_at.clone(),
+                            None,
+                        )
+                    } else if rec.sync_state == HubSyncState::PendingSync {
+                        (
+                            OfflineCapabilityStatus::PendingSync,
+                            OfflineReasonId::SyncPending,
+                            rec.verified_at.clone(),
+                            rec.key_fingerprint.clone(),
+                        )
+                    } else if rec.key_installed {
+                        (
+                            OfflineCapabilityStatus::AvailableOffline,
+                            OfflineReasonId::HubSshReady,
+                            rec.verified_at.clone(),
+                            rec.key_fingerprint.clone(),
+                        )
+                    } else {
+                        (
+                            OfflineCapabilityStatus::Unavailable,
+                            OfflineReasonId::SshOfflineDisabled,
+                            rec.verified_at.clone(),
+                            rec.last_error_id.clone(),
+                        )
+                    }
+                } else {
+                    (
+                        OfflineCapabilityStatus::RequiresDesktop,
+                        OfflineReasonId::SshOfflineDisabled,
+                        None,
+                        None,
+                    )
+                };
+                out.push(OfflineResourcePreview {
+                    kind: OfflineResourceKind::Vps,
+                    id: vps.id.clone(),
+                    name: vps.name.clone(),
+                    project_name: None,
+                    status,
+                    reason_id,
+                    verified_at,
+                    detail,
+                });
+            }
+            Asset::Cli(cli) => {
+                let off = offline_clouds.get(&cli.id);
+                let (status, reason_id, verified_at, detail) = if !hub_paired {
+                    (
+                        OfflineCapabilityStatus::Unavailable,
+                        OfflineReasonId::HubDisconnected,
+                        None,
+                        None,
+                    )
+                } else if let Some(rec) = off {
+                    if !rec.enabled || !rec.credential_configured {
+                        (
+                            OfflineCapabilityStatus::RequiresDesktop,
+                            OfflineReasonId::CloudApiUnconfigured,
+                            rec.verified_at.clone(),
+                            None,
+                        )
+                    } else if rec.sync_state == HubSyncState::PendingSync {
+                        (
+                            OfflineCapabilityStatus::PendingSync,
+                            OfflineReasonId::SyncPending,
+                            rec.verified_at.clone(),
+                            rec.verified_identity.clone(),
+                        )
+                    } else {
+                        match rec.status {
+                            CloudOfflineCredentialStatus::Verified => (
+                                OfflineCapabilityStatus::AvailableOffline,
+                                OfflineReasonId::CloudApiReady,
+                                rec.verified_at.clone(),
+                                rec.verified_identity.clone(),
+                            ),
+                            CloudOfflineCredentialStatus::IdentityMismatch => (
+                                OfflineCapabilityStatus::Unavailable,
+                                OfflineReasonId::CloudIdentityMismatch,
+                                rec.verified_at.clone(),
+                                rec.last_error_id.clone(),
+                            ),
+                            CloudOfflineCredentialStatus::Invalid
+                            | CloudOfflineCredentialStatus::Expired => (
+                                OfflineCapabilityStatus::Unavailable,
+                                OfflineReasonId::CloudCredentialInvalid,
+                                rec.verified_at.clone(),
+                                rec.last_error_id.clone(),
+                            ),
+                            CloudOfflineCredentialStatus::Unreachable => (
+                                OfflineCapabilityStatus::PendingSync,
+                                OfflineReasonId::SyncPending,
+                                rec.verified_at.clone(),
+                                rec.last_error_id.clone(),
+                            ),
+                            CloudOfflineCredentialStatus::Unconfigured => (
+                                OfflineCapabilityStatus::RequiresDesktop,
+                                OfflineReasonId::CloudApiUnconfigured,
+                                rec.verified_at.clone(),
+                                None,
+                            ),
+                        }
+                    }
+                } else {
+                    (
+                        OfflineCapabilityStatus::RequiresDesktop,
+                        OfflineReasonId::CloudApiUnconfigured,
+                        None,
+                        None,
+                    )
+                };
+                out.push(OfflineResourcePreview {
+                    kind: OfflineResourceKind::Cli,
+                    id: cli.id.clone(),
+                    name: cli.name.clone(),
+                    project_name: None,
+                    status,
+                    reason_id,
+                    verified_at,
+                    detail,
+                });
+            }
+        }
+    }
+
+    // 2. 工作区：本机目录永远依赖电脑在线
+    for project in &projects {
+        for ws in &project.workspaces {
+            out.push(OfflineResourcePreview {
+                kind: OfflineResourceKind::Workspace,
+                id: ws.id.clone(),
+                name: ws.label.clone().unwrap_or_else(|| ws.id.clone()),
+                project_name: Some(project.name.clone()),
+                status: OfflineCapabilityStatus::RequiresDesktop,
+                reason_id: OfflineReasonId::DesktopWorkspaceOnly,
+                verified_at: ws.checked_at.clone(),
+                detail: Some(ws.device_label.clone()),
+            });
+        }
+    }
+
+    // 3. 执行端：远程已验证执行端可离机使用；本机执行端依赖电脑在线
+    for ex in &executors {
+        let (status, reason_id) = if ex.remote {
+            if !hub_paired {
+                (OfflineCapabilityStatus::Unavailable, OfflineReasonId::HubDisconnected)
+            } else if ex.ready_for_delegation() {
+                (OfflineCapabilityStatus::AvailableOffline, OfflineReasonId::RemoteExecutorReady)
+            } else {
+                (OfflineCapabilityStatus::Unavailable, OfflineReasonId::ExecutorUnverified)
+            }
+        } else {
+            (OfflineCapabilityStatus::RequiresDesktop, OfflineReasonId::DesktopExecutorOnly)
+        };
+        out.push(OfflineResourcePreview {
+            kind: OfflineResourceKind::Executor,
+            id: ex.id.clone(),
+            name: ex.label.clone(),
+            project_name: None,
+            status,
+            reason_id,
+            verified_at: ex.verified_at.clone(),
+            detail: Some(ex.device_label.clone()),
+        });
+    }
+
+    // 若存在未同步到 Hub 的撤销记录，对原本可用项标注同步待确认提示（不扩大可用性）
+    if !pending_revs.is_empty() && hub_status.connection_state != HubConnectionState::Connected {
+        for item in &mut out {
+            if item.status == OfflineCapabilityStatus::AvailableOffline {
+                item.status = OfflineCapabilityStatus::PendingSync;
+                item.reason_id = OfflineReasonId::RevocationPending;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn truncate_summary(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim().replace('\n', " ");
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}

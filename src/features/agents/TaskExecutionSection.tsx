@@ -1,4 +1,5 @@
-import { RefreshCwIcon } from "lucide-react"
+import { PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react"
+import { useMemo, useState } from "react"
 
 import type { ExecutionPreference, Executor } from "@/bindings"
 import { ListGroup, PrefRow } from "@/components/app/SettingsList"
@@ -11,6 +12,7 @@ import { toast } from "@/components/ui/toast"
 import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
 import { useDelegationStore } from "@/stores/delegation"
+import { RemoteExecutorDialog } from "./RemoteExecutorDialog"
 
 const PREFERENCES: ExecutionPreference[] = ["ask-as-needed", "prefer-direct", "prefer-delegate"]
 const NONE = "__none__"
@@ -30,9 +32,21 @@ function formatExecutorCaps(ex: Executor): string {
 export function TaskExecutionSection() {
   const overview = useDelegationStore((s) => s.overview)
   const detecting = useDelegationStore((s) => s.detecting)
+  const [remoteDialogOpen, setRemoteDialogOpen] = useState(false)
+  const [verifyingId, setVerifyingId] = useState<string | null>(null)
+
+  const deviceOptions = useMemo(() => {
+    if (!overview) return []
+    const map = new Map<string, string>()
+    map.set(overview.deviceId, overview.deviceLabel)
+    for (const ex of overview.executors) {
+      if (!map.has(ex.deviceId)) map.set(ex.deviceId, ex.deviceLabel)
+    }
+    return Array.from(map.entries()).map(([id, label]) => ({ id, label }))
+  }, [overview])
 
   if (!overview) return null
-  const { config, executors, deviceId, deviceLabel } = overview
+  const { config, executors } = overview
   const availableExecutors = executors.filter((e) => e.available)
 
   const handleDetect = () => {
@@ -92,22 +106,60 @@ export function TaskExecutionSection() {
       .catch(toastError)
   }
 
-  const redetectAction = (
-    <Button
-      type="button"
-      variant="ghost"
-      size="xs"
-      className="text-muted-foreground"
-      disabled={detecting}
-      onClick={handleDetect}
-    >
-      {detecting ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
-      {copy.delegation.redetect}
-    </Button>
+  const handleVerifyRemote = (ex: Executor) => {
+    setVerifyingId(ex.id)
+    void useDelegationStore
+      .getState()
+      .verifyRemoteExecutor({ executorId: ex.id })
+      .then((next) => {
+        const updated = next.executors.find((e) => e.id === ex.id)
+        if (updated?.available) {
+          toast.add({ title: copy.delegation.remoteVerifiedToast(ex.label), type: "success" })
+        } else {
+          toast.add({ title: copy.delegation.remoteVerifyFailedToast(ex.label), type: "error" })
+        }
+      })
+      .catch(toastError)
+      .finally(() => setVerifyingId(null))
+  }
+
+  const handleRemoveRemote = (ex: Executor) => {
+    void useDelegationStore
+      .getState()
+      .removeRemoteExecutor(ex.id)
+      .then(() => toast.add({ title: copy.delegation.remoteRemovedToast(ex.label) }))
+      .catch(toastError)
+  }
+
+  const headerActions = (
+    <div className="flex items-center gap-1">
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        className="text-muted-foreground"
+        onClick={() => setRemoteDialogOpen(true)}
+      >
+        <PlusIcon data-icon="inline-start" />
+        {copy.delegation.addRemoteExecutor}
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        className="text-muted-foreground"
+        disabled={detecting}
+        onClick={handleDetect}
+      >
+        {detecting ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+        {copy.delegation.redetect}
+      </Button>
+    </div>
   )
 
   return (
-    <ListGroup id="agents-execution" title={copy.delegation.sectionTitle} action={redetectAction}>
+    <>
+    <ListGroup id="agents-execution" title={copy.delegation.sectionTitle} action={headerActions}>
       <PrefRow label={copy.delegation.prefTitle} hint={copy.delegation.prefHint}>
         <ToggleGroup
           aria-label={copy.delegation.prefTitle}
@@ -131,12 +183,20 @@ export function TaskExecutionSection() {
         <Select value={config.defaultDeviceId ?? NONE} onValueChange={(v) => updateDevice(v as string)}>
           <SelectTrigger size="sm" aria-label={copy.delegation.defaultDeviceTitle} className="w-52">
             <SelectValue>
-              {(v: string) => (v === NONE ? copy.delegation.defaultDeviceNone : deviceLabel)}
+              {(v: string) =>
+                v === NONE
+                  ? copy.delegation.defaultDeviceNone
+                  : deviceOptions.find((d) => d.id === v)?.label ?? copy.delegation.defaultDeviceNone
+              }
             </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value={NONE}>{copy.delegation.defaultDeviceNone}</SelectItem>
-            <SelectItem value={deviceId}>{deviceLabel}</SelectItem>
+            {deviceOptions.map((dev) => (
+              <SelectItem key={dev.id} value={dev.id}>
+                {dev.label}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
       </PrefRow>
@@ -178,6 +238,12 @@ export function TaskExecutionSection() {
           label={
             <span className="flex flex-wrap items-baseline gap-x-1.5">
               <span>{ex.label}</span>
+              {ex.remote && (
+                <span className="text-xs font-normal text-muted-foreground">· {copy.delegation.remoteTag}</span>
+              )}
+              {ex.experimental && (
+                <span className="text-xs font-normal text-warning">· {copy.delegation.experimentalTag}</span>
+              )}
               {ex.version && (
                 <span className="font-mono text-xs font-normal text-muted-foreground">{ex.version}</span>
               )}
@@ -191,6 +257,29 @@ export function TaskExecutionSection() {
                 : copy.delegation.executorsHint
           }
         >
+          {ex.remote && (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={verifyingId === ex.id}
+                onClick={() => handleVerifyRemote(ex)}
+              >
+                {verifyingId === ex.id && <Spinner data-icon="inline-start" aria-hidden />}
+                {verifyingId === ex.id ? copy.delegation.verifyingRemote : copy.delegation.verifyRemote}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={copy.delegation.removeRemote}
+                onClick={() => handleRemoveRemote(ex)}
+              >
+                <Trash2Icon />
+              </Button>
+            </>
+          )}
           <Switch
             checked={ex.available && ex.enabled}
             disabled={!ex.available}
@@ -200,5 +289,7 @@ export function TaskExecutionSection() {
         </PrefRow>
       ))}
     </ListGroup>
+    {remoteDialogOpen && <RemoteExecutorDialog onClose={() => setRemoteDialogOpen(false)} />}
+    </>
   )
 }

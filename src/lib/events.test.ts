@@ -8,6 +8,7 @@ const fake = vi.hoisted(() => ({
   memory: vi.fn(),
   tasks: vi.fn(),
   remote: vi.fn(),
+  hub: vi.fn(),
   executors: vi.fn(),
   projects: vi.fn(),
   update: vi.fn(),
@@ -40,6 +41,9 @@ vi.mock("@/stores/tasks", () => ({
 }))
 vi.mock("@/stores/remote", () => ({
   useRemoteStore: { getState: () => ({ refresh: fake.remote }) },
+}))
+vi.mock("@/stores/hub", () => ({
+  useHubStore: { getState: () => ({ refresh: fake.hub }) },
 }))
 vi.mock("@/stores/delegation", () => ({
   useDelegationStore: { getState: () => ({ refresh: fake.executors }) },
@@ -130,6 +134,7 @@ describe("后端事件订阅", () => {
       handlers.get("memory://changed")!({ payload: { entryId: "mem_1", revision } })
       handlers.get("tasks://changed")!({ payload: { taskId: "tsk_1", revision } })
       handlers.get("remote://changed")!({ payload: { revision } })
+      handlers.get("hub://changed")!({ payload: { revision } })
       handlers.get("executors://changed")!({ payload: { revision } })
       handlers.get("projects://changed")!({ payload: { projectId: "prj_1", revision } })
     }
@@ -140,11 +145,12 @@ describe("后端事件订阅", () => {
     expect(fake.memory).toHaveBeenCalledTimes(1)
     expect(fake.tasks).toHaveBeenCalledExactlyOnceWith("tsk_1")
     expect(fake.remote).toHaveBeenCalledTimes(1)
+    expect(fake.hub).toHaveBeenCalledTimes(1)
     expect(fake.executors).toHaveBeenCalledTimes(1)
     expect(fake.projects).toHaveBeenCalledTimes(1)
     expect(handlers.has("execution://changed")).toBe(false)
     expect(handlers.has("execution://focus")).toBe(false)
-    expect(activeOffs).toHaveLength(18)
+    expect(activeOffs).toHaveLength(19)
     unsubscribe()
     for (const off of [...failedOffs, ...activeOffs])
       expect(off).toHaveBeenCalledTimes(1)
