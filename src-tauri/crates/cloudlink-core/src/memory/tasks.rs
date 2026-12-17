@@ -498,12 +498,11 @@ pub fn save_task(
 
     let initiator = existing
         .as_ref()
-        .and_then(|t| t.initiator.clone())
-        .or_else(|| input.executor.clone());
+        .and_then(|t| t.initiator)
+        .or(input.executor);
     let current_executor = input
         .executor
-        .clone()
-        .or_else(|| existing.as_ref().and_then(|t| t.current_executor.clone()));
+        .or_else(|| existing.as_ref().and_then(|t| t.current_executor));
 
     // 保留已有用户约定并与新传入去重合并（用户约定不丢失）
     let mut merged_conventions = existing
@@ -542,8 +541,8 @@ pub fn save_task(
             id: crate::new_id("run"),
             task_id: id.clone(),
             idempotency_key: input.idempotency_key.clone(),
-            initiator: initiator.clone(),
-            executor: current_executor.clone(),
+            initiator,
+            executor: current_executor,
             device_label: device_label.clone(),
             env_id: env_id.clone(),
             channel: input.channel.unwrap_or(TaskChannel::LocalCli),
@@ -588,32 +587,32 @@ pub fn save_task(
         asset_ids: asset_ids.clone(),
         status,
         initiator,
-        current_executor: current_executor.clone(),
+        current_executor,
         device_label,
         env_id: env_id.clone(),
         revision: next_rev,
         idempotency_key: input
             .idempotency_key
             .or_else(|| existing.as_ref().and_then(|t| t.idempotency_key.clone())),
-        verified_results: if !verified_results.is_empty() || existing.is_none() {
+        verified_results: if verified_results.is_empty() {
+            existing.as_ref().map(|t| t.verified_results.clone()).unwrap_or_default()
+        } else {
             verified_results
-        } else {
-            existing.as_ref().unwrap().verified_results.clone()
         },
-        excluded_items: if !excluded_items.is_empty() || existing.is_none() {
+        excluded_items: if excluded_items.is_empty() {
+            existing.as_ref().map(|t| t.excluded_items.clone()).unwrap_or_default()
+        } else {
             excluded_items
-        } else {
-            existing.as_ref().unwrap().excluded_items.clone()
         },
-        decisions: if !decisions.is_empty() || existing.is_none() {
+        decisions: if decisions.is_empty() {
+            existing.as_ref().map(|t| t.decisions.clone()).unwrap_or_default()
+        } else {
             decisions
-        } else {
-            existing.as_ref().unwrap().decisions.clone()
         },
-        changes_summary: if !changes_summary.is_empty() || existing.is_none() {
-            changes_summary
+        changes_summary: if changes_summary.is_empty() {
+            existing.as_ref().map(|t| t.changes_summary.clone()).unwrap_or_default()
         } else {
-            existing.as_ref().unwrap().changes_summary.clone()
+            changes_summary
         },
         last_real_outcome: input
             .last_real_outcome
@@ -621,16 +620,16 @@ pub fn save_task(
             .filter(|s| !s.is_empty())
             .or_else(|| existing.as_ref().and_then(|t| t.last_real_outcome.clone())),
         result_unknown,
-        open_questions: if !open_questions.is_empty() || existing.is_none() {
-            open_questions
+        open_questions: if open_questions.is_empty() {
+            existing.as_ref().map(|t| t.open_questions.clone()).unwrap_or_default()
         } else {
-            existing.as_ref().unwrap().open_questions.clone()
+            open_questions
         },
         user_conventions: merged_conventions,
-        next_steps: if !next_steps.is_empty() || existing.is_none() {
-            next_steps
+        next_steps: if next_steps.is_empty() {
+            existing.as_ref().map(|t| t.next_steps.clone()).unwrap_or_default()
         } else {
-            existing.as_ref().unwrap().next_steps.clone()
+            next_steps
         },
         operation_ids: merged_ops,
         delivery: input
@@ -714,7 +713,7 @@ pub fn update_task_status(
         operation_ids: existing.operation_ids.clone(),
         delivery: req.delivery.or(Some(existing.delivery.clone())),
         run_summary: req.run_summary,
-        executor: req.executor.or(existing.current_executor.clone()),
+        executor: req.executor.or(existing.current_executor),
         channel: Some(TaskChannel::Desktop),
     };
     let (task, _) = save_task(paths, db, input, &VisibilityScope::desktop(), now_secs)?;

@@ -980,7 +980,7 @@ pub fn save_entry(
         stale_reason,
         conflict_ids: conflict_ids.into_iter().collect(),
         source,
-        caller: caller.clone(),
+        caller,
         task_id: input
             .task_id
             .or_else(|| existing.as_ref().and_then(|e| e.task_id.clone())),
@@ -1228,13 +1228,15 @@ pub fn run_l1_maintenance(
         // 检查关联资源与服务是否已失效；用户明确约定不因服务名匹配自动覆盖，仅资源删除时提示。
         let stale_check = detect_stale_reason(&entry, &assets, &projects);
         match stale_check {
-            Some(reason) if entry.status != MemoryStatus::Conflicted => {
-                if entry.status != MemoryStatus::PossiblyStale || entry.stale_reason.as_ref() != Some(&reason) {
-                    entry.status = MemoryStatus::PossiblyStale;
-                    entry.stale_reason = Some(reason);
-                    entry.updated_at = now_iso.clone();
-                    changed = true;
-                }
+            Some(reason)
+                if entry.status != MemoryStatus::Conflicted
+                    && (entry.status != MemoryStatus::PossiblyStale
+                        || entry.stale_reason.as_ref() != Some(&reason)) =>
+            {
+                entry.status = MemoryStatus::PossiblyStale;
+                entry.stale_reason = Some(reason);
+                entry.updated_at = now_iso.clone();
+                changed = true;
             }
             None if entry.status == MemoryStatus::PossiblyStale => {
                 entry.status = MemoryStatus::Active;
