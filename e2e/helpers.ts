@@ -53,7 +53,12 @@ export async function editResource(page: Page, task: "编辑资料" | "编辑连
 /** 需要固定自定义连接标识的用例必须显式展开高级并填写，不能依赖名称自动生成。 */
 export async function setSshAlias(form: Locator, alias: string) {
   const advanced = form.getByRole("button", { name: /^高级/ })
-  if ((await advanced.getAttribute("aria-expanded")) !== "true") await advanced.click()
+  if ((await advanced.getAttribute("aria-expanded")) !== "true") {
+    await advanced.click()
+    await form.locator("[data-slot=collapsible-content]").evaluateAll((els) =>
+      Promise.all(els.flatMap((e) => e.getAnimations()).map((a) => a.finished.catch(() => {})))
+    )
+  }
   await form.getByRole("textbox", { name: /^SSH 别名/ }).fill(alias)
 }
 

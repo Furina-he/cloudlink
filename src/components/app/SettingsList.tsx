@@ -111,8 +111,16 @@ export function FoldRow({
       defaultOpen={defaultOpen}
       onOpenChange={(next) => {
         onOpenChange?.(next)
-        // 等展开动画走完再滚，否则高度还没算出来
-        if (next) window.setTimeout(() => ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 220)
+        // 等展开动画走完再滚，否则高度还没算出来；若焦点已经移进折叠内容则不再强行滚动视口
+        if (next) {
+          window.setTimeout(() => {
+            const el = ref.current
+            if (!el) return
+            const active = document.activeElement
+            if (active && el.contains(active) && active !== el.firstElementChild) return
+            el.scrollIntoView({ block: "nearest", behavior: "smooth" })
+          }, 220)
+        }
       }}
     >
       <CollapsibleTrigger className="group/fold flex min-h-[50px] w-full items-center gap-4 px-3.5 py-2.5 text-left outline-none hover:bg-card-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
