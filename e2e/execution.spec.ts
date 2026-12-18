@@ -24,7 +24,7 @@ for (const [state, label] of [
     const row = await activity(page, state)
     await expect(row).toContainText(label)
     await expect(row).toContainText("Codex（自报） · CloudLink 执行入口")
-    await expect(page.getByRole("heading", { name: "共享记忆" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "记忆更新" })).toBeVisible()
     await expect(page.getByRole("list", { name: "待核对的旧笔记" })).toBeVisible()
   })
 }
