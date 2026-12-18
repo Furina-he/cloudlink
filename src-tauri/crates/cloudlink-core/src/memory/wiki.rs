@@ -72,8 +72,6 @@ struct NodeMeta {
 struct VisibleUniverse<'a> {
     all_assets: &'a [Asset],
     all_projects: &'a [Project],
-    projects: BTreeMap<String, &'a Project>,
-    assets: BTreeMap<String, &'a Asset>,
     entries: BTreeMap<String, &'a MemoryEntry>,
     meta: HashMap<String, NodeMeta>,
     edges: Vec<MemoryGraphEdge>,
@@ -559,8 +557,6 @@ impl<'a> VisibleUniverse<'a> {
         Self {
             all_assets,
             all_projects,
-            projects,
-            assets,
             entries,
             meta,
             edges,
@@ -640,6 +636,7 @@ fn validate_endpoint_in_tx(
     scope: &VisibilityScope,
     assets: &[Asset],
     projects: &[Project],
+    pending_entry_id: Option<&str>,
     kind: MemoryNodeKind,
     id: &str,
 ) -> Result<()> {
@@ -660,7 +657,7 @@ fn validate_endpoint_in_tx(
         }
         MemoryNodeKind::Asset => {
             if !assets.iter().any(|a| a.id() == trimmed) {
-                return Err(AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => trimmed}))?;
+                return Err(AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => trimmed}));
             }
             if !scope.allows_asset(trimmed) {
                 return Err(AppError::ipc(IpcErrorId::ScopeDenied));
@@ -668,6 +665,9 @@ fn validate_endpoint_in_tx(
             Ok(())
         }
         MemoryNodeKind::Memory => {
+            if pending_entry_id == Some(trimmed) {
+                return Ok(());
+            }
             let entry = db.require_memory_entry(trimmed)?;
             if !scope.entry_visible(&entry, assets, projects) {
                 return Err(AppError::ipc(IpcErrorId::ScopeDenied));
@@ -677,19 +677,19 @@ fn validate_endpoint_in_tx(
     }
 }
 
-pub(crate) fn upsert_link_in_tx(
-    db: &Db,
-    input: &MemoryLinkInput,
-    default_from: Option<(MemoryNodeKind, &str)>,
-    source: MemoryLinkSource,
-    caller: Option<InvocationSource>,
-    default_verification: MemoryLinkVerification,
-    scope: &VisibilityScope,
-    assets: &[Asset],
-    projects: &[Project],
-    now_iso: &str,
-) -> Result<MemoryLink> {
-    let (from_kind, from_id) = match (input.from_kind, input.from_id.as_deref(), default_from) {
+pub(crate) struct LinkWriteContext<'a> {
+    pub default_from: Option<(MemoryNodeKind, &'a str)>,
+    pub source: MemoryLinkSource,
+    pub caller: Option<InvocationSource>,
+    pub default_verification: MemoryLinkVerification,
+    pub scope: &'a VisibilityScope,
+    pub assets: &'a [Asset],
+    pub projects: &'a [Project],
+    pub now_iso: &'a str,
+}
+
+pub(crate) fn upsert_link_in_tx(db: &Db, input: &MemoryLinkInput, ctx: &LinkWriteContext<'_>) -> Result<MemoryLink> {
+    let (from_kind, from_id) = match (input.from_kind, input.from_id.as_deref(), ctx.default_from) {
         (Some(k), Some(id), _) => (k, id.trim().to_string()),
         (None, None, Some((k, id))) => (k, id.to_string()),
         _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
@@ -735,10 +735,14 @@ pub(crate) fn upsert_link_in_tx(
     if let Some(e) = &evidence {
         security_check(e)?;
     }
-    scope.check_memory_text(assets, meaning.as_deref().unwrap_or_default(), "", evidence.as_deref())?;
+    ctx.scope
+        .check_memory_text(ctx.assets, meaning.as_deref().unwrap_or_default(), "", evidence.as_deref())?;
 
-    validate_endpoint_in_tx(db, scope, assets, projects, from_kind, &from_id)?;
-    validate_endpoint_in_tx(db, scope, assets, projects, to_kind, &to_id)?;
+    let pending_entry_id = ctx
+        .default_from
+        .and_then(|(k, id)| (k == MemoryNodeKind::Memory).then_some(id));
+    validate_endpoint_in_tx(db, ctx.scope, ctx.assets, ctx.projects, pending_entry_id, from_kind, &from_id)?;
+    validate_endpoint_in_tx(db, ctx.scope, ctx.assets, ctx.projects, pending_entry_id, to_kind, &to_id)?;
 
     let existing = if let Some(id) = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         db.get_memory_link(id)?
@@ -758,7 +762,7 @@ pub(crate) fn upsert_link_in_tx(
         existing
             .as_ref()
             .map(|l| l.verification)
-            .unwrap_or(default_verification)
+            .unwrap_or(ctx.default_verification)
     });
 
     let link = MemoryLink {
@@ -772,16 +776,16 @@ pub(crate) fn upsert_link_in_tx(
         to_id,
         relation: input.relation,
         meaning: meaning.or_else(|| existing.as_ref().and_then(|l| l.meaning.clone())),
-        source,
+        source: ctx.source,
         verification,
-        caller: caller.or_else(|| existing.as_ref().and_then(|l| l.caller)),
+        caller: ctx.caller.or_else(|| existing.as_ref().and_then(|l| l.caller)),
         evidence: evidence.or_else(|| existing.as_ref().and_then(|l| l.evidence.clone())),
         revision: existing.as_ref().map(|l| l.revision + 1).unwrap_or(1),
         created_at: existing
             .as_ref()
             .map(|l| l.created_at.clone())
-            .unwrap_or_else(|| now_iso.to_string()),
-        updated_at: now_iso.to_string(),
+            .unwrap_or_else(|| ctx.now_iso.to_string()),
+        updated_at: ctx.now_iso.to_string(),
     };
 
     db.upsert_memory_link(&link)?;
@@ -802,18 +806,17 @@ pub fn save_link(
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
     let now_iso = time::format_rfc3339(now_secs);
-    let link = upsert_link_in_tx(
-        db,
-        &input,
-        None,
+    let ctx = LinkWriteContext {
+        default_from: None,
         source,
         caller,
-        MemoryLinkVerification::Verified,
+        default_verification: MemoryLinkVerification::Verified,
         scope,
-        &assets,
-        &projects,
-        &now_iso,
-    )?;
+        assets: &assets,
+        projects: &projects,
+        now_iso: &now_iso,
+    };
+    let link = upsert_link_in_tx(db, &input, &ctx)?;
     commit_changes(paths, db, tx, now_secs)?;
     Ok(link)
 }
@@ -832,8 +835,8 @@ pub fn delete_link(
         .ok_or_else(|| AppError::ipc_with(IpcErrorId::NotFound, params! {"id" => link_id}))?;
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
-    validate_endpoint_in_tx(db, scope, &assets, &projects, link.from_kind, &link.from_id)?;
-    validate_endpoint_in_tx(db, scope, &assets, &projects, link.to_kind, &link.to_id)?;
+    validate_endpoint_in_tx(db, scope, &assets, &projects, None, link.from_kind, &link.from_id)?;
+    validate_endpoint_in_tx(db, scope, &assets, &projects, None, link.to_kind, &link.to_id)?;
     db.delete_memory_link(link_id)?;
     commit_changes(paths, db, tx, now_secs)?;
     Ok(())
@@ -1209,10 +1212,10 @@ pub(crate) fn prune_dangling_links_in_tx(
 
     let mut removed = 0usize;
     for link in db.list_memory_links()? {
-        if !exists(link.from_kind, &link.from_id) || !exists(link.to_kind, &link.to_id) {
-            if db.delete_memory_link(&link.id)? {
-                removed += 1;
-            }
+        if (!exists(link.from_kind, &link.from_id) || !exists(link.to_kind, &link.to_id))
+            && db.delete_memory_link(&link.id)?
+        {
+            removed += 1;
         }
     }
     Ok(removed)

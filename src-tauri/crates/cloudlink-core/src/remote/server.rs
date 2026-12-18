@@ -1624,8 +1624,8 @@ mod tests {
         let db = Arc::new(Mutex::new(Db::open(&paths.db_file()).unwrap()));
         let overview_cache = crate::remote::tools::OverviewCache::default();
 
-        let hk = Asset::Vps(testkit::hk_edge());
-        let sg = Asset::Vps(testkit::sg_db());
+        let hk = Asset::Vps(crate::testkit::hk_edge());
+        let sg = Asset::Vps(crate::testkit::sg_db());
         let now = crate::time::now_secs();
         let now_iso = crate::time::format_rfc3339(now);
 

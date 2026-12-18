@@ -1315,7 +1315,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
                 subpath: None,
                 role: ProjectLinkRole::Deployment,
                 source: ProjectLinkSource::Manual,
-                evidence: vec![],
+                evidence: Detail::new(ProjectEvidenceId::Manual),
                 status: ProjectLinkStatus::Confirmed,
                 verification: ProjectLinkVerification::Valid,
                 note: None,
@@ -1332,7 +1332,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
                 subpath: None,
                 role: ProjectLinkRole::ReleaseSource,
                 source: ProjectLinkSource::Manual,
-                evidence: vec![],
+                evidence: Detail::new(ProjectEvidenceId::Manual),
                 status: ProjectLinkStatus::Confirmed,
                 verification: ProjectLinkVerification::Valid,
                 note: None,
@@ -1695,17 +1695,29 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
     let prj_after = db.require_project(&prj_prod.id).unwrap();
     assert_eq!(prj_after.links.len(), 2, "confirmed project links must remain intact");
 
-    // 9. 第三个受限身份：只获授权 cf（不含 gh、sg、prj_website），只能看见授权子图，且撤权后立即收窄归零
-    let restricted_cf_only = VisibilityScope::restricted([cf.id().to_string()]);
-    let sub_graph = build_graph(&db, &restricted_cf_only, None, now + 75).unwrap();
+    // 9. 第三个受限身份：
+    //    (a) 远程受限身份仅授权 cf（未授权任何项目、gh、sg），只看见 cf 与 legacy
+    let restricted_remote_cf = VisibilityScope::restricted_with_projects([cf.id().to_string()], Vec::<String>::new());
+    let sub_graph = build_graph(&db, &restricted_remote_cf, None, now + 75).unwrap();
     assert_eq!(sub_graph.asset_count, 1);
     assert_eq!(sub_graph.project_count, 0);
-    assert_eq!(sub_graph.memory_count, 1, "page_v2 mentions unauthorized gh/project so must be hidden");
-    assert_eq!(sub_graph.nodes.iter().find(|n| n.kind == MemoryNodeKind::Memory).unwrap().id, legacy.id);
-    assert!(!sub_graph.nodes.iter().any(|n| n.id == gh.id() || n.id == sg.id() || n.id == prj_prod.id));
+    assert_eq!(
+        sub_graph.memory_count, 1,
+        "page_v2 mentions unauthorized gh/project so must be hidden"
+    );
+    assert_eq!(
+        sub_graph.nodes.iter().find(|n| n.kind == MemoryNodeKind::Memory).unwrap().id,
+        legacy.id
+    );
+    assert!(
+        !sub_graph
+            .nodes
+            .iter()
+            .any(|n| n.id == gh.id() || n.id == sg.id() || n.id == prj_prod.id)
+    );
     let sub_search = search_entries(
         &db,
-        &restricted_cf_only,
+        &restricted_remote_cf,
         &MemorySearchQuery {
             query: Some("download".into()),
             ..Default::default()
@@ -1714,7 +1726,20 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
     )
     .unwrap();
     assert_eq!(sub_search.total_visible, 0);
-    assert!(entry_detail(&db, &restricted_cf_only, &page_v2.id, now + 75).unwrap_err().is_ipc(IpcErrorId::ScopeDenied));
+    assert!(
+        entry_detail(&db, &restricted_remote_cf, &page_v2.id, now + 75)
+            .unwrap_err()
+            .is_ipc(IpcErrorId::ScopeDenied)
+    );
+
+    //    (b) 本机 CLI 受限目标仅授权 cf：可见关联 cf 的项目（不含 gh 边）与 legacy，仍严格隐藏含 gh 的 page_v2
+    let restricted_cli_cf = VisibilityScope::restricted([cf.id().to_string()]);
+    let cli_graph = build_graph(&db, &restricted_cli_cf, None, now + 76).unwrap();
+    assert_eq!(cli_graph.asset_count, 1);
+    assert_eq!(cli_graph.project_count, 1);
+    assert_eq!(cli_graph.memory_count, 1);
+    assert!(!cli_graph.nodes.iter().any(|n| n.id == gh.id() || n.id == sg.id()));
+    assert!(!cli_graph.edges.iter().any(|e| e.from_id == gh.id() || e.to_id == gh.id()));
 
     // 撤权后受限身份什么也看不到
     let revoked_scope = VisibilityScope::restricted(Vec::<String>::new());

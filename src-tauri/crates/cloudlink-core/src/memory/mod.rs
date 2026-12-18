@@ -709,6 +709,17 @@ pub fn build_index(
         let _ = push_line(String::new(), &mut lines, &mut byte_total);
     }
 
+    let visible_projects_map: BTreeMap<&str, &Project> = projects
+        .iter()
+        .filter(|p| scope.project_visible(p))
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let visible_assets_map: BTreeMap<&str, &Asset> = assets
+        .iter()
+        .filter(|a| scope.allows_asset(a.id()))
+        .map(|a| (a.id(), a))
+        .collect();
+
     let sections = [
         (MemoryScope::Global, "## Global"),
         (MemoryScope::Project, "## Projects"),
@@ -738,9 +749,25 @@ pub fn build_index(
                     _ => "",
                 },
             };
+            let owner_prefix = match entry.scope {
+                MemoryScope::Project => entry
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| visible_projects_map.get(pid))
+                    .map(|p| format!("[{}] ", compact_one_line(&p.name, 40)))
+                    .unwrap_or_default(),
+                MemoryScope::Asset => entry
+                    .asset_id
+                    .as_deref()
+                    .and_then(|aid| visible_assets_map.get(aid))
+                    .map(|a| format!("[{}] ", compact_one_line(a.name(), 40)))
+                    .unwrap_or_default(),
+                MemoryScope::Global => String::new(),
+            };
             let line = format!(
-                "- [{}] {} ({}{}) -> `{}` (`{}` v{})",
+                "- [{}] {}{} ({}{}) -> `{}` (`{}` v{})",
                 entry.written_date,
+                owner_prefix,
                 compact_one_line(&entry.title, 84),
                 entry.kind.label_en(),
                 tag,
@@ -1166,19 +1193,18 @@ pub fn save_entry_with_activity(
         } else {
             MemoryLinkVerification::Verified
         };
+        let link_ctx = wiki::LinkWriteContext {
+            default_from: Some((MemoryNodeKind::Memory, &entry.id)),
+            source: link_source,
+            caller,
+            default_verification: default_ver,
+            scope: scope_guard,
+            assets: &assets,
+            projects: &projects,
+            now_iso: &now_iso,
+        };
         for link_input in link_inputs {
-            wiki::upsert_link_in_tx(
-                db,
-                link_input,
-                Some((MemoryNodeKind::Memory, &entry.id)),
-                link_source,
-                caller,
-                default_ver,
-                scope_guard,
-                &assets,
-                &projects,
-                &now_iso,
-            )?;
+            wiki::upsert_link_in_tx(db, link_input, &link_ctx)?;
         }
     }
     let snapshot_links = db.list_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)?;
