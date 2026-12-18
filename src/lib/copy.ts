@@ -2854,7 +2854,7 @@ export const copy = {
     verifyRemote: "核验",
     verifyingRemote: "核验中…",
     removeRemote: "移除",
-    remoteRegisteredToast: (label: string) => `已登记远程执行端「${label}」，请点击核验后启用`,
+    remoteRegisteredToast: (label: string) => `已登记远程执行端「${label}」，可核验连接状态`,
     remoteVerifiedToast: (label: string) => `远程执行端「${label}」核验通过，现可按需启用`,
     remoteVerifyFailedToast: (label: string) => `「${label}」未通过能力核验，仍保持不可用`,
     remoteRemovedToast: (label: string) => `已移除远程执行端「${label}」`,

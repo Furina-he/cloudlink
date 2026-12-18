@@ -20,7 +20,7 @@ use crate::model::task::{HandoffRevision, Task};
 pub struct HubDeletion {
     pub kind: String,
     pub id: String,
-    pub revision: u64,
+    pub revision: i64,
 }
 
 /// 经由桌面端推送到 Hub 的受控增量同步包（绝不含本机密码或未授权资产）

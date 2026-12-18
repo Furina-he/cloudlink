@@ -106,12 +106,12 @@ test.describe("P13 自托管 Hub、离机能力、云平台官方 API 与远程�
     await regDlg.getByRole("button", { name: "登记执行端" }).click()
     await expect(toastText(page, /已登记远程执行端「Codex · 东京构建机」/)).toBeVisible()
 
-    // 初始未核验不可启用，点击「核验」后可启用
+    // 仅核验主机可达时仍不可启用
     const tokyoSwitch = execSec.getByRole("switch", { name: "启用执行端 Codex · 东京构建机" })
     await expect(tokyoSwitch).toBeDisabled()
     await execSec.getByRole("button", { name: "核验", exact: true }).last().click()
-    await expect(toastText(page, /核验通过/)).toBeVisible()
-    await expect(tokyoSwitch).toBeEnabled()
+    await expect(toastText(page, /未通过能力核验/)).toBeVisible()
+    await expect(tokyoSwitch).toBeDisabled()
 
     // 任务详情：区分「代码修改」「测试与构建」与「用户目标达成」
     await page.keyboard.press("Control+3")

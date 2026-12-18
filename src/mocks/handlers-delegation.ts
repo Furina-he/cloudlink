@@ -382,29 +382,10 @@ function verifyRemoteExecutor(req: VerifyRemoteExecutorRequest): ExecutionOvervi
   const ex = db.executors.find((e) => e.id === req.executorId && e.remote) ?? fail("not-found")
   const ts = now()
   ex.verifiedAt = ts
-  if (ex.agent === "orca" || ex.experimental) {
-    ex.online = true
-    ex.available = false
-    ex.unavailableReason = "experimental-unverified"
-  } else if (ex.endpointUrl?.includes("unreachable")) {
-    ex.online = false
-    ex.available = false
-    ex.unavailableReason = "remote-unreachable"
-  } else {
-    ex.online = true
-    ex.available = true
-    ex.version = ex.agent === "codex" ? "codex-cli 0.34.0" : "2.1.14"
-    ex.unavailableReason = undefined
-    ex.capabilities = {
-      canStart: true,
-      canQuery: true,
-      canCancel: true,
-      canResume: true,
-      enforcesScope: true,
-      returnsDiff: true,
-      supportsSummaryOnly: true,
-    }
-  }
+  ex.online = !ex.endpointUrl?.includes("unreachable")
+  ex.available = false
+  ex.enabled = false
+  ex.unavailableReason = ex.online ? "experimental-unverified" : "remote-unreachable"
   logActivity({
     kind: "executor",
     assetId: ex.sshAssetId,

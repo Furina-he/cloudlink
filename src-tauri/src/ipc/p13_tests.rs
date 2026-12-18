@@ -358,17 +358,20 @@ fn p13b_p13c_offline_cloud_vault_isolation_and_remote_orca_executors() {
         })
         .unwrap();
     let verified_codex = after_verify.executors.iter().find(|e| e.id == codex_ex.id).unwrap();
-    assert!(verified_codex.available);
-    assert!(verified_codex.capabilities.can_start);
-    assert!(verified_codex.capabilities.enforces_scope);
-    let enabled = f
-        .backend
-        .set_executor_enabled(SetExecutorEnabledRequest {
-            executor_id: codex_ex.id.clone(),
-            enabled: true,
-        })
-        .unwrap();
-    assert!(enabled.enabled);
+    assert!(verified_codex.online);
+    assert!(!verified_codex.available);
+    assert!(!verified_codex.capabilities.can_start);
+    assert_eq!(
+        ipc_err_id(
+            f.backend
+                .set_executor_enabled(SetExecutorEnabledRequest {
+                    executor_id: codex_ex.id.clone(),
+                    enabled: true,
+                })
+                .unwrap_err()
+        ),
+        IpcErrorId::ExecutorUnavailable
+    );
 
     // 重新检测本机执行端不得清空已登记的远程执行端
     let after_redetect = f.backend.detect_executors().unwrap();
@@ -376,8 +379,8 @@ fn p13b_p13c_offline_cloud_vault_isolation_and_remote_orca_executors() {
         after_redetect
             .executors
             .iter()
-            .any(|e| e.id == codex_ex.id && e.enabled),
-        "local redetection must preserve verified remote executors"
+            .any(|e| e.id == codex_ex.id && !e.enabled),
+        "local redetection must preserve registered remote executors without enabling them"
     );
 
     // 远程 Orca（实验性）：核验后未暴露完整调度标志，必须保持 ExperimentalUnverified
