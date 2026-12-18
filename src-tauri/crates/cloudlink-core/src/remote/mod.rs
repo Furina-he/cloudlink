@@ -83,9 +83,21 @@ pub fn verify_pkce_s256(verifier: &str, challenge: &str) -> bool {
     ct_eq(&computed, challenge)
 }
 
-/// 提取令牌前 8 个可见字符作为界面辨识前缀
+/// 提取令牌前 12 个可见字符作为界面辨识前缀
 pub fn token_prefix(token: &str) -> String {
     token.chars().take(12).collect()
+}
+
+/// 提取专属地址密钥前 8 个可见字符（如 `clm_a1b2`），剩余高熵随机段绝不回显到界面或日志
+pub fn direct_secret_prefix(secret: &str) -> String {
+    secret.chars().take(8).collect()
+}
+
+/// 构造脱敏展示用的专属地址（`https://<host>/mcp/clm_xxxx••••••••`）
+pub fn format_masked_direct_url(base_url: &str, token_prefix: Option<&str>) -> String {
+    let base = base_url.trim_end_matches('/');
+    let prefix = token_prefix.filter(|p| !p.is_empty()).unwrap_or("clm_••••");
+    format!("{base}/mcp/{prefix}••••••••")
 }
 
 /// 判断一次授权更新是否属于「首次开放或扩大范围」（PRD P12a：扩围前必须经用户明确确认）
@@ -156,6 +168,18 @@ pub fn sanitize_public_text(raw: &str, max_bytes: usize) -> String {
         .expect("valid path sanitizer regex")
     });
     text = re.replace_all(&text, "[host-path]").into_owned();
+    // 抹除 MCP 专属地址路径密钥与受管令牌，防止经由错误或诊断日志回显（PRD §8.8.4）
+    static DIRECT_SECRET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let secret_re = DIRECT_SECRET_RE.get_or_init(|| {
+        regex::Regex::new(r"/mcp/[A-Za-z0-9_-]{8,}").expect("valid direct url sanitizer regex")
+    });
+    text = secret_re.replace_all(&text, "/mcp/[redacted]").into_owned();
+    static TOKEN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:clm|clk|cla|clr|clpair|clcode|clsec)_[A-Za-z0-9_-]{8,}\b")
+            .expect("valid remote token sanitizer regex")
+    });
+    text = token_re.replace_all(&text, "[redacted]").into_owned();
     // 密钥与 Token 扫描脱敏
     let scanner = secrets::Scanner::get();
     if !scanner.scan(&text).is_empty() {

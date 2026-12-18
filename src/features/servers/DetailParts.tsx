@@ -1,6 +1,6 @@
 // 全宽资源详情的公共部分：资料以查看为主，权限仍独立即时控制（P8 D6）。
 import { ChevronLeftIcon, ChevronRightIcon, InfoIcon } from "lucide-react"
-import { useEffect, type ReactNode, type RefObject } from "react"
+import { useEffect, useState, type ReactNode, type RefObject } from "react"
 import { useShallow } from "zustand/react/shallow"
 import type { Asset, Operation } from "@/bindings"
 import { ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
@@ -13,11 +13,13 @@ import { copy } from "@/lib/copy"
 import { countDeliveredForAsset, useDeliveryStore } from "@/stores/deliveries"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
+import { selectAssetRemoteSummary, useRemoteStore } from "@/stores/remote"
 import { useTargetStore } from "@/stores/targets"
 import { useSkillStore } from "@/stores/skills"
 import { useUIStore } from "@/stores/ui"
 import { AgentPicker } from "./AgentPicker"
 import { ModeToggle } from "./ModeSwitch"
+import { RemoteAssetGrantDialog } from "./RemoteAssetGrantDialog"
 import { OperationLine } from "./sections/OperationsSection"
 
 const NO_OPS: Operation[] = []
@@ -79,6 +81,8 @@ export function PermissionGroup({ asset, problems }: { asset: Asset; problems?: 
   const synced = useSyncedCount(asset)
   const targets = useTargetStore((state) => state.targets)
   const deliveries = useDeliveryStore((state) => state.byId)
+  const remoteOverview = useRemoteStore((state) => state.overview)
+  const [remoteDialogOpen, setRemoteDialogOpen] = useState(false)
   const sharedProblems = new Map<string, string>()
   for (const delivery of Object.values(deliveries)) {
     if (delivery.statusDetail?.id !== "shared-selection-mismatch" || delivery.assetIds?.includes(asset.id)) continue
@@ -88,15 +92,32 @@ export function PermissionGroup({ asset, problems }: { asset: Asset; problems?: 
     sharedProblems.set(`${delivery.envId}|${delivery.unitId ?? delivery.targetId}`, copy.deliveryFeedback.envReason(copy.env.long(delivery.envId), copy.detail.rows.sharedUnavailableHint(names)))
   }
   const selected = agents.some((agent) => asset.agent.agents.includes(agent.key))
+  const remoteEnabled = Boolean(remoteOverview?.config.enabled)
+  const remoteSummary = remoteEnabled
+    ? selectAssetRemoteSummary(remoteOverview?.clients ?? [], asset.id)
+    : undefined
   return (
-    <ListGroup id="detail-permission" title={copy.detail.groups.permission}>
-      <PrefRow label={copy.detail.rows.mode} labelId="detail-mode-label" hint={copy.row.modeShort[asset.agent.mode]}><ModeToggle asset={asset} labelledBy="detail-mode-label" /></PrefRow>
-      <PrefRow label={copy.detail.rows.agents} labelId="detail-agents-label" hint={selected && synced === 0 ? copy.detail.rows.selectedNotSynced : copy.detail.rows.agentsSynced(synced)}>
-        {agents.length > 0 ? <AgentPicker asset={asset} agents={agents} compact labelledBy="detail-agents-label" /> : known ? <Button variant="link" size="xs" className="h-auto p-0" onClick={() => useUIStore.getState().setView("agents")}>{copy.agentSection.goAgents}</Button> : null}
-      </PrefRow>
-      {[...sharedProblems].map(([key, reason]) => <ProblemRow key={key} title={copy.detail.rows.sharedUnavailable} reason={reason} />)}
-      {problems}
-    </ListGroup>
+    <>
+      <ListGroup id="detail-permission" title={copy.detail.groups.permission}>
+        <PrefRow label={copy.detail.rows.mode} labelId="detail-mode-label" hint={copy.row.modeShort[asset.agent.mode]}><ModeToggle asset={asset} labelledBy="detail-mode-label" /></PrefRow>
+        <PrefRow label={copy.detail.rows.agents} labelId="detail-agents-label" hint={selected && synced === 0 ? copy.detail.rows.selectedNotSynced : copy.detail.rows.agentsSynced(synced)}>
+          {agents.length > 0 ? <AgentPicker asset={asset} agents={agents} compact labelledBy="detail-agents-label" /> : known ? <Button variant="link" size="xs" className="h-auto p-0" onClick={() => useUIStore.getState().setView("agents")}>{copy.agentSection.goAgents}</Button> : null}
+        </PrefRow>
+        {remoteEnabled && remoteSummary && (
+          <PrefRow
+            label={copy.remote.assetDetailRowTitle}
+            hint={copy.remote.assetDetailRowHint(remoteSummary.clients.map((c) => c.name))}
+          >
+            <Button type="button" variant="outline" size="xs" onClick={() => setRemoteDialogOpen(true)}>
+              {copy.remote.assetDetailRowManage}
+            </Button>
+          </PrefRow>
+        )}
+        {[...sharedProblems].map(([key, reason]) => <ProblemRow key={key} title={copy.detail.rows.sharedUnavailable} reason={reason} />)}
+        {problems}
+      </ListGroup>
+      {remoteDialogOpen && <RemoteAssetGrantDialog asset={asset} onClose={() => setRemoteDialogOpen(false)} />}
+    </>
   )
 }
 

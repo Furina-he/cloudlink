@@ -6,7 +6,8 @@
 //! - `POST /oauth/register`（RFC 7591）
 //! - `GET /oauth/authorize`、`POST /oauth/login`（无 CORS，防跨站读取）
 //! - `POST /oauth/token`、`POST /oauth/revoke`
-//! - `POST /mcp`、`GET /mcp`、`DELETE /mcp`（Streamable HTTP MCP）
+//! - `POST /mcp`、`GET /mcp`、`DELETE /mcp`（旧版 OAuth 2.1 / Bearer 兼容入口）
+//! - `POST /mcp/<secret>`、`GET /mcp/<secret>`、`DELETE /mcp/<secret>`（P14d 专属地址直连入口）
 //!
 //! 绝不向此端口注册任何桌面管理接口、资产增删、档位切换、凭据管理或隧道配置路由。
 
@@ -388,18 +389,57 @@ pub(crate) async fn handle_http_request(
             json_response(StatusCode::OK, json!({"revoked": true}), true)
         }
 
-        // Streamable HTTP MCP 入口
-        (Method::POST, "/mcp") => handle_mcp_post(req, &headers, &issuer, &ctx, now_secs).await,
-        (Method::GET, "/mcp") => handle_mcp_get(&headers, &issuer, &ctx, now_secs),
-        (Method::DELETE, "/mcp") => handle_mcp_delete(&headers, &issuer, &ctx, now_secs),
-
-        // 其余路径一律返回脱敏 404（禁止暴露任何管理面或内部路径）
-        _ => json_response(
-            StatusCode::NOT_FOUND,
-            json!({"error": "not_found"}),
-            true,
-        ),
+        // Streamable HTTP MCP 入口（兼容 `/mcp` 与 P14d 专属地址 `/mcp/<secret>`）
+        (method, path_str) => {
+            if let Some(direct_secret) = parse_mcp_route(path_str) {
+                match method {
+                    Method::POST => {
+                        handle_mcp_post(req, &headers, &issuer, direct_secret, &ctx, now_secs).await
+                    }
+                    Method::GET => handle_mcp_get(&headers, &issuer, direct_secret, &ctx, now_secs),
+                    Method::DELETE => handle_mcp_delete(&headers, &issuer, direct_secret, &ctx, now_secs),
+                    _ => json_response(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        json!({"error": "method_not_allowed"}),
+                        true,
+                    ),
+                }
+            } else {
+                // 其余路径一律返回脱敏 404（禁止暴露任何管理面或内部路径）
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({"error": "not_found"}),
+                    true,
+                )
+            }
+        }
     }
+}
+
+/// 识别 MCP 路由：`"/mcp"` -> `Some(None)`；`"/mcp/<secret>"` -> `Some(Some(secret))`；其余 -> `None`
+fn parse_mcp_route(path: &str) -> Option<Option<&str>> {
+    if path == "/mcp" {
+        return Some(None);
+    }
+    let secret = path.strip_prefix("/mcp/")?;
+    if secret.is_empty()
+        || secret.contains('/')
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(Some(secret))
+}
+
+fn unauthorized_direct_mcp_response() -> Response<HttpBody> {
+    // 专属地址鉴权失败不返回 WWW-Authenticate OAuth 跳转，也绝不回显路径密钥
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "unauthorized", "message": "Invalid or revoked MCP endpoint"}),
+        true,
+    )
 }
 
 fn unauthorized_mcp_response(issuer: &str) -> Response<HttpBody> {
@@ -425,9 +465,17 @@ async fn handle_mcp_post(
     req: Request<Incoming>,
     headers: &HeaderMap,
     issuer: &str,
+    direct_secret: Option<&str>,
     ctx: &Arc<McpToolContext>,
     now_secs: i64,
 ) -> Response<HttpBody> {
+    let unauthorized = || {
+        if direct_secret.is_some() {
+            unauthorized_direct_mcp_response()
+        } else {
+            unauthorized_mcp_response(issuer)
+        }
+    };
     let Ok(body) = read_bounded_body(req).await else {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -459,8 +507,14 @@ async fn handle_mcp_post(
                 true,
             );
         }
-        let authed = oauth::authenticate_bearer(&db, auth_header, now_secs).ok().flatten();
-        (authed, cfg.allow_unauthenticated_initialize)
+        if let Some(secret) = direct_secret {
+            let authed = oauth::authenticate_direct_secret(&db, secret, now_secs).ok().flatten();
+            // 专属地址入口自带访问凭证，无效或已重置的密钥一律拒绝，不适用旧版未认证 initialize 开关
+            (authed, false)
+        } else {
+            let authed = oauth::authenticate_bearer(&db, auth_header, now_secs).ok().flatten();
+            (authed, cfg.allow_unauthenticated_initialize)
+        }
     };
 
     if client_opt.is_none() {
@@ -480,7 +534,7 @@ async fn handle_mcp_post(
                 true,
             );
         }
-        return unauthorized_mcp_response(issuer);
+        return unauthorized();
     }
 
     let client = client_opt.unwrap();
@@ -493,7 +547,7 @@ async fn handle_mcp_post(
     // 接收客户端对服务器发起的 `elicitation/create` JSON-RPC 响应（无 method，有 id + result/error）
     if method_opt.is_none() && rpc_id.is_some() && (rpc.get("result").is_some() || rpc.get("error").is_some()) {
         if !validate_optional_session(headers, ctx, &client.id, now_secs) {
-            return unauthorized_mcp_response(issuer);
+            return unauthorized();
         }
         if let Some(broker) = ctx.consent_verifier.elicitation_broker()
             && broker.resolve_response(&client.id, session_id_hdr.as_deref(), &rpc)
@@ -590,14 +644,19 @@ async fn handle_mcp_post(
             }
             resp
         }
-        "ping" => json_response(
-            StatusCode::OK,
-            json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-            true,
-        ),
+        "ping" => {
+            if !validate_optional_session(headers, ctx, &client.id, now_secs) {
+                return unauthorized();
+            }
+            json_response(
+                StatusCode::OK,
+                json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                true,
+            )
+        }
         "tools/list" => {
             if !validate_optional_session(headers, ctx, &client.id, now_secs) {
-                return unauthorized_mcp_response(issuer);
+                return unauthorized();
             }
             let tools = {
                 let db = ctx.db.lock().unwrap();
@@ -613,7 +672,7 @@ async fn handle_mcp_post(
             let (session_ok, supports_elicitation) =
                 resolve_session_elicitation(headers, ctx, &client, now_secs);
             if !session_ok {
-                return unauthorized_mcp_response(issuer);
+                return unauthorized();
             }
             let params = rpc.get("params").cloned().unwrap_or(Value::Null);
             let Some(tool_name) = params.get("name").and_then(Value::as_str).map(String::from) else {
@@ -760,20 +819,41 @@ fn resolve_session_elicitation(
 fn handle_mcp_get(
     headers: &HeaderMap,
     issuer: &str,
+    direct_secret: Option<&str>,
     ctx: &Arc<McpToolContext>,
     now_secs: i64,
 ) -> Response<HttpBody> {
+    let unauthorized = || {
+        if direct_secret.is_some() {
+            unauthorized_direct_mcp_response()
+        } else {
+            unauthorized_mcp_response(issuer)
+        }
+    };
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let client = {
         let db = ctx.db.lock().unwrap();
-        let Ok(Some(client)) = oauth::authenticate_bearer(&db, auth_header, now_secs) else {
-            return unauthorized_mcp_response(issuer);
+        let cfg = db.get_remote_config().unwrap_or_default();
+        if !cfg.enabled {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "remote_disabled"}),
+                true,
+            );
+        }
+        let authed = if let Some(secret) = direct_secret {
+            oauth::authenticate_direct_secret(&db, secret, now_secs)
+        } else {
+            oauth::authenticate_bearer(&db, auth_header, now_secs)
+        };
+        let Ok(Some(client)) = authed else {
+            return unauthorized();
         };
         client
     };
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
         if !validate_optional_session(headers, ctx, &client.id, now_secs) {
-            return unauthorized_mcp_response(issuer);
+            return unauthorized();
         }
         if let Some(broker) = ctx.consent_verifier.elicitation_broker() {
             let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
@@ -813,13 +893,34 @@ fn handle_mcp_get(
 fn handle_mcp_delete(
     headers: &HeaderMap,
     issuer: &str,
+    direct_secret: Option<&str>,
     ctx: &Arc<McpToolContext>,
     now_secs: i64,
 ) -> Response<HttpBody> {
+    let unauthorized = || {
+        if direct_secret.is_some() {
+            unauthorized_direct_mcp_response()
+        } else {
+            unauthorized_mcp_response(issuer)
+        }
+    };
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let db = ctx.db.lock().unwrap();
-    let Ok(Some(client)) = oauth::authenticate_bearer(&db, auth_header, now_secs) else {
-        return unauthorized_mcp_response(issuer);
+    let cfg = db.get_remote_config().unwrap_or_default();
+    if !cfg.enabled {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "remote_disabled"}),
+            true,
+        );
+    }
+    let authed = if let Some(secret) = direct_secret {
+        oauth::authenticate_direct_secret(&db, secret, now_secs)
+    } else {
+        oauth::authenticate_bearer(&db, auth_header, now_secs)
+    };
+    let Ok(Some(client)) = authed else {
+        return unauthorized();
     };
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
         && let Ok(Some(sess)) = db.get_remote_session(sid)
@@ -1987,6 +2088,410 @@ mod tests {
         .await;
         let s2: Value = serde_json::from_str(&s2_body).unwrap();
         assert_eq!(s2["result"]["structuredContent"]["totalVisible"], json!(0));
+
+        server.stop();
+    }
+
+    async fn http_call_with_session(
+        port: u16,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        session_id: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, HashMap<String, String>, String) {
+        crate::remote::ensure_tls_provider();
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let mut req = client.request(method.parse().unwrap(), url);
+        if let Some(a) = auth {
+            req = req.header("Authorization", a);
+        }
+        if let Some(sid) = session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        if let Some(b) = body {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(serde_json::to_vec(&b).unwrap());
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        let hdrs = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        let text = resp.text().await.unwrap();
+        (status, hdrs, text)
+    }
+
+    #[tokio::test]
+    async fn p14d_direct_url_mcp_roundtrip_sharing_isolation_consent_reset_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::isolated_in(dir.path());
+        let db = Arc::new(std::sync::Mutex::new(Db::open_in_memory().unwrap()));
+        let hk = Asset::Vps(crate::testkit::hk_edge());
+        let sg = Asset::Vps(crate::testkit::sg_db());
+        let now = 1_766_200_000;
+
+        let (direct1_id, secret1, direct2_id, secret2, bearer_legacy) = {
+            let db_g = db.lock().unwrap();
+            db_g.put_remote_config(&RemoteConfig {
+                enabled: true,
+                allow_unauthenticated_initialize: true,
+                ..Default::default()
+            })
+            .unwrap();
+            db_g.upsert_asset(&hk).unwrap();
+            db_g.upsert_asset(&sg).unwrap();
+            let (d1, s1) = oauth::create_direct_url_client(&db_g, "默认专属地址", true, now).unwrap();
+            let (d2, s2) = oauth::create_direct_url_client(&db_g, "独立只读地址", false, now).unwrap();
+            let (mut leg, b_tok, _) = oauth::create_remote_client(
+                &db_g,
+                "Legacy Bearer",
+                RemoteClientPreset::Orca,
+                RemoteAuthMethod::Bearer,
+                now,
+            )
+            .unwrap();
+            leg.asset_grants.push(RemoteAssetGrant {
+                asset_id: hk.id().into(),
+                allow_read: true,
+                allow_query: true,
+                allow_change: false,
+                allow_dangerous: false,
+                include_future_scope: false,
+                return_scope: RemoteReturnScope::Full,
+            });
+            db_g.upsert_remote_client(&leg).unwrap();
+            (d1.id, s1, d2.id, s2, b_tok.unwrap())
+        };
+
+        let consent = Arc::new(ToggleConsent(Mutex::new(Consent::Unverified)));
+        let overview_cache = crate::remote::tools::OverviewCache::default();
+        let ctx = Arc::new(McpToolContext {
+            paths,
+            db: Arc::clone(&db),
+            infra_executor: Arc::new(FakeInfra),
+            consent_verifier: Arc::clone(&consent) as Arc<dyn RemoteConsentVerifier>,
+            delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
+            overview_cache: overview_cache.clone(),
+            desktop_bridge: None,
+        });
+        let issuer = Arc::new(Mutex::new(Some("https://direct-test.example.com".into())));
+        let mut server = start_public_server(0, issuer, ctx).await.unwrap();
+        let port = server.addr.port();
+
+        // 1. 专属地址密钥绝不能充当旧版 /mcp Bearer 令牌
+        let (cross_st, _, _) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&format!("Bearer {secret1}")),
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(cross_st, 401);
+
+        // 2. 无效专属地址返回 401、不返回 OAuth WWW-Authenticate、且绝不回显路径密钥
+        let bad_secret = "clm_invalid_secret_value_should_never_echo_999";
+        let (bad_st, bad_hdrs, bad_body) = http_call(
+            port,
+            "POST",
+            &format!("/mcp/{bad_secret}"),
+            None,
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})),
+        )
+        .await;
+        assert_eq!(bad_st, 401);
+        assert!(!bad_hdrs.contains_key("www-authenticate"));
+        assert!(!bad_body.contains(bad_secret));
+
+        // 3. 脱敏函数必须隐藏 /mcp/<secret> 与 clm_... 密钥
+        let redacted = sanitize_public_text(
+            &format!("failed calling https://demo.trycloudflare.com/mcp/{secret1} with token {secret1}"),
+            512,
+        );
+        assert!(!redacted.contains(&secret1));
+        assert!(redacted.contains("/mcp/[redacted]"));
+
+        // 4. 初始空范围：仅凭 URL 即可初始化与列工具，返回空资产集合，无需账号/OAuth/配对码/额外请求头
+        let path1 = format!("/mcp/{secret1}");
+        let (init_st, init_hdrs, init_body) = http_call(
+            port,
+            "POST",
+            &path1,
+            None,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "elicitation": { "form": {} } },
+                    "clientInfo": { "name": "ChatApp A", "version": "1.0" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(init_st, 200, "{init_body}");
+        let sid_a = init_hdrs.get("mcp-session-id").expect("session id").clone();
+
+        let (_, _, list_empty_body) = http_call_with_session(
+            port,
+            "POST",
+            &path1,
+            None,
+            Some(&sid_a),
+            Some(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
+        )
+        .await;
+        let list_empty: Value = serde_json::from_str(&list_empty_body).unwrap();
+        let tool_names: Vec<&str> = list_empty["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"infra_query"));
+        assert!(!tool_names.contains(&"infra_exec"));
+
+        // 5. 为地址 1 开放 hk_edge（read/query/change），为地址 2 开放 sg_db（read/query）
+        {
+            let db_g = db.lock().unwrap();
+            let mut c1 = db_g.require_remote_client(&direct1_id).unwrap();
+            c1.asset_grants.push(RemoteAssetGrant {
+                asset_id: hk.id().into(),
+                allow_read: true,
+                allow_query: true,
+                allow_change: true,
+                allow_dangerous: false,
+                include_future_scope: false,
+                return_scope: RemoteReturnScope::Full,
+            });
+            db_g.upsert_remote_client(&c1).unwrap();
+            let mut c2 = db_g.require_remote_client(&direct2_id).unwrap();
+            c2.asset_grants.push(RemoteAssetGrant {
+                asset_id: sg.id().into(),
+                allow_read: true,
+                allow_query: true,
+                allow_change: false,
+                allow_dangerous: false,
+                include_future_scope: false,
+                return_scope: RemoteReturnScope::Full,
+            });
+            db_g.upsert_remote_client(&c2).unwrap();
+        }
+        overview_cache.clear();
+
+        // 第二个应用使用同一地址 1 初始化，共享权限与撤销状态
+        let (init_b_st, init_b_hdrs, _) = http_call(
+            port,
+            "POST",
+            &path1,
+            None,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "ChatApp B", "version": "2.0" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(init_b_st, 200);
+        let sid_b = init_b_hdrs.get("mcp-session-id").expect("session id b").clone();
+        assert_ne!(sid_a, sid_b);
+
+        // 两应用均可执行获准查询 hk_edge，且不可见 sg_db
+        for sid in [&sid_a, &sid_b] {
+            let (q_st, _, q_body) = http_call_with_session(
+                port,
+                "POST",
+                &path1,
+                None,
+                Some(sid),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "infra_query",
+                        "arguments": { "assetId": hk.id(), "command": "uptime" }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(q_st, 200);
+            let qv: Value = serde_json::from_str(&q_body).unwrap();
+            assert_eq!(qv["result"]["isError"], json!(false), "{qv}");
+        }
+
+        // 独立地址 2 仅可见 sg_db，访问 hk_edge 被拒绝
+        let path2 = format!("/mcp/{secret2}");
+        let (_, h2, _) = http_call(
+            port,
+            "POST",
+            &path2,
+            None,
+            Some(json!({"jsonrpc": "2.0", "id": 12, "method": "initialize", "params": {}})),
+        )
+        .await;
+        let sid_2 = h2.get("mcp-session-id").unwrap().clone();
+        let (_, _, denied_hk_body) = http_call_with_session(
+            port,
+            "POST",
+            &path2,
+            None,
+            Some(&sid_2),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "infra_query", "arguments": { "assetId": hk.id(), "command": "uptime" } }
+            })),
+        )
+        .await;
+        let denied_hk: Value = serde_json::from_str(&denied_hk_body).unwrap();
+        assert_eq!(denied_hk["result"]["isError"], json!(true));
+
+        // 6. 需确认变更遵循 §8.8.2：无法核实单次同意时暂停，核实 Consent::Once 后放行
+        let (_, _, paused_body) = http_call_with_session(
+            port,
+            "POST",
+            &path1,
+            None,
+            Some(&sid_a),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "command": "systemctl reload nginx" } }
+            })),
+        )
+        .await;
+        let paused_val: Value = serde_json::from_str(&paused_body).unwrap();
+        assert_eq!(paused_val["result"]["isError"], json!(true));
+
+        *consent.0.lock().unwrap() = Consent::Once;
+        let (_, _, approved_body) = http_call_with_session(
+            port,
+            "POST",
+            &path1,
+            None,
+            Some(&sid_a),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "command": "systemctl reload nginx" } }
+            })),
+        )
+        .await;
+        let approved_val: Value = serde_json::from_str(&approved_body).unwrap();
+        assert_eq!(approved_val["result"]["isError"], json!(false), "{approved_val}");
+
+        // 7. 重置地址 1：旧地址和旧会话立即 401；新地址配合旧 Mcp-Session-Id 仍 401；新会话沿用原授权
+        let secret1_new = {
+            let db_g = db.lock().unwrap();
+            let (_client, new_plain, old_hashes) =
+                oauth::reset_direct_url_secret(&db_g, &direct1_id, now + 10).unwrap();
+            assert!(!old_hashes.is_empty());
+            new_plain
+        };
+        let (old_st, _, _) = http_call_with_session(
+            port,
+            "POST",
+            &path1,
+            None,
+            Some(&sid_a),
+            Some(json!({"jsonrpc": "2.0", "id": 16, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(old_st, 401);
+
+        let path1_new = format!("/mcp/{secret1_new}");
+        let (stale_sid_st, _, _) = http_call_with_session(
+            port,
+            "POST",
+            &path1_new,
+            None,
+            Some(&sid_b),
+            Some(json!({"jsonrpc": "2.0", "id": 17, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(stale_sid_st, 401);
+
+        let (fresh_init_st, fresh_hdrs, _) = http_call(
+            port,
+            "POST",
+            &path1_new,
+            None,
+            Some(json!({"jsonrpc": "2.0", "id": 18, "method": "initialize", "params": {}})),
+        )
+        .await;
+        assert_eq!(fresh_init_st, 200);
+        let sid_fresh = fresh_hdrs.get("mcp-session-id").unwrap().clone();
+        let (_, _, q_after_reset) = http_call_with_session(
+            port,
+            "POST",
+            &path1_new,
+            None,
+            Some(&sid_fresh),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "tools/call",
+                "params": { "name": "infra_query", "arguments": { "assetId": hk.id(), "command": "uptime" } }
+            })),
+        )
+        .await;
+        let q_after_val: Value = serde_json::from_str(&q_after_reset).unwrap();
+        assert_eq!(q_after_val["result"]["isError"], json!(false), "{q_after_val}");
+
+        // 8. 撤销地址 1 后其新地址失效，独立地址 2 与旧版 /mcp Bearer 仍正常工作
+        {
+            let db_g = db.lock().unwrap();
+            let mut c1 = db_g.require_remote_client(&direct1_id).unwrap();
+            c1.revoked = true;
+            db_g.revoke_tokens_for_client(&c1.id).unwrap();
+            db_g.upsert_remote_client(&c1).unwrap();
+        }
+        let (rev_st, _, _) = http_call_with_session(
+            port,
+            "POST",
+            &path1_new,
+            None,
+            Some(&sid_fresh),
+            Some(json!({"jsonrpc": "2.0", "id": 20, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(rev_st, 401);
+
+        let (d2_ok, _, _) = http_call_with_session(
+            port,
+            "POST",
+            &path2,
+            None,
+            Some(&sid_2),
+            Some(json!({"jsonrpc": "2.0", "id": 21, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(d2_ok, 200);
+
+        let (leg_ok, _, _) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&format!("Bearer {bearer_legacy}")),
+            Some(json!({"jsonrpc": "2.0", "id": 22, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(leg_ok, 200);
 
         server.stop();
     }

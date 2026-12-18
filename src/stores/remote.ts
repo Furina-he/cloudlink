@@ -2,6 +2,8 @@
 import { create } from "zustand"
 
 import type {
+  CopyDirectUrlResult,
+  CreateDirectUrlRequest,
   CreateRemoteClientRequest,
   CreateRemoteClientResult,
   IpcError,
@@ -11,6 +13,7 @@ import type {
   RemoteOverview,
   RemoteProjectGrant,
   RemoteRevokeAllResult,
+  ResetDirectUrlResult,
   SetAssetRemoteGrantRequest,
   TestRemoteClientResult,
   UpdateRemoteClientGrantsRequest,
@@ -39,6 +42,19 @@ export function hasAnyProjectGrant(grant?: RemoteProjectGrant | null): boolean {
     grant.allowWsEdit ||
     grant.allowWsExec ||
     grant.allowDelegate
+  )
+}
+
+export function formatMaskedDirectUrl(baseUrl: string | undefined, tokenPrefix?: string): string | undefined {
+  if (!baseUrl || !baseUrl.startsWith("https://")) return undefined
+  const clean = baseUrl.replace(/\/+$/, "")
+  const prefix = tokenPrefix && tokenPrefix.length > 0 ? tokenPrefix : "clm_••••"
+  return `${clean}/mcp/${prefix}••••••••`
+}
+
+export function selectProjectRemoteClients(clients: RemoteClient[], projectId: string): RemoteClient[] {
+  return clients.filter(
+    (c) => !c.revoked && c.projectGrants.some((g) => g.projectId === projectId && hasAnyProjectGrant(g))
   )
 }
 
@@ -119,6 +135,9 @@ interface RemoteState {
   startServer: () => Promise<RemoteOverview>
   stopServer: () => Promise<RemoteOverview>
   createClient: (req: CreateRemoteClientRequest) => Promise<CreateRemoteClientResult>
+  createDirectUrl: (req: CreateDirectUrlRequest) => Promise<RemoteClient>
+  copyDirectUrl: (clientId: string) => Promise<CopyDirectUrlResult>
+  resetDirectUrl: (clientId: string) => Promise<ResetDirectUrlResult>
   updateClientGrants: (req: UpdateRemoteClientGrantsRequest) => Promise<RemoteClient>
   setAssetGrant: (req: SetAssetRemoteGrantRequest) => Promise<RemoteClient>
   testClient: (clientId: string) => Promise<TestRemoteClientResult>
@@ -210,6 +229,42 @@ export const useRemoteStore = create<RemoteState>()((set, get) => ({
       return result
     } catch (e) {
       throw toIpcError(e)
+    }
+  },
+
+  createDirectUrl: async (req) => {
+    set({ busy: true })
+    try {
+      const client = await ipc.createRemoteDirectUrl(req)
+      await get().refresh()
+      return client
+    } catch (e) {
+      throw toIpcError(e)
+    } finally {
+      set({ busy: false })
+    }
+  },
+
+  copyDirectUrl: async (clientId) => {
+    try {
+      const result = await ipc.copyRemoteDirectUrl(clientId)
+      void get().refresh()
+      return result
+    } catch (e) {
+      throw toIpcError(e)
+    }
+  },
+
+  resetDirectUrl: async (clientId) => {
+    set({ busy: true })
+    try {
+      const result = await ipc.resetRemoteDirectUrl(clientId)
+      await get().refresh()
+      return result
+    } catch (e) {
+      throw toIpcError(e)
+    } finally {
+      set({ busy: false })
     }
   },
 

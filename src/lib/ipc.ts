@@ -20,6 +20,8 @@ import type {
   CompilePreview,
   CompileStatus,
   ConnectionTestRequest,
+  CopyDirectUrlResult,
+  CreateDirectUrlRequest,
   CreateRemoteClientRequest,
   CreateRemoteClientResult,
   DelegateTaskRequest,
@@ -75,6 +77,7 @@ import type {
   RemoteConfigPatch,
   RemoteOverview,
   RemoteRevokeAllResult,
+  ResetDirectUrlResult,
   ResolveHubConflictRequest,
   SaveOfflineCloudAdapterRequest,
   SaveResult,
@@ -265,6 +268,12 @@ export const ipc = {
   stopRemoteServer: () => invoke<RemoteOverview>("stop_remote_server"),
   createRemoteClient: (req: CreateRemoteClientRequest) =>
     invoke<CreateRemoteClientResult>("create_remote_client", { req }),
+  createRemoteDirectUrl: (req: CreateDirectUrlRequest) =>
+    invoke<RemoteClient>("create_remote_direct_url", { req }),
+  copyRemoteDirectUrl: (clientId: string) =>
+    invoke<CopyDirectUrlResult>("copy_remote_direct_url", { clientId }),
+  resetRemoteDirectUrl: (clientId: string) =>
+    invoke<ResetDirectUrlResult>("reset_remote_direct_url", { clientId }),
   updateRemoteClientGrants: (req: UpdateRemoteClientGrantsRequest) =>
     invoke<RemoteClient>("update_remote_client_grants", { req }),
   setAssetRemoteGrant: (req: SetAssetRemoteGrantRequest) =>

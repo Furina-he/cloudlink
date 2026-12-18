@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest"
 
 import type { RemoteAssetGrant, RemoteClient, RemoteProjectGrant } from "@/bindings"
 import {
+  formatMaskedDirectUrl,
   isAssetGrantExpanding,
   isClientGrantsExpanding,
   selectAssetRemoteSummary,
+  selectProjectRemoteClients,
 } from "./remote"
 
 function makeClient(overrides: Partial<RemoteClient> = {}): RemoteClient {
@@ -13,6 +15,7 @@ function makeClient(overrides: Partial<RemoteClient> = {}): RemoteClient {
     name: "Claude 手机端",
     preset: "claude",
     authMethod: "oauth-pkce",
+    isDefault: false,
     revoked: false,
     capabilities: {
       verified: true,
@@ -95,5 +98,47 @@ describe("remote store selectors", () => {
     expect(
       isClientGrantsExpanding(client, [], [{ ...projectGrant, returnScope: "full" }])
     ).toBe(true)
+  })
+
+  it("formats masked direct URLs strictly for HTTPS origins and selects active project clients", () => {
+    expect(formatMaskedDirectUrl("http://127.0.0.1:47921", "clm_7k2p")).toBeUndefined()
+    expect(formatMaskedDirectUrl(undefined, "clm_7k2p")).toBeUndefined()
+    expect(formatMaskedDirectUrl("https://quiet-steel-demo.trycloudflare.com/", "clm_7k2p")).toBe(
+      "https://quiet-steel-demo.trycloudflare.com/mcp/clm_7k2p••••••••"
+    )
+    expect(formatMaskedDirectUrl("https://hub.example.test", undefined)).toBe(
+      "https://hub.example.test/mcp/clm_••••" + "••••••••"
+    )
+
+    const grant: RemoteProjectGrant = {
+      projectId: "prj_web",
+      allowMetadata: true,
+      allowMemory: true,
+      allowHandoff: false,
+      allowWsRead: false,
+      allowWsEdit: false,
+      allowWsExec: false,
+      allowDelegate: false,
+      delegateOnly: false,
+      returnScope: "full",
+    }
+    const direct = makeClient({
+      id: "rc_direct",
+      name: "默认专属地址",
+      authMethod: "direct-url",
+      isDefault: true,
+      tokenPrefix: "clm_7k2p",
+      projectGrants: [grant],
+    })
+    const revokedDirect = makeClient({
+      id: "rc_revoked",
+      name: "旧专属地址",
+      authMethod: "direct-url",
+      revoked: true,
+      projectGrants: [grant],
+    })
+    expect(selectProjectRemoteClients([direct, revokedDirect], "prj_web").map((c) => c.id)).toEqual([
+      "rc_direct",
+    ])
   })
 })

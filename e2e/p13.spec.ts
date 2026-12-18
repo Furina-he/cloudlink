@@ -38,7 +38,8 @@ test.describe("P13 自托管 Hub、离机能力、云平台官方 API 与远程�
     await page.getByRole("button", { name: "撤回 Hub 公钥" }).first().click()
     await expect(toastText(page, /已从「.+」撤回 Hub 专属公钥/)).toBeVisible()
 
-    // 新建客户端 -> 断开 Hub -> 撤销客户端 -> 诚实标为「撤销待同步」
+    // 展开兼容设置新建旧版客户端 -> 断开 Hub -> 撤销客户端 -> 诚实标为「撤销待同步」
+    await page.getByRole("button", { name: /兼容设置（旧版 OAuth \/ Bearer 连接）/ }).click()
     await page.getByRole("button", { name: "连接客户端" }).click()
     const newClient = page.getByRole("dialog", { name: "连接远程客户端" })
     await newClient.getByLabel("客户端名称").fill("手机端测试")

@@ -113,7 +113,10 @@ function ClientAssetRow({
         <span className="text-[13px] font-medium">
           {client.name}{" "}
           <span className="text-xs font-normal text-muted-foreground">
-            · {copy.remote.preset[client.preset]} · {copy.remote.authMethodShort[client.authMethod]}
+            ·{" "}
+            {client.authMethod === "direct-url"
+              ? copy.remote.directUrlMeta(client.tokenPrefix)
+              : `${copy.remote.preset[client.preset]} · ${copy.remote.authMethodShort[client.authMethod]}`}
           </span>
         </span>
         <Select
@@ -198,6 +201,17 @@ function ClientAssetRow({
 export function RemoteAssetGrantDialog({ asset, onClose }: { asset: Asset; onClose: () => void }) {
   const clients = useRemoteStore((s) => s.overview?.clients ?? [])
   const activeClients = useMemo(() => clients.filter((c) => !c.revoked), [clients])
+  const activeDirect = useMemo(
+    () =>
+      activeClients
+        .filter((c) => c.authMethod === "direct-url")
+        .sort((a, b) => (a.isDefault === b.isDefault ? 0 : a.isDefault ? -1 : 1)),
+    [activeClients]
+  )
+  const activeLegacy = useMemo(
+    () => activeClients.filter((c) => c.authMethod !== "direct-url"),
+    [activeClients]
+  )
   const isAutoCloud =
     asset.type === "cli" &&
     ((asset.cliProvider === "github" && asset.github?.mode === "auto") ||
@@ -236,16 +250,40 @@ export function RemoteAssetGrantDialog({ asset, onClose }: { asset: Asset; onClo
                 </Button>
               </div>
             ) : (
-              <ListGroup id="asset-remote-clients" title={copy.remote.clientsTitle} count={activeClients.length}>
-                {activeClients.map((client) => (
-                  <ClientAssetRow
-                    key={`${client.id}-${client.revision}`}
-                    client={client}
-                    asset={asset}
-                    isAutoCloud={isAutoCloud}
-                  />
-                ))}
-              </ListGroup>
+              <>
+                {activeDirect.length > 0 && (
+                  <ListGroup
+                    id="asset-remote-direct"
+                    title={copy.remote.rowDialogDirectGroup}
+                    count={activeDirect.length}
+                  >
+                    {activeDirect.map((client) => (
+                      <ClientAssetRow
+                        key={`${client.id}-${client.revision}`}
+                        client={client}
+                        asset={asset}
+                        isAutoCloud={isAutoCloud}
+                      />
+                    ))}
+                  </ListGroup>
+                )}
+                {activeLegacy.length > 0 && (
+                  <ListGroup
+                    id="asset-remote-legacy"
+                    title={copy.remote.rowDialogLegacyGroup}
+                    count={activeLegacy.length}
+                  >
+                    {activeLegacy.map((client) => (
+                      <ClientAssetRow
+                        key={`${client.id}-${client.revision}`}
+                        client={client}
+                        asset={asset}
+                        isAutoCloud={isAutoCloud}
+                      />
+                    ))}
+                  </ListGroup>
+                )}
+              </>
             )}
           </div>
         </ScrollArea>

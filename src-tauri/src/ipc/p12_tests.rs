@@ -73,6 +73,12 @@ fn p12a_remote_defaults_off_named_token_isolated_in_vault_and_scope_confirmation
     assert!(started.status.running);
     assert!(started.status.listen_addr.is_some());
     assert!(started.status.public_url.is_some());
+    // P14d：开启远程接入后自动创建一条默认专属地址且初始开放范围为空
+    assert_eq!(started.clients.len(), 1);
+    assert_eq!(started.clients[0].auth_method, RemoteAuthMethod::DirectUrl);
+    assert!(started.clients[0].is_default);
+    assert!(started.clients[0].asset_grants.is_empty());
+    assert!(started.clients[0].project_grants.is_empty());
 
     // 创建一台已验证服务器：新增资源绝不自动开放给远程客户端
     let saved_asset = f.seed_ready_server();
@@ -200,10 +206,10 @@ fn p12a_remote_defaults_off_named_token_isolated_in_vault_and_scope_confirmation
         .unwrap();
     assert!(c_after.asset_grant(&asset_id2).is_none());
 
-    // 全局吊销并轮换全部令牌
+    // 全局吊销并轮换全部令牌（含自动创建的默认专属地址 + 本测试创建的 Bearer 客户端）
     let rotated = f.backend.revoke_all_remote_tokens().unwrap();
-    assert_eq!(rotated.revoked_clients, 1);
-    assert!(rotated.revoked_tokens >= 1);
+    assert_eq!(rotated.revoked_clients, 2);
+    assert!(rotated.revoked_tokens >= 2);
 
     // reset_data 会停止远程服务并清空所有 P12 表
     f.backend.reset_data().unwrap();
@@ -663,4 +669,222 @@ fn p12c_background_delegation_watcher_tracks_existing_exited_run_without_caller_
     }
 
     f.backend.stop_execution();
+}
+
+#[test]
+fn p14d_direct_url_upgrade_isolation_https_copy_quick_change_reset_and_hub_pending_sync() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crate::model::hub::{HubSyncState, RemoteRunningMode};
+    use crate::model::misc::ActivityQuery;
+    use crate::paths::Paths;
+    use crate::remote::tunnel::{RunningTunnel, TunnelRuntime};
+
+    struct SwapUrlTunnel {
+        alive: Arc<AtomicBool>,
+        url: String,
+    }
+    impl RunningTunnel for SwapUrlTunnel {
+        fn public_url(&self) -> Option<String> {
+            Some(self.url.clone())
+        }
+        fn poll_alive(&mut self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+        fn stop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct SwapUrlRuntime {
+        next_url: Mutex<String>,
+        current_alive: Mutex<Arc<AtomicBool>>,
+    }
+    impl TunnelRuntime for SwapUrlRuntime {
+        fn detect(&self, _paths: &Paths) -> CloudflaredStatus {
+            CloudflaredStatus {
+                installed: true,
+                path: Some("fake-cloudflared".into()),
+                version: Some("cloudflared 2026.2.1".into()),
+                managed: true,
+                downloading: false,
+                error_id: None,
+            }
+        }
+        fn download(&self, paths: &Paths) -> std::result::Result<CloudflaredStatus, String> {
+            Ok(self.detect(paths))
+        }
+        fn spawn_tunnel(
+            &self,
+            _binary: &Path,
+            _local_port: u16,
+            _mode: RemoteTunnelMode,
+            _named_token: Option<&str>,
+            _named_hostname: Option<&str>,
+        ) -> std::result::Result<Box<dyn RunningTunnel>, String> {
+            let alive = Arc::new(AtomicBool::new(true));
+            *self.current_alive.lock().unwrap() = Arc::clone(&alive);
+            Ok(Box::new(SwapUrlTunnel {
+                alive,
+                url: self.next_url.lock().unwrap().clone(),
+            }))
+        }
+    }
+
+    let f = Fixture::new();
+    let asset = f.seed_ready_server();
+    let asset_id = asset.id().to_string();
+
+    // 1. 模拟从 v0.9.0 升级：预先存在带授权的旧版 Bearer 客户端，开启远程后新生成的默认专属地址绝不合并旧授权
+    let legacy = f
+        .backend
+        .create_remote_client(CreateRemoteClientRequest {
+            name: "旧版客户端".into(),
+            preset: RemoteClientPreset::Orca,
+            auth_method: RemoteAuthMethod::Bearer,
+        })
+        .unwrap();
+    f.backend
+        .set_asset_remote_grant(SetAssetRemoteGrantRequest {
+            client_id: legacy.client.id.clone(),
+            asset_id: asset_id.clone(),
+            expected_revision: Some(legacy.client.revision),
+            grant: Some(RemoteAssetGrant {
+                asset_id: asset_id.clone(),
+                allow_read: true,
+                allow_query: true,
+                allow_change: false,
+                allow_dangerous: false,
+                include_future_scope: false,
+                return_scope: RemoteReturnScope::Full,
+            }),
+            confirmed_scope_expansion: true,
+        })
+        .unwrap();
+
+    let rt = Arc::new(SwapUrlRuntime {
+        next_url: Mutex::new("https://first-quick.trycloudflare.com".into()),
+        current_alive: Mutex::new(Arc::new(AtomicBool::new(false))),
+    });
+    f.backend
+        .set_tunnel_runtime_for_test(Arc::clone(&rt) as Arc<dyn TunnelRuntime>, 20);
+
+    let enabled = f
+        .backend
+        .update_remote_config(RemoteConfigPatch {
+            enabled: Some(true),
+            tunnel_mode: Some(RemoteTunnelMode::Quick),
+            ..Default::default()
+        })
+        .unwrap();
+    let default_direct = enabled
+        .clients
+        .iter()
+        .find(|c| c.auth_method == RemoteAuthMethod::DirectUrl && c.is_default)
+        .expect("default direct url created");
+    assert!(default_direct.asset_grants.is_empty());
+    assert!(default_direct.project_grants.is_empty());
+    assert!(!enabled.status.public_url_changed);
+
+    // 2. 主动复制返回完整 HTTPS URL，且 SQLite 与活动日志中绝不出现明文密钥
+    let copied = f.backend.copy_remote_direct_url(&default_direct.id).unwrap();
+    assert!(copied.url.starts_with("https://first-quick.trycloudflare.com/mcp/clm_"));
+    let secret_v1 = copied.url.rsplit("/mcp/").next().unwrap().to_string();
+    assert!(!copied.masked_url.contains(&secret_v1));
+    let raw_db = fs::read(f.paths.db_file()).unwrap();
+    assert!(!raw_db.windows(secret_v1.len()).any(|w| w == secret_v1.as_bytes()));
+    let activities = f
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 50,
+            kinds: None,
+            asset_id: None,
+        })
+        .unwrap();
+    for item in &activities {
+        let serialized = serde_json::to_string(item).unwrap();
+        assert!(!serialized.contains(&secret_v1), "activity leaked secret: {serialized}");
+    }
+
+    // 3. Quick 临时域名变化时标出 public_url_changed，再次复制后自动清除
+    *rt.next_url.lock().unwrap() = "https://second-quick.trycloudflare.com".into();
+    rt.current_alive.lock().unwrap().store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ov = f.backend.get_remote_overview().unwrap();
+        if ov.status.public_url.as_deref() == Some("https://second-quick.trycloudflare.com") {
+            assert!(ov.status.public_url_changed);
+            break;
+        }
+        assert!(Instant::now() < deadline, "quick url did not change: {:?}", ov.status);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let copied2 = f.backend.copy_remote_direct_url(&default_direct.id).unwrap();
+    assert!(
+        copied2
+            .url
+            .starts_with("https://second-quick.trycloudflare.com/mcp/clm_")
+    );
+    assert!(!f.backend.get_remote_overview().unwrap().status.public_url_changed);
+
+    // 4. 隧道停止时拒绝返回明文 http://127.0.0.1 地址
+    f.backend.stop_remote_server().unwrap();
+    assert_eq!(
+        ipc_err_id(f.backend.copy_remote_direct_url(&default_direct.id).unwrap_err()),
+        IpcErrorId::RemotePublicUrlUnavailable
+    );
+    f.backend.start_remote_server().unwrap();
+
+    // 5. 新建独立专属地址并重置默认地址，验证新旧密钥替换与零明文落盘
+    let second = f
+        .backend
+        .create_remote_direct_url(CreateDirectUrlRequest {
+            name: "只读分析地址".into(),
+        })
+        .unwrap();
+    assert!(!second.is_default);
+    assert!(second.asset_grants.is_empty());
+
+    let reset_res = f.backend.reset_remote_direct_url(&default_direct.id).unwrap();
+    assert!(!reset_res.hub_sync_pending);
+    let copied_after_reset = f.backend.copy_remote_direct_url(&default_direct.id).unwrap();
+    let secret_v2 = copied_after_reset.url.rsplit("/mcp/").next().unwrap().to_string();
+    assert_ne!(secret_v1, secret_v2);
+
+    // 6. 配置离线 Hub 后重置专属地址，必须诚实标出 pending-sync，且 HTTP 协议 Hub 拒绝复制
+    {
+        let db = f.backend.database().unwrap();
+        let mut hcfg = db.get_hub_config().unwrap();
+        hcfg.enabled = true;
+        hcfg.hub_id = Some("hub_offline_p14d".into());
+        hcfg.hub_url = Some("http://127.0.0.1:9".into());
+        hcfg.pairing_configured = true;
+        db.put_hub_config(&hcfg).unwrap();
+    }
+    f.backend
+        .update_remote_config(RemoteConfigPatch {
+            running_mode: Some(RemoteRunningMode::SelfHostedHub),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        ipc_err_id(f.backend.copy_remote_direct_url(&default_direct.id).unwrap_err()),
+        IpcErrorId::RemotePublicUrlUnavailable
+    );
+    let offline_reset = f.backend.reset_remote_direct_url(&default_direct.id).unwrap();
+    assert!(offline_reset.hub_sync_pending);
+    assert_eq!(offline_reset.client.hub_sync_state, Some(HubSyncState::PendingSync));
+
+    // 7. reset_data 必须清理凭据库中的所有专属地址密钥
+    let key1 = format!("remote:direct-url:{}", default_direct.id);
+    let key2 = format!("remote:direct-url:{}", second.id);
+    assert!(f.backend.credentials.get(&key1).unwrap().is_some());
+    assert!(f.backend.credentials.get(&key2).unwrap().is_some());
+    f.backend.reset_data().unwrap();
+    assert!(f.backend.credentials.get(&key1).unwrap().is_none());
+    assert!(f.backend.credentials.get(&key2).unwrap().is_none());
 }

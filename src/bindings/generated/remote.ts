@@ -10,6 +10,10 @@ export type CloudflaredStatus = { installed: boolean, path?: string, version?: s
  */
 managed: boolean, downloading: boolean, errorId?: string, };
 
+export type CopyDirectUrlResult = { url: string, clientId: string, maskedUrl: string, };
+
+export type CreateDirectUrlRequest = { name: string, };
+
 export type CreateRemoteClientRequest = { name: string, preset: RemoteClientPreset, authMethod: RemoteAuthMethod, };
 
 export type CreateRemoteClientResult = { client: RemoteClient, 
@@ -28,14 +32,14 @@ export type RemoteAssetGrant = { assetId: string, allowRead: boolean, allowQuery
 includeFutureScope: boolean, returnScope: RemoteReturnScope, };
 
 /**
- * 客户端认证方式：优先 OAuth 2.1 PKCE，兼容静态 Bearer Header；不主推 URL 路径密钥
+ * 远程接入认证方式：默认专属地址直连（P14d），兼容旧版 OAuth 2.1 PKCE 与静态 Bearer Header
  */
-export type RemoteAuthMethod = "oauth-pkce" | "bearer";
+export type RemoteAuthMethod = "oauth-pkce" | "bearer" | "direct-url";
 
 /**
  * 已配对的远程 MCP 客户端
  */
-export type RemoteClient = { id: string, name: string, preset: RemoteClientPreset, authMethod: RemoteAuthMethod, 
+export type RemoteClient = { id: string, name: string, preset: RemoteClientPreset, authMethod: RemoteAuthMethod, isDefault: boolean, 
 /**
  * 仅用于界面辨识的令牌前缀（如 `clk_a1b2`），明文令牌永不落盘
  */
@@ -114,7 +118,7 @@ export type RemoteRevokeAllResult = { revokedClients: number, revokedTokens: num
 /**
  * 远程数据面（`PublicServer` + `cloudflared`）运行状态快照
  */
-export type RemoteServerStatus = { running: boolean, listenAddr?: string, publicUrl?: string, tunnelState: RemoteTunnelState, tunnelErrorId?: string, reconnectAttempt: number, nextRetrySec?: number, cloudflared: CloudflaredStatus, revision: number, checkedAt: string, };
+export type RemoteServerStatus = { running: boolean, listenAddr?: string, publicUrl?: string, publicUrlChanged: boolean, tunnelState: RemoteTunnelState, tunnelErrorId?: string, reconnectAttempt: number, nextRetrySec?: number, cloudflared: CloudflaredStatus, revision: number, checkedAt: string, };
 
 /**
  * 隧道模式：Quick 临时域名或 Named 固定域名（PRD §8.8.4）
@@ -125,6 +129,8 @@ export type RemoteTunnelMode = "quick" | "named";
  * 托管 `cloudflared` 状态机（PRD §8.8.4）
  */
 export type RemoteTunnelState = "stopped" | "starting" | "running" | "reconnecting" | "error";
+
+export type ResetDirectUrlResult = { client: RemoteClient, hubSyncPending: boolean, };
 
 export type SetAssetRemoteGrantRequest = { clientId: string, assetId: string, expectedRevision?: number, 
 /**

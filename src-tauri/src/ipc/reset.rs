@@ -145,9 +145,11 @@ impl Backend {
                 db.begin_reset()?;
             }
             self.reset_epoch.fetch_add(1, Ordering::SeqCst);
-            let hub_secret_keys = self.hub_secret_keys_for_reset();
+            let mut hub_secret_keys = self.hub_secret_keys_for_reset();
+            hub_secret_keys.extend(self.remote_secret_keys_for_reset());
             self.stop_hub_on_exit();
             self.stop_remote_on_exit();
+            self.clear_remote_url_tracking_for_reset();
             self.invalidate_execution_routes_locked()?;
             self.clear_execution_routes_locked()?;
             self.cancel_jobs_for_reset();

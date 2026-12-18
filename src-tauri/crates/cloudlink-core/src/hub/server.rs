@@ -973,3 +973,151 @@ fn handle_hub_status(state: &HubState) -> Response<HttpBody> {
     };
     json_response(StatusCode::OK, serde_json::to_value(resp).unwrap_or(json!({})), false)
 }
+
+#[cfg(test)]
+mod p14d_hub_tests {
+    use super::*;
+    use crate::hub::sync::build_desktop_sync_bundle;
+    use crate::model::remote::{RemoteAssetGrant, RemoteReturnScope};
+    use crate::remote::oauth;
+
+    #[tokio::test]
+    async fn p14d_hub_direct_url_sync_serve_reset_and_session_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_secret = "p14d-hub-direct-url-secret-0123456789abcdef";
+        let mut hub = start_hub_server(HubServerConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            data_dir: dir.path().to_path_buf(),
+            hub_id: "hub_p14d".into(),
+            public_url: Some("https://hub.example.test".into()),
+            pairing_secret: hub_secret.into(),
+            tls_cert_path: None,
+            tls_key_path: None,
+            acme_webroot: None,
+            allow_unauthenticated_initialize: false,
+            known_hosts_path: None,
+            offline_ssh_runner: None,
+            consent_verifier: None,
+        })
+        .await
+        .unwrap();
+
+        // 桌面端创建专属地址并授权 hk_edge，然后同步到 Hub
+        let desktop_db = Db::open_in_memory().unwrap();
+        let hk = Asset::Vps(crate::testkit::hk_edge());
+        desktop_db.upsert_asset(&hk).unwrap();
+        let now = 1_766_300_000;
+        let now_iso = crate::time::format_rfc3339(now);
+        let (mut direct_client, secret_v1) =
+            oauth::create_direct_url_client(&desktop_db, "默认专属地址", true, now).unwrap();
+        direct_client.asset_grants.push(RemoteAssetGrant {
+            asset_id: hk.id().into(),
+            allow_read: true,
+            allow_query: true,
+            allow_change: false,
+            allow_dangerous: false,
+            include_future_scope: false,
+            return_scope: RemoteReturnScope::Full,
+        });
+        desktop_db.upsert_remote_client(&direct_client).unwrap();
+        let auth_rev1 = desktop_db.bump_hub_auth_revision().unwrap();
+        let bundle1 = build_desktop_sync_bundle(&desktop_db, &now_iso).unwrap();
+        assert_eq!(bundle1.auth_revision, auth_rev1);
+        {
+            let hub_db = hub.db.lock().unwrap();
+            apply_sync_bundle_on_hub(&hub_db, &bundle1, "dlv_p14d_1", &now_iso).unwrap();
+        }
+
+        // 全新兼容客户端仅凭 Hub 专属地址完成初始化、列工具与概览查询（免账号/OAuth/配对码/额外请求头）
+        let http = reqwest::Client::new();
+        let url_v1 = format!("http://127.0.0.1:{}/mcp/{secret_v1}", hub.addr.port());
+        let init_resp = http
+            .post(&url_v1)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "HubDirectApp", "version": "1.0" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status().as_u16(), 200);
+        let sid_v1 = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let ov_resp = http
+            .post(&url_v1)
+            .header("Mcp-Session-Id", &sid_v1)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "infra_overview", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ov_resp.status().as_u16(), 200);
+        let ov_val: serde_json::Value = ov_resp.json().await.unwrap();
+        assert_eq!(ov_val["result"]["structuredContent"]["assets"].as_array().unwrap().len(), 1);
+
+        // 桌面重置专属地址 -> 推送撤销 + 同步新哈希到 Hub：旧地址与旧会话在 Hub 端均立即失效
+        let (reset_client, secret_v2, old_hashes) =
+            oauth::reset_direct_url_secret(&desktop_db, &direct_client.id, now + 5).unwrap();
+        let auth_rev2 = desktop_db.bump_hub_auth_revision().unwrap();
+        let now_iso2 = crate::time::format_rfc3339(now + 5);
+        {
+            let hub_db = hub.db.lock().unwrap();
+            apply_revocation_on_hub(
+                &hub_db,
+                &HubRevocationPayload {
+                    revocation_id: "hrev_p14d_reset".into(),
+                    auth_revision: auth_rev2,
+                    revoked_client_ids: vec![],
+                    revoked_token_hashes: old_hashes,
+                    narrowed_clients: vec![reset_client],
+                },
+                "dlv_p14d_rev",
+                &now_iso2,
+            )
+            .unwrap();
+            let bundle2 = build_desktop_sync_bundle(&desktop_db, &now_iso2).unwrap();
+            apply_sync_bundle_on_hub(&hub_db, &bundle2, "dlv_p14d_2", &now_iso2).unwrap();
+        }
+
+        let old_resp = http
+            .post(&url_v1)
+            .header("Mcp-Session-Id", &sid_v1)
+            .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old_resp.status().as_u16(), 401);
+
+        let url_v2 = format!("http://127.0.0.1:{}/mcp/{secret_v2}", hub.addr.port());
+        let stale_sid_resp = http
+            .post(&url_v2)
+            .header("Mcp-Session-Id", &sid_v1)
+            .json(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_sid_resp.status().as_u16(), 401);
+
+        let fresh_resp = http
+            .post(&url_v2)
+            .json(&json!({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fresh_resp.status().as_u16(), 200);
+
+        hub.stop();
+    }
+}

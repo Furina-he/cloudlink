@@ -134,6 +134,7 @@ function resetData() {
     running: false,
     listenAddr: undefined,
     publicUrl: undefined,
+    publicUrlChanged: false,
     tunnelState: "stopped",
     tunnelErrorId: undefined,
     reconnectAttempt: 0,
@@ -142,6 +143,8 @@ function resetData() {
     checkedAt: now(),
   }
   db.remoteClients = []
+  db.directUrlSecrets.clear()
+  db.quickTunnelCounter = 0
   db.executionConfig = {
     defaultPreference: "ask-as-needed",
     allowRemoteDelegation: false,

@@ -41,9 +41,10 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await expect(page.getByText(/https:\/\/mcp\.demo\.test\/mcp/)).toBeVisible()
     await page.getByRole("combobox", { name: "隧道模式" }).click()
     await page.getByRole("option", { name: /Quick 临时地址/ }).click()
-    await expect(page.getByText(/quiet-steel-demo\.trycloudflare\.com\/mcp/)).toBeVisible()
+    await expect(page.getByText(/trycloudflare\.com\/mcp/)).toBeVisible()
 
-    // 新建远程客户端（Orca -> Bearer 令牌一次展示）
+    // 新建远程客户端（位于兼容设置折叠区；Orca -> Bearer 令牌一次展示）
+    await page.getByRole("button", { name: /兼容设置（旧版 OAuth \/ Bearer 连接）/ }).click()
     await page.getByRole("button", { name: "连接客户端" }).click()
     const createDlg = page.getByRole("dialog", { name: "连接远程客户端" })
     await createDlg.getByLabel("客户端名称").fill("Orca 手机端")
@@ -66,12 +67,13 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await remoteBtn.click()
     const grantDlg = page.getByRole("dialog", { name: /远程 MCP 授权/ })
     await expect(grantDlg).toBeVisible()
-    const saveBtn = grantDlg.getByRole("button", { name: "确认并保存" })
+    const legacyGroup = grantDlg.getByRole("region", { name: /旧版客户端连接/ })
+    const saveBtn = legacyGroup.getByRole("button", { name: "确认并保存" })
     await expect(saveBtn).toBeDisabled()
-    await grantDlg.getByText("查看信息与记忆", { exact: true }).click()
-    await grantDlg.getByText("只读查询", { exact: true }).click()
+    await legacyGroup.getByText("查看信息与记忆", { exact: true }).click()
+    await legacyGroup.getByText("只读查询", { exact: true }).click()
     await expect(saveBtn).toBeDisabled()
-    await grantDlg.getByText(/我已核对本次新增或扩大的远程授权范围/).click()
+    await legacyGroup.getByText(/我已核对本次新增或扩大的远程授权范围/).click()
     await expect(saveBtn).toBeEnabled()
     await p12Shot(page, "p12-resource-remote-grant-dialog")
     await saveBtn.click()
@@ -79,8 +81,9 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await grantDlg.getByRole("button", { name: "关闭", exact: true }).last().click()
     await expect(remoteBtn).toHaveAttribute("aria-pressed", "true")
 
-    // 返回 Agent 页验证全局吊销并轮换全部令牌
+    // 返回 Agent 页验证全局吊销并轮换全部令牌（位于兼容设置折叠区）
     await page.keyboard.press("Control+2")
+    await page.getByRole("button", { name: /兼容设置（旧版 OAuth \/ Bearer 连接）/ }).click()
     await page.getByRole("button", { name: "吊销并轮换全部令牌" }).click()
     const rotateConfirm = page.getByRole("alertdialog")
     await rotateConfirm.getByRole("button", { name: "立即吊销并轮换" }).click()
@@ -98,8 +101,9 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await expect(page.locator('[data-remote-asset="ast_hk_edge"]')).toHaveAttribute("aria-pressed", "true")
     await p12Shot(page, "p12-servers-light-top-1000")
 
-    // Agent 页：展示远程接入已连接客户端，隐藏任务执行委派区块
+    // Agent 页：展开兼容设置查看旧版已连接客户端，隐藏任务执行委派区块
     await page.keyboard.press("Control+2")
+    await page.getByRole("button", { name: /兼容设置（旧版 OAuth \/ Bearer 连接）/ }).click()
     await expect(page.getByText("Claude 手机端", { exact: true })).toBeVisible()
     await expect(page.getByText("Orca 工作台", { exact: true })).toBeVisible()
     // 已完成真实握手的客户端试连应报告握手与通道正常

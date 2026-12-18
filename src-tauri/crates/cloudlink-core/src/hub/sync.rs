@@ -328,18 +328,28 @@ pub fn apply_sync_bundle_on_hub(
                 let _ = db.revoke_tokens_for_client(&incoming.id);
             }
         }
-        // 只同步未撤销客户端对应的令牌哈希
+        // 只同步未撤销客户端对应的令牌哈希，并以桌面权威列表吊销 Hub 上已失效的专属地址旧密钥与旧会话
         let revoked_clients: BTreeSet<String> = db
             .list_remote_clients()?
             .into_iter()
             .filter(|c| c.revoked)
             .map(|c| c.id)
             .collect();
+        let mut incoming_direct_hashes: BTreeSet<&str> = BTreeSet::new();
         for tok in &bundle.remote_tokens {
             if revoked_clients.contains(&tok.client_id) || tok.revoked {
                 let _ = db.revoke_remote_token(&tok.token_hash);
             } else {
+                if tok.kind == crate::db::remote::RemoteTokenKind::DirectUrl {
+                    incoming_direct_hashes.insert(tok.token_hash.as_str());
+                }
                 db.insert_remote_token(tok)?;
+            }
+        }
+        for existing in db.list_active_remote_tokens(Some(crate::db::remote::RemoteTokenKind::DirectUrl))? {
+            if !incoming_direct_hashes.contains(existing.token_hash.as_str()) {
+                let _ = db.revoke_remote_token(&existing.token_hash);
+                let _ = db.revoke_sessions_for_client(&existing.client_id);
             }
         }
         for oc in &bundle.oauth_clients {
@@ -472,7 +482,14 @@ pub fn apply_revocation_on_hub(
         }
     }
     for hash in &payload.revoked_token_hashes {
+        let direct_client_id = db
+            .get_remote_token_record(hash)?
+            .filter(|rec| rec.kind == crate::db::remote::RemoteTokenKind::DirectUrl)
+            .map(|rec| rec.client_id);
         let _ = db.revoke_remote_token(hash);
+        if let Some(cid) = direct_client_id {
+            let _ = db.revoke_sessions_for_client(&cid);
+        }
     }
     for narrowed in &payload.narrowed_clients {
         db.upsert_remote_client(narrowed)?;

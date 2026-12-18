@@ -1,7 +1,6 @@
-//! P12a 自托管 OAuth 2.1 PKCE（S256）、RFC 9728、RFC 8414、RFC 7591 动态注册与 Bearer 鉴权（PRD §8.8.4）。
-//! - 令牌比对一律使用 SHA-256 摘要 + `subtle::ConstantTimeEq` 恒时比较。
+//! P12a / P14d 远程接入鉴权：专属地址路径密钥（P14d 默认）、自托管 OAuth 2.1 PKCE（S256）、RFC 9728、RFC 8414、RFC 7591 动态注册与 Bearer 兼容（PRD §8.8.4）。
+//! - 令牌与专属地址密钥比对一律使用 SHA-256 摘要 + `subtle::ConstantTimeEq` 恒时比较。
 //! - `/oauth/authorize` 与 `/oauth/login` 依赖会话 Cookie，由 `server.rs` 刻意禁止 CORS。
-//! - 绝不支持 URL 路径密钥 `/mcp/:secret`。
 
 use std::collections::HashMap;
 
@@ -16,7 +15,9 @@ use crate::db::remote::{
 use crate::error::{AppError, Result};
 use crate::model::misc::IpcErrorId;
 use crate::model::remote::{RemoteClient, RemoteClientPreset};
-use crate::remote::{ct_eq, hash_secret, random_token, token_prefix, verify_pkce_s256};
+use crate::remote::{
+    ct_eq, direct_secret_prefix, hash_secret, random_token, token_prefix, verify_pkce_s256,
+};
 
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
@@ -168,6 +169,7 @@ pub fn issue_client_secret(
         RemoteTokenKind::PairingCode => "clpair",
         RemoteTokenKind::OauthAccess => "cla",
         RemoteTokenKind::OauthRefresh => "clr",
+        RemoteTokenKind::DirectUrl => "clm",
     };
     let bytes = match kind {
         RemoteTokenKind::PairingCode => 12,
@@ -180,7 +182,7 @@ pub fn issue_client_secret(
         RemoteTokenKind::PairingCode => Some(now_secs + PAIRING_CODE_TTL_SECS),
         RemoteTokenKind::OauthAccess => Some(now_secs + ACCESS_TOKEN_TTL_SECS),
         RemoteTokenKind::OauthRefresh => Some(now_secs + REFRESH_TOKEN_TTL_SECS),
-        RemoteTokenKind::Bearer => None,
+        RemoteTokenKind::Bearer | RemoteTokenKind::DirectUrl => None,
     };
     let record = RemoteTokenRecord {
         token_hash: hash,
@@ -193,7 +195,11 @@ pub fn issue_client_secret(
         last_used_at: None,
     };
     db.insert_remote_token(&record)?;
-    let display_prefix = token_prefix(&plain);
+    let display_prefix = if kind == RemoteTokenKind::DirectUrl {
+        direct_secret_prefix(&plain)
+    } else {
+        token_prefix(&plain)
+    };
     Ok((plain, display_prefix))
 }
 
@@ -554,6 +560,103 @@ pub fn authenticate_bearer(
     Ok(Some(client))
 }
 
+/// 校验 P14d 专属地址路径密钥 `/mcp/<secret>`（SHA-256 摘要 + 恒时比较 + 核验未撤销）
+pub fn authenticate_direct_secret(
+    db: &Db,
+    secret: &str,
+    now_secs: i64,
+) -> Result<Option<RemoteClient>> {
+    if !(16..=128).contains(&secret.len())
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(None);
+    }
+    let incoming_hash = hash_secret(secret);
+    let active = db.list_active_remote_tokens(Some(RemoteTokenKind::DirectUrl))?;
+    let matched = active.into_iter().find(|rec| {
+        !rec.revoked
+            && rec.expires_at.is_none_or(|exp| exp >= now_secs)
+            && ct_eq(&rec.token_hash, &incoming_hash)
+    });
+    let Some(rec) = matched else {
+        return Ok(None);
+    };
+    let Some(mut client) = db.get_remote_client(&rec.client_id)? else {
+        return Ok(None);
+    };
+    if client.revoked || client.auth_method != crate::model::remote::RemoteAuthMethod::DirectUrl {
+        return Ok(None);
+    }
+    client.last_used_at = Some(crate::time::format_rfc3339(now_secs));
+    let _ = db.upsert_remote_client(&client);
+    Ok(Some(client))
+}
+
+/// 创建 P14d 专属地址入口（初始范围为空，绝不继承旧客户端权限；返回高熵明文密钥供调用方写入受保护凭据库）
+pub fn create_direct_url_client(
+    db: &Db,
+    name: &str,
+    is_default: bool,
+    now_secs: i64,
+) -> Result<(RemoteClient, String)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+    }
+    let id = crate::new_id("rc");
+    let now_iso = crate::time::format_rfc3339(now_secs);
+    let (plain, prefix) = issue_client_secret(db, &id, RemoteTokenKind::DirectUrl, now_secs)?;
+    let client = RemoteClient {
+        id,
+        name: trimmed.to_string(),
+        preset: RemoteClientPreset::Custom,
+        auth_method: crate::model::remote::RemoteAuthMethod::DirectUrl,
+        is_default,
+        token_prefix: Some(prefix),
+        oauth_client_id: None,
+        revoked: false,
+        revoked_at: None,
+        hub_sync_state: None,
+        last_used_at: None,
+        last_test_ok: None,
+        last_test_at: None,
+        last_test_error_id: None,
+        capabilities: Default::default(),
+        asset_grants: Vec::new(),
+        project_grants: Vec::new(),
+        revision: 1,
+        created_at: now_iso.clone(),
+        updated_at: now_iso,
+    };
+    db.upsert_remote_client(&client)?;
+    Ok((client, plain))
+}
+
+/// 重置 P14d 专属地址密钥：仅替换该地址的密钥并立即作废旧地址与全部旧会话，保留名称与已开放范围
+pub fn reset_direct_url_secret(
+    db: &Db,
+    client_id: &str,
+    now_secs: i64,
+) -> Result<(RemoteClient, String, Vec<String>)> {
+    let mut client = db.require_remote_client(client_id)?;
+    if client.revoked {
+        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+    }
+    if client.auth_method != crate::model::remote::RemoteAuthMethod::DirectUrl {
+        return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+    }
+    let old_hashes = db.list_active_token_hashes_for_client(&client.id)?;
+    db.revoke_tokens_for_client(&client.id)?;
+    let (new_plain, new_prefix) = issue_client_secret(db, &client.id, RemoteTokenKind::DirectUrl, now_secs)?;
+    client.token_prefix = Some(new_prefix);
+    client.revision += 1;
+    client.updated_at = crate::time::format_rfc3339(now_secs);
+    db.upsert_remote_client(&client)?;
+    Ok((client, new_plain, old_hashes))
+}
+
 /// 创建新的远程客户端（默认空授权：不开放任何服务器、云平台或项目）
 pub fn create_remote_client(
     db: &Db,
@@ -577,12 +680,16 @@ pub fn create_remote_client(
             let (pair, prefix) = issue_client_secret(db, &id, RemoteTokenKind::PairingCode, now_secs)?;
             (None, Some(pair), Some(prefix))
         }
+        crate::model::remote::RemoteAuthMethod::DirectUrl => {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
     };
     let client = RemoteClient {
         id,
         name: trimmed.to_string(),
         preset,
         auth_method,
+        is_default: false,
         token_prefix,
         oauth_client_id: None,
         revoked: false,

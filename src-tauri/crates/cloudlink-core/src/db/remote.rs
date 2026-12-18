@@ -97,7 +97,7 @@ pub struct OAuthAuthCodeRecord {
     pub created_at: String,
 }
 
-/// 令牌记录（Bearer / OAuth access / OAuth refresh / 一次性配对码）
+/// 令牌记录（Bearer / OAuth access / OAuth refresh / 一次性配对码 / P14d 专属地址密钥）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteTokenKind {
@@ -105,6 +105,7 @@ pub enum RemoteTokenKind {
     OauthAccess,
     OauthRefresh,
     PairingCode,
+    DirectUrl,
 }
 
 impl RemoteTokenKind {
@@ -114,6 +115,7 @@ impl RemoteTokenKind {
             RemoteTokenKind::OauthAccess => "oauth-access",
             RemoteTokenKind::OauthRefresh => "oauth-refresh",
             RemoteTokenKind::PairingCode => "pairing-code",
+            RemoteTokenKind::DirectUrl => "direct-url",
         }
     }
 }
@@ -306,6 +308,35 @@ impl Db {
             r.get::<_, String>(0)
         })?;
         rows.map(|r| from_json(&r?)).collect()
+    }
+
+    pub fn list_active_token_hashes_for_client(&self, client_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT token_hash FROM remote_tokens WHERE client_id = ?1 AND revoked = 0")?;
+        let rows = stmt.query_map([client_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    pub fn get_remote_token_record(&self, token_hash: &str) -> Result<Option<RemoteTokenRecord>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM remote_tokens WHERE token_hash = ?1",
+                [token_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| from_json(&j)).transpose()
+    }
+
+    pub fn revoke_sessions_for_client(&self, client_id: &str) -> Result<u32> {
+        let updated = self.conn.execute(
+            "UPDATE remote_sessions SET revoked = 1, json = json_set(json, '$.revoked', json('true'))
+             WHERE client_id = ?1 AND revoked = 0",
+            [client_id],
+        )?;
+        Ok(updated as u32)
     }
 
     pub fn revoke_remote_token(&self, token_hash: &str) -> Result<bool> {

@@ -35,6 +35,68 @@ const PRESETS: RemoteClientPreset[] = ["claude", "chatgpt", "gemini", "cursor", 
 const AUTH_METHODS: RemoteAuthMethod[] = ["oauth-pkce", "bearer"]
 const RETURN_SCOPES: RemoteReturnScope[] = ["full", "summary-only"]
 
+export function NewDirectUrlDialog({ onClose }: { onClose: () => void }) {
+  const [name, setName] = useState("")
+  const [saving, setSaving] = useState(false)
+
+  const submit = async () => {
+    const trimmed = name.trim()
+    if (!trimmed) return
+    setSaving(true)
+    try {
+      const created = await useRemoteStore.getState().createDirectUrl({ name: trimmed })
+      toast.add({ title: copy.remote.directUrlAddToast(created.name), type: "success" })
+      onClose()
+    } catch (e) {
+      toastError(e)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
+      <DialogContent variant="editor" closeLabel={copy.common.close} className="sm:max-w-[440px]">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            void submit()
+          }}
+        >
+          <DialogHeader className="border-b border-line-2 px-5 py-4">
+            <DialogTitle className="text-sm font-semibold">{copy.remote.directUrlAddTitle}</DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              {copy.remote.directUrlAddDescription}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3 px-5 py-4">
+            <label className="flex flex-col gap-1.5 text-[13px] font-medium">
+              <span>{copy.remote.directUrlAddName}</span>
+              <Input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={copy.remote.directUrlAddPlaceholder}
+                maxLength={80}
+                autoFocus
+                className="h-8 text-[13px]"
+              />
+            </label>
+          </div>
+          <DialogFooter className="mx-0 mb-0 rounded-b-dialog border-t border-line-2 bg-card px-5 py-3">
+            <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={onClose}>
+              {copy.common.cancel}
+            </Button>
+            <Button type="submit" size="sm" disabled={saving || !name.trim()}>
+              {saving && <Spinner data-icon="inline-start" aria-hidden />}
+              {copy.remote.directUrlAddSubmit}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function NewRemoteClientDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("")
   const [preset, setPreset] = useState<RemoteClientPreset>("claude")

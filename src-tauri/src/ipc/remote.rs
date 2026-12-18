@@ -21,9 +21,17 @@ use crate::remote::tools::{McpToolContext, OverviewCache};
 use crate::remote::tunnel::{
     FakeTunnelRuntime, RunningTunnel, SystemTunnelRuntime, TunnelRuntime, TunnelStateMachine, normalize_named_hostname,
 };
-use crate::remote::{InfraCommandExecutor, InfraExecOutput, InfraExecRequest, is_grant_expansion};
+use crate::remote::{
+    InfraCommandExecutor, InfraExecOutput, InfraExecRequest, format_masked_direct_url, is_grant_expansion,
+};
 
 const NAMED_TUNNEL_SECRET_KEY: &str = "remote:named-tunnel-token";
+const DIRECT_URL_SECRET_PREFIX: &str = "remote:direct-url:";
+const DEFAULT_DIRECT_URL_NAME: &str = "默认专属地址";
+
+fn direct_url_secret_key(client_id: &str) -> String {
+    format!("{DIRECT_URL_SECRET_PREFIX}{client_id}")
+}
 
 /// 桌面端执行适配器：转发至受管 `cloudlink-guard`（真实环境）或隔离假执行器（测试/隔离模式）
 /// - `query` / `auto` 走普通 `cloudlink-guard` CLI 入口（无需单次确认）；
@@ -272,6 +280,8 @@ pub(super) struct RemoteService {
     tunnel_generation: AtomicU64,
     tunnel_backoff_unit_ms: AtomicU64,
     issuer_override: Arc<Mutex<Option<String>>>,
+    last_known_quick_url: Mutex<Option<String>>,
+    public_url_changed: AtomicBool,
     status_revision: AtomicU64,
     downloading: AtomicBool,
 }
@@ -304,6 +314,8 @@ impl RemoteService {
             tunnel_generation: AtomicU64::new(0),
             tunnel_backoff_unit_ms: AtomicU64::new(1000),
             issuer_override: Arc::new(Mutex::new(None)),
+            last_known_quick_url: Mutex::new(None),
+            public_url_changed: AtomicBool::new(false),
             status_revision: AtomicU64::new(1),
             downloading: AtomicBool::new(false),
         }
@@ -353,6 +365,72 @@ impl Backend {
             .store(backoff_unit_ms.max(1), Ordering::SeqCst);
     }
 
+    pub(super) fn remote_secret_keys_for_reset(&self) -> Vec<String> {
+        let mut keys = vec![NAMED_TUNNEL_SECRET_KEY.to_string()];
+        if let Ok(db) = self.database()
+            && let Ok(clients) = db.list_remote_clients()
+        {
+            for c in clients {
+                if c.auth_method == RemoteAuthMethod::DirectUrl {
+                    keys.push(direct_url_secret_key(&c.id));
+                }
+            }
+        }
+        keys
+    }
+
+    pub(super) fn clear_remote_url_tracking_for_reset(&self) {
+        if let Ok(mut prev) = self.remote.last_known_quick_url.lock() {
+            *prev = None;
+        }
+        self.remote.public_url_changed.store(false, Ordering::SeqCst);
+    }
+
+    fn read_direct_url_secret(&self, client_id: &str) -> Result<Option<String>> {
+        let _vault = self
+            .vault_writes
+            .lock()
+            .map_err(|_| AppError::internal("vault state unavailable"))?;
+        Ok(self
+            .credentials
+            .get(&direct_url_secret_key(client_id))?
+            .map(|s| s.expose().to_string()))
+    }
+
+    fn write_direct_url_secret(&self, client_id: &str, secret: Option<&str>) -> Result<()> {
+        let _vault = self
+            .vault_writes
+            .lock()
+            .map_err(|_| AppError::internal("vault state unavailable"))?;
+        let key = direct_url_secret_key(client_id);
+        match secret {
+            Some(v) if !v.trim().is_empty() => {
+                let s = crate::secret::SecretString::new(v.trim().to_string())?;
+                self.credentials.set(&key, &s)
+            }
+            _ => self.credentials.delete(&key),
+        }
+    }
+
+    fn record_quick_url_observation(&self, url: &str) {
+        let is_quick = self
+            .database()
+            .ok()
+            .and_then(|db| db.get_remote_config().ok())
+            .is_some_and(|c| {
+                c.running_mode == RemoteRunningMode::LocalTunnel && c.tunnel_mode == RemoteTunnelMode::Quick
+            });
+        if !is_quick {
+            return;
+        }
+        if let Ok(mut prev) = self.remote.last_known_quick_url.lock() {
+            if prev.as_deref().is_some_and(|p| p != url) {
+                self.remote.public_url_changed.store(true, Ordering::SeqCst);
+            }
+            *prev = Some(url.to_string());
+        }
+    }
+
     /// 刷新一次托管隧道存活态与动态 URL；返回是否发生状态或 URL 变化。
     fn poll_tunnel_once(&self) -> bool {
         let mut changed = false;
@@ -383,6 +461,7 @@ impl Backend {
             }
         }
         if let Some(url) = connected_url {
+            self.record_quick_url_observation(&url);
             let _ = self.activity(
                 ActivityKind::Remote,
                 ActivityMessageId::TunnelConnected,
@@ -411,6 +490,7 @@ impl Backend {
             running,
             listen_addr,
             public_url: sm.public_url.clone(),
+            public_url_changed: self.remote.public_url_changed.load(Ordering::SeqCst),
             tunnel_state: sm.state,
             tunnel_error_id: sm.error_id.clone(),
             reconnect_attempt: sm.reconnect_attempt,
@@ -544,10 +624,13 @@ impl Backend {
                         }
                         if let Ok(mut sm) = backend.remote.tunnel_sm.lock() {
                             if url.is_some() {
-                                sm.mark_running(url);
+                                sm.mark_running(url.clone());
                             } else {
                                 sm.mark_starting();
                             }
+                        }
+                        if let Some(ref observed) = url {
+                            backend.record_quick_url_observation(observed);
                         }
                         backend.emit_remote_changed();
                     }
@@ -689,19 +772,188 @@ impl Backend {
 
         if config.enabled {
             if config.running_mode == RemoteRunningMode::SelfHostedHub {
+                self.remote.public_url_changed.store(false, Ordering::SeqCst);
                 self.stop_remote_on_exit();
             } else {
+                if config.tunnel_mode == RemoteTunnelMode::Named {
+                    self.remote.public_url_changed.store(false, Ordering::SeqCst);
+                }
                 if tunnel_config_changed && was_enabled {
                     self.stop_remote_on_exit();
                 }
                 let _ = self.start_remote_server();
             }
+            let _ = self.ensure_default_direct_url()?;
         } else {
             let _ = self.stop_remote_server();
             self.stop_hub_on_exit();
         }
         self.emit_remote_changed();
         self.get_remote_overview()
+    }
+
+    /// 开启远程接入后，若尚未存在活跃的专属地址，则自动创建一条默认专属地址（初始开放范围为空，绝不合并旧客户端权限）。
+    fn ensure_default_direct_url(&self) -> Result<Option<RemoteClient>> {
+        let created = {
+            let _edit = self.edit()?;
+            let db = self.database()?;
+            let has_active_direct = db
+                .list_remote_clients()?
+                .iter()
+                .any(|c| !c.revoked && c.auth_method == RemoteAuthMethod::DirectUrl);
+            if has_active_direct {
+                return Ok(None);
+            }
+            let now_secs = crate::time::now_secs();
+            let (client, plain_secret) = oauth::create_direct_url_client(&db, DEFAULT_DIRECT_URL_NAME, true, now_secs)?;
+            let prefix = client.token_prefix.clone().unwrap_or_default();
+            drop(db);
+            self.activity(
+                ActivityKind::Remote,
+                ActivityMessageId::RemoteDirectUrlCreated,
+                None,
+                params! {"name" => client.name.clone(), "prefix" => prefix},
+                true,
+            )?;
+            (client, plain_secret)
+        };
+        let (client, plain_secret) = created;
+        if let Err(err) = self.write_direct_url_secret(&client.id, Some(&plain_secret)) {
+            if let Ok(_edit) = self.edit()
+                && let Ok(db) = self.database()
+            {
+                let _ = db.revoke_tokens_for_client(&client.id);
+                let mut failed = client;
+                failed.revoked = true;
+                failed.revoked_at = Some(crate::time::now_rfc3339());
+                let _ = db.upsert_remote_client(&failed);
+            }
+            return Err(err);
+        }
+        self.request_hub_sync();
+        Ok(Some(client))
+    }
+
+    pub fn create_remote_direct_url(&self, req: CreateDirectUrlRequest) -> Result<RemoteClient> {
+        let (client, plain_secret) = {
+            let _edit = self.edit()?;
+            let now_secs = crate::time::now_secs();
+            let db = self.database()?;
+            let (client, plain_secret) = oauth::create_direct_url_client(&db, &req.name, false, now_secs)?;
+            let prefix = client.token_prefix.clone().unwrap_or_default();
+            drop(db);
+            self.activity(
+                ActivityKind::Remote,
+                ActivityMessageId::RemoteDirectUrlCreated,
+                None,
+                params! {"name" => client.name.clone(), "prefix" => prefix},
+                true,
+            )?;
+            (client, plain_secret)
+        };
+        if let Err(err) = self.write_direct_url_secret(&client.id, Some(&plain_secret)) {
+            if let Ok(_edit) = self.edit()
+                && let Ok(db) = self.database()
+            {
+                let _ = db.revoke_tokens_for_client(&client.id);
+                let mut failed = client;
+                failed.revoked = true;
+                failed.revoked_at = Some(crate::time::now_rfc3339());
+                let _ = db.upsert_remote_client(&failed);
+            }
+            return Err(err);
+        }
+        self.request_hub_sync();
+        self.emit_remote_changed();
+        Ok(client)
+    }
+
+    /// 仅在用户主动点击「复制地址」时组合并返回完整 HTTPS 专属地址；绝不返回明文 HTTP 或记入日志（PRD §8.8.4）。
+    pub fn copy_remote_direct_url(&self, client_id: &str) -> Result<CopyDirectUrlResult> {
+        let (client, remote_cfg, hub_cfg) = {
+            let db = self.database()?;
+            let client = db.require_remote_client(client_id)?;
+            let remote_cfg = db.get_remote_config()?;
+            let hub_cfg = db.get_hub_config()?;
+            (client, remote_cfg, hub_cfg)
+        };
+        if client.revoked {
+            return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+        }
+        if client.auth_method != RemoteAuthMethod::DirectUrl {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        let base_url = if remote_cfg.running_mode == RemoteRunningMode::SelfHostedHub {
+            hub_cfg.hub_url.filter(|u| hub_cfg.enabled && u.starts_with("https://"))
+        } else {
+            let status = self.remote_status_snapshot();
+            status.public_url.filter(|u| {
+                status.running && status.tunnel_state == RemoteTunnelState::Running && u.starts_with("https://")
+            })
+        };
+        let Some(base_url) = base_url else {
+            return Err(AppError::ipc(IpcErrorId::RemotePublicUrlUnavailable));
+        };
+        let Some(secret) = self.read_direct_url_secret(&client.id)? else {
+            return Err(AppError::ipc(IpcErrorId::NotFound));
+        };
+        if self.remote.public_url_changed.swap(false, Ordering::SeqCst) {
+            self.emit_remote_changed();
+        }
+        let url = format!("{}/mcp/{secret}", base_url.trim_end_matches('/'));
+        let masked_url = format_masked_direct_url(&base_url, client.token_prefix.as_deref());
+        Ok(CopyDirectUrlResult {
+            url,
+            client_id: client.id,
+            masked_url,
+        })
+    }
+
+    /// 重置专属地址密钥：仅替换该地址密钥、立即作废旧地址与全部旧会话，并向 Hub 推送撤销与新哈希。
+    pub fn reset_remote_direct_url(&self, client_id: &str) -> Result<ResetDirectUrlResult> {
+        let (mut client, new_plain, old_hashes) = {
+            let _edit = self.edit()?;
+            let now_secs = crate::time::now_secs();
+            let db = self.database()?;
+            let (client, new_plain, old_hashes) = oauth::reset_direct_url_secret(&db, client_id, now_secs)?;
+            let prefix = client.token_prefix.clone().unwrap_or_default();
+            drop(db);
+            self.remote.overview_cache.clear();
+            self.activity(
+                ActivityKind::Remote,
+                ActivityMessageId::RemoteDirectUrlReset,
+                None,
+                params! {"name" => client.name.clone(), "prefix" => prefix},
+                true,
+            )?;
+            (client, new_plain, old_hashes)
+        };
+        // 凭据库写入绝不持 DB / 编辑锁（CC-SWITCH §3.1）
+        self.write_direct_url_secret(&client.id, Some(&new_plain))?;
+        self.record_and_push_hub_revocation("direct-url-reset", &client.id, vec![], old_hashes, vec![client.clone()]);
+        if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
+            client = refreshed;
+        }
+        let mut hub_sync_pending = client.hub_sync_state == Some(crate::model::hub::HubSyncState::PendingSync);
+        if !hub_sync_pending {
+            let hub_paired = self
+                .database()
+                .ok()
+                .and_then(|db| db.get_hub_config().ok())
+                .is_some_and(|c| c.hub_id.is_some() && c.hub_url.is_some() && c.pairing_configured);
+            if hub_paired {
+                let _ = self.sync_hub_now();
+                if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
+                    client = refreshed;
+                }
+                hub_sync_pending = client.hub_sync_state == Some(crate::model::hub::HubSyncState::PendingSync);
+            }
+        }
+        self.emit_remote_changed();
+        Ok(ResetDirectUrlResult {
+            client,
+            hub_sync_pending,
+        })
     }
 
     pub fn download_cloudflared(&self) -> Result<RemoteOverview> {
@@ -802,7 +1054,8 @@ impl Backend {
                             sm.mark_starting();
                         }
                     }
-                    if url.is_some() {
+                    if let Some(ref observed) = url {
+                        self.record_quick_url_observation(observed);
                         let _ = self.activity(
                             ActivityKind::Remote,
                             ActivityMessageId::TunnelConnected,
@@ -950,6 +1203,8 @@ impl Backend {
             if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
                 client = refreshed;
             }
+        } else {
+            self.request_hub_sync();
         }
         self.emit_remote_changed();
         Ok(client)
@@ -1110,11 +1365,14 @@ impl Backend {
         client.project_grants.clear();
         client.revision += 1;
         client.updated_at = now_iso;
-        {
+        let is_direct = client.auth_method == RemoteAuthMethod::DirectUrl;
+        let old_hashes = {
             let db = self.database()?;
+            let hashes = db.list_active_token_hashes_for_client(&client.id)?;
             db.revoke_tokens_for_client(&client.id)?;
             db.upsert_remote_client(&client)?;
-        }
+            hashes
+        };
         self.remote.overview_cache.clear();
         self.activity(
             ActivityKind::Remote,
@@ -1124,7 +1382,10 @@ impl Backend {
             true,
         )?;
         drop(_edit);
-        self.record_and_push_hub_revocation("client", &client.id, vec![client.id.clone()], vec![], vec![]);
+        if is_direct {
+            let _ = self.write_direct_url_secret(&client.id, None);
+        }
+        self.record_and_push_hub_revocation("client", &client.id, vec![client.id.clone()], old_hashes, vec![]);
         if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
             client = refreshed;
         }
@@ -1135,7 +1396,7 @@ impl Backend {
     pub fn revoke_all_remote_tokens(&self) -> Result<RemoteRevokeAllResult> {
         let _edit = self.edit()?;
         let now_iso = crate::time::now_rfc3339();
-        let (revoked_clients, revoked_tokens, config_revision, revoked_ids, token_hashes) = {
+        let (revoked_clients, revoked_tokens, config_revision, revoked_ids, direct_ids, token_hashes) = {
             let db = self.database()?;
             let token_hashes: Vec<String> = db
                 .list_active_remote_tokens(None)
@@ -1147,6 +1408,7 @@ impl Backend {
             let mut clients = db.list_remote_clients()?;
             let mut revoked_clients = 0u32;
             let mut revoked_ids = Vec::new();
+            let mut direct_ids = Vec::new();
             for c in &mut clients {
                 if !c.revoked {
                     c.revoked = true;
@@ -1156,6 +1418,9 @@ impl Backend {
                     c.revision += 1;
                     c.updated_at = now_iso.clone();
                     db.upsert_remote_client(c)?;
+                    if c.auth_method == RemoteAuthMethod::DirectUrl {
+                        direct_ids.push(c.id.clone());
+                    }
                     revoked_ids.push(c.id.clone());
                     revoked_clients += 1;
                 }
@@ -1163,7 +1428,14 @@ impl Backend {
             let mut cfg = db.get_remote_config()?;
             cfg.revision += 1;
             db.put_remote_config(&cfg)?;
-            (revoked_clients, revoked_tokens, cfg.revision, revoked_ids, token_hashes)
+            (
+                revoked_clients,
+                revoked_tokens,
+                cfg.revision,
+                revoked_ids,
+                direct_ids,
+                token_hashes,
+            )
         };
         self.remote.overview_cache.clear();
         self.activity(
@@ -1174,6 +1446,9 @@ impl Backend {
             true,
         )?;
         drop(_edit);
+        for id in direct_ids {
+            let _ = self.write_direct_url_secret(&id, None);
+        }
         self.record_and_push_hub_revocation("all", "*", revoked_ids, token_hashes, vec![]);
         self.emit_remote_changed();
         Ok(RemoteRevokeAllResult {

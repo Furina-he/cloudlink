@@ -110,6 +110,9 @@ pub struct RemoteServerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub public_url: Option<String>,
+    // Quick 隧道重启导致临时域名发生变化，尚未重新复制专属地址时为 true
+    #[serde(default)]
+    pub public_url_changed: bool,
     pub tunnel_state: RemoteTunnelState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -130,6 +133,7 @@ impl RemoteServerStatus {
             running: false,
             listen_addr: None,
             public_url: None,
+            public_url_changed: false,
             tunnel_state: RemoteTunnelState::Stopped,
             tunnel_error_id: None,
             reconnect_attempt: 0,
@@ -141,7 +145,7 @@ impl RemoteServerStatus {
     }
 }
 
-/// 客户端认证方式：优先 OAuth 2.1 PKCE，兼容静态 Bearer Header；不主推 URL 路径密钥
+/// 远程接入认证方式：默认专属地址直连（P14d），兼容旧版 OAuth 2.1 PKCE 与静态 Bearer Header
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export, export_to = "remote.ts")]
@@ -149,6 +153,7 @@ pub enum RemoteAuthMethod {
     #[default]
     OauthPkce,
     Bearer,
+    DirectUrl,
 }
 
 /// 结果回传范围（PRD §3.6、§8.8.7）
@@ -284,6 +289,9 @@ pub struct RemoteClient {
     pub name: String,
     pub preset: RemoteClientPreset,
     pub auth_method: RemoteAuthMethod,
+    // true 表示开启远程接入时自动生成的默认专属地址
+    #[serde(default)]
+    pub is_default: bool,
     /// 仅用于界面辨识的令牌前缀（如 `clk_a1b2`），明文令牌永不落盘
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -468,4 +476,28 @@ pub struct RemoteRevokeAllResult {
     pub revoked_clients: u32,
     pub revoked_tokens: u32,
     pub config_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "remote.ts")]
+pub struct CreateDirectUrlRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "remote.ts")]
+pub struct CopyDirectUrlResult {
+    pub url: String,
+    pub client_id: String,
+    pub masked_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "remote.ts")]
+pub struct ResetDirectUrlResult {
+    pub client: RemoteClient,
+    pub hub_sync_pending: bool,
 }

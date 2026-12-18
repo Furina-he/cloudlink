@@ -48,7 +48,6 @@ export function HubAccessSection() {
   if (!overview) return null
   const { config, status, offlineServers, offlineClouds, previews, conflicts } = overview
   const paired = Boolean(config.enabled && config.hubId && config.hubUrl)
-  const mcpUrl = config.hubUrl ? `${config.hubUrl.replace(/\/+$/, "")}/mcp` : undefined
 
   const offlineCount = previews.filter((p) => p.status === "available-offline").length
   const desktopOnlyCount = previews.filter((p) => p.status === "requires-desktop").length
@@ -177,12 +176,6 @@ export function HubAccessSection() {
 
       {paired && status.pendingRevocations > 0 && (
         <PrefRow warn label={copy.hub.pendingRevBanner(status.pendingRevocations)} />
-      )}
-
-      {paired && mcpUrl && (
-        <PrefRow label={copy.hub.mcpUrlTitle} hint={copy.hub.mcpUrlHint}>
-          <CopyValue value={mcpUrl} label={copy.hub.mcpUrlTitle} className="max-w-80" />
-        </PrefRow>
       )}
 
       {paired && config.hubSshFingerprint && (

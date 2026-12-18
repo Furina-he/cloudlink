@@ -242,6 +242,7 @@ export const db = {
   hubConflicts: [] as HubSyncConflict[],
   remoteStatus: {
     running: false,
+    publicUrlChanged: false,
     tunnelState: "stopped",
     reconnectAttempt: 0,
     cloudflared: {
@@ -255,6 +256,8 @@ export const db = {
     checkedAt: new Date().toISOString(),
   } as RemoteServerStatus,
   remoteClients: [] as RemoteClient[],
+  directUrlSecrets: new Map<string, string>(),
+  quickTunnelCounter: 0,
   executionConfig: {
     defaultPreference: "ask-as-needed",
     allowRemoteDelegation: false,
@@ -324,7 +327,8 @@ if (scenario === "delivery-failed") {
   d.statusDetail = { id: "path-unavailable" }
 }
 const P14_GRAPH_SCENARIOS = new Set(["p14", "memory-dense", "memory-dup"])
-if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && P14_GRAPH_SCENARIOS.has(scenario))) {
+const P14D_SCENARIOS = new Set(["p14d", "p14d-changed"])
+if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && (P14_GRAPH_SCENARIOS.has(scenario) || P14D_SCENARIOS.has(scenario)))) {
   const cf = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")
   if (cf) {
     cf.cli.scope.push(
@@ -340,7 +344,7 @@ if (scenario === "website" || scenario === "projects" || scenario === "p11c" || 
     )
   }
 }
-if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && P14_GRAPH_SCENARIOS.has(scenario))) {
+if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && (P14_GRAPH_SCENARIOS.has(scenario) || P14D_SCENARIOS.has(scenario)))) {
   const ts = fx.ago(2 * fx.HOUR)
   db.projects = [
     {
@@ -485,7 +489,7 @@ if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scen
     },
   ]
 }
-if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scenario === "p13" || (scenario && P14_GRAPH_SCENARIOS.has(scenario))) {
+if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scenario === "p13" || (scenario && (P14_GRAPH_SCENARIOS.has(scenario) || P14D_SCENARIOS.has(scenario)))) {
   const t1 = fx.ago(12 * 60 * 1000)
   const t0 = fx.ago(50 * 60 * 1000)
   const d1 = t1.slice(0, 10)
@@ -1061,7 +1065,7 @@ if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scen
     ],
   }
 }
-if (scenario === "p12" || scenario === "p13") {
+if (scenario === "p12" || scenario === "p13" || scenario === "p14d" || scenario === "p14d-changed") {
   const ts = fx.ago(5 * 60 * 1000)
   db.remoteConfig = {
     enabled: true,
@@ -1076,6 +1080,7 @@ if (scenario === "p12" || scenario === "p13") {
     running: true,
     listenAddr: "127.0.0.1:47921",
     publicUrl: "https://quiet-steel-demo.trycloudflare.com",
+    publicUrlChanged: scenario === "p14d-changed",
     tunnelState: "running",
     reconnectAttempt: 0,
     cloudflared: {
@@ -1088,12 +1093,77 @@ if (scenario === "p12" || scenario === "p13") {
     revision: 2,
     checkedAt: ts,
   }
+  db.directUrlSecrets.set("rc_direct_default", "clm_7k2pMockDirectSecretForP14dDoNotLeak0001")
   db.remoteClients = [
+    {
+      id: "rc_direct_default",
+      name: "默认专属地址",
+      preset: "custom",
+      authMethod: "direct-url",
+      isDefault: true,
+      tokenPrefix: "clm_7k2p",
+      revoked: false,
+      lastUsedAt: ts,
+      capabilities: {
+        verified: true,
+        supportsElicitation: true,
+        supportsCards: false,
+        supportsStreaming: true,
+        supportsNotifications: false,
+        protocolVersion: "2025-03-26",
+        clientName: "Claude",
+        verifiedAt: ts,
+      },
+      assetGrants:
+        scenario === "p14d" || scenario === "p14d-changed"
+          ? [
+              {
+                assetId: "ast_hk_edge",
+                allowRead: true,
+                allowQuery: true,
+                allowChange: true,
+                allowDangerous: false,
+                includeFutureScope: false,
+                returnScope: "full",
+              },
+              {
+                assetId: "ast_cloudflare",
+                allowRead: true,
+                allowQuery: true,
+                allowChange: false,
+                allowDangerous: false,
+                includeFutureScope: false,
+                returnScope: "full",
+              },
+            ]
+          : [],
+      projectGrants:
+        scenario === "p14d" || scenario === "p14d-changed"
+          ? [
+              {
+                projectId: "prj_website",
+                allowMetadata: true,
+                allowMemory: true,
+                allowHandoff: true,
+                allowWsRead: true,
+                allowWsEdit: false,
+                allowWsExec: false,
+                allowDelegate: false,
+                delegateOnly: false,
+                returnScope: "full",
+              },
+            ]
+          : [],
+      revision: 2,
+      createdAt: fx.ago(2 * fx.HOUR),
+      updatedAt: ts,
+    },
     {
       id: "rc_claude",
       name: "Claude 手机端",
       preset: "claude",
       authMethod: "oauth-pkce",
+      isDefault: false,
       oauthClientId: "oauth_claude_1",
       revoked: false,
       lastUsedAt: ts,
@@ -1152,6 +1222,7 @@ if (scenario === "p12" || scenario === "p13") {
       name: "Orca 工作台",
       preset: "orca",
       authMethod: "bearer",
+      isDefault: false,
       tokenPrefix: "clk_9a2f",
       revoked: false,
       lastUsedAt: ts,

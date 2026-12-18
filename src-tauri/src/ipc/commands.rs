@@ -42,8 +42,9 @@ use crate::model::project::{
     Project, ProjectDeleteResult, ProjectDiscoverRequest, ProjectDiscoverResult, ProjectInput, ProjectSaveResult,
 };
 use crate::model::remote::{
-    CreateRemoteClientRequest, CreateRemoteClientResult, RemoteClient, RemoteConfigPatch, RemoteOverview,
-    RemoteRevokeAllResult, SetAssetRemoteGrantRequest, TestRemoteClientResult, UpdateRemoteClientGrantsRequest,
+    CopyDirectUrlResult, CreateDirectUrlRequest, CreateRemoteClientRequest, CreateRemoteClientResult, RemoteClient,
+    RemoteConfigPatch, RemoteOverview, RemoteRevokeAllResult, ResetDirectUrlResult, SetAssetRemoteGrantRequest,
+    TestRemoteClientResult, UpdateRemoteClientGrantsRequest,
 };
 use crate::model::task::{Task, TaskDetail, TaskInput, TaskQuery, TaskStatusUpdateRequest};
 
@@ -619,6 +620,27 @@ pub async fn create_remote_client(
     req: CreateRemoteClientRequest,
 ) -> Result<CreateRemoteClientResult> {
     blocking(state, move |backend| backend.create_remote_client(req)).await
+}
+
+#[tauri::command]
+pub async fn create_remote_direct_url(
+    state: State<'_, Arc<Backend>>,
+    req: CreateDirectUrlRequest,
+) -> Result<RemoteClient> {
+    blocking(state, move |backend| backend.create_remote_direct_url(req)).await
+}
+
+#[tauri::command]
+pub async fn copy_remote_direct_url(state: State<'_, Arc<Backend>>, client_id: String) -> Result<CopyDirectUrlResult> {
+    blocking(state, move |backend| backend.copy_remote_direct_url(&client_id)).await
+}
+
+#[tauri::command]
+pub async fn reset_remote_direct_url(
+    state: State<'_, Arc<Backend>>,
+    client_id: String,
+) -> Result<ResetDirectUrlResult> {
+    blocking(state, move |backend| backend.reset_remote_direct_url(&client_id)).await
 }
 
 #[tauri::command]
