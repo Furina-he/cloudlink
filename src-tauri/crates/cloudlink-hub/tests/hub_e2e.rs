@@ -1241,12 +1241,10 @@ async fn p14b_hub_wiki_links_sync_disconnect_reconnect_and_revocation_narrowing(
             ..Default::default()
         })
         .unwrap();
-        let mut hk = cloudlink_core::testkit::hk_edge();
-        hk.id = "ast_hk".into();
-        let mut sg = cloudlink_core::testkit::sg_db();
-        sg.id = "ast_sg".into();
-        db.upsert_asset(&Asset::Vps(hk)).unwrap();
-        db.upsert_asset(&Asset::Vps(sg)).unwrap();
+        db.upsert_asset(&sample_server("ast_hk", "hk-edge", "香港边缘节点"))
+            .unwrap();
+        db.upsert_asset(&sample_server("ast_sg", "sg-db", "新加坡数据库"))
+            .unwrap();
 
         let prj = Project {
             id: "prj_site".into(),

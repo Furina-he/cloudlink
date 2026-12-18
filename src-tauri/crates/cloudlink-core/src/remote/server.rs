@@ -2321,7 +2321,7 @@ mod tests {
                     "method": "tools/call",
                     "params": {
                         "name": "infra_query",
-                        "arguments": { "assetId": hk.id(), "command": "uptime" }
+                        "arguments": { "assetId": hk.id(), "args": ["uptime"] }
                     }
                 })),
             )
@@ -2352,12 +2352,17 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 13,
                 "method": "tools/call",
-                "params": { "name": "infra_query", "arguments": { "assetId": hk.id(), "command": "uptime" } }
+                "params": { "name": "infra_query", "arguments": { "assetId": hk.id(), "args": ["uptime"] } }
             })),
         )
         .await;
         let denied_hk: Value = serde_json::from_str(&denied_hk_body).unwrap();
         assert_eq!(denied_hk["result"]["isError"], json!(true));
+        assert_eq!(
+            denied_hk["result"]["structuredContent"]["error"],
+            json!("remote_scope_restricted"),
+            "{denied_hk}"
+        );
 
         // 6. 需确认变更遵循 §8.8.2：无法核实单次同意时暂停，核实 Consent::Once 后放行
         let (_, _, paused_body) = http_call_with_session(
@@ -2370,12 +2375,17 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 14,
                 "method": "tools/call",
-                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "command": "systemctl reload nginx" } }
+                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "args": ["systemctl", "reload", "nginx"] } }
             })),
         )
         .await;
         let paused_val: Value = serde_json::from_str(&paused_body).unwrap();
         assert_eq!(paused_val["result"]["isError"], json!(true));
+        assert_ne!(
+            paused_val["result"]["structuredContent"]["error"],
+            json!("invalid_params"),
+            "{paused_val}"
+        );
 
         *consent.0.lock().unwrap() = Consent::Once;
         let (_, _, approved_body) = http_call_with_session(
@@ -2388,7 +2398,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 15,
                 "method": "tools/call",
-                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "command": "systemctl reload nginx" } }
+                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "args": ["systemctl", "reload", "nginx"] } }
             })),
         )
         .await;
@@ -2446,7 +2456,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 19,
                 "method": "tools/call",
-                "params": { "name": "infra_query", "arguments": { "assetId": hk.id(), "command": "uptime" } }
+                "params": { "name": "infra_query", "arguments": { "assetId": hk.id(), "args": ["uptime"] } }
             })),
         )
         .await;
