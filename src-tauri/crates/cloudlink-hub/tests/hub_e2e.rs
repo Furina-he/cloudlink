@@ -1230,7 +1230,7 @@ async fn p14b_hub_wiki_links_sync_disconnect_reconnect_and_revocation_narrowing(
     let desk_paths = Paths::isolated_in(desk_dir.path());
     fs::create_dir_all(&desk_paths.data_dir).unwrap();
     let desk_db = Arc::new(Mutex::new(Db::open(&desk_paths.db_file()).unwrap()));
-    let now_secs = 1_766_200_000;
+    let now_secs = cloudlink_core::time::now_secs() - 60;
     let now_iso = cloudlink_core::time::format_rfc3339(now_secs);
 
     let (client_full_id, bearer_full, bearer_restricted, entry_id, initial_link_id) = {

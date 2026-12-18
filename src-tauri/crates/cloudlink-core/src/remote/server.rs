@@ -1631,6 +1631,12 @@ mod tests {
 
         let (client_id, bearer) = {
             let db_g = db.lock().unwrap();
+            db_g.put_remote_config(&RemoteConfig {
+                enabled: true,
+                allow_unauthenticated_initialize: false,
+                ..Default::default()
+            })
+            .unwrap();
             db_g.upsert_asset(&hk).unwrap();
             db_g.upsert_asset(&sg).unwrap();
             let prj = Project {
