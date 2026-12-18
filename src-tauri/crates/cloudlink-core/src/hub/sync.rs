@@ -654,6 +654,7 @@ pub fn resolve_hub_conflict(
             }
         }
     } else { return Err(AppError::ipc(IpcErrorId::SettingsInvalid)); }
+    db.set_memory_sync_pending(true)?;
     conflict.resolved = true;
     db.upsert_hub_conflict(&conflict)?;
     tx.commit()?;

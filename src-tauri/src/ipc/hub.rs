@@ -319,9 +319,20 @@ impl Backend {
             (srv, cfg)
         };
 
-        let hub_id = crate::new_id("hub");
-        let pairing_secret = crate::remote::random_token("hubsec", 32)
-            .map_err(|_| AppError::internal("could not generate hub pairing secret"))?;
+        let (hub_id, pairing_secret) = if current_cfg.deployed_asset_id.as_deref() == Some(&server.id) {
+            let id = current_cfg
+                .hub_id
+                .clone()
+                .ok_or_else(|| AppError::ipc(IpcErrorId::HubNotConfigured))?;
+            let secret = self
+                .read_hub_pairing_secret()?
+                .ok_or_else(|| AppError::ipc(IpcErrorId::HubNotConfigured))?;
+            (id, secret)
+        } else {
+            let secret = crate::remote::random_token("hubsec", 32)
+                .map_err(|_| AppError::internal("could not generate hub pairing secret"))?;
+            (crate::new_id("hub"), secret)
+        };
         let fallback_host = server
             .connection
             .resolved
@@ -333,7 +344,10 @@ impl Backend {
 
         let (pub_key, fingerprint, dry_run_script) = if self.paths.isolated || cfg!(test) {
             let kp = generate_hub_ed25519_key(&hub_id)?;
-            let redacted = plan.script.replace(&pairing_secret, "<REDACTED>");
+            let mut redacted = plan.script.replace(&pairing_secret, "<REDACTED>");
+            if let Some(token) = req.tunnel_token.as_deref().filter(|v| !v.trim().is_empty()) {
+                redacted = redacted.replace(token.trim(), "<REDACTED>");
+            }
             (Some(kp.public_openssh), Some(kp.fingerprint), Some(redacted))
         } else {
             // 真实桌面环境：通过系统 OpenSSH 推送部署脚本至已验证服务器执行
@@ -353,7 +367,7 @@ impl Backend {
                 "-T",
                 "--",
                 alias,
-                "sh -s",
+                "if [ $(id -u) = 0 ]; then exec sh -s; else exec sudo -n sh -s; fi",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -384,6 +398,9 @@ impl Backend {
                 &device_label,
                 env!("CARGO_PKG_VERSION"),
             ))?;
+            if paired.hub_id != hub_id {
+                return Err(AppError::ipc(IpcErrorId::HubAuthFailed));
+            }
             (Some(paired.hub_ssh_public_key), Some(paired.hub_ssh_fingerprint), None)
         };
 

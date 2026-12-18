@@ -86,9 +86,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  hub:
+    uses: ./.github/workflows/hub-artifacts.yml
+
   publish:
     name: 草稿 Release
-    needs: [check, build]
+    needs: [check, build, hub]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -106,13 +109,18 @@ jobs:
         with:
           name: cloudlink-${{ needs.build.outputs.version }}
           path: bundle
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cloudlink-hub-linux-*
+          merge-multiple: true
+          path: bundle
       - name: 创建草稿 Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          files=("bundle/CloudLink_${VERSION}_x64-setup.exe" bundle/latest.json)
+          files=("bundle/CloudLink_${VERSION}_x64-setup.exe" bundle/latest.json bundle/cloudlink-hub-linux-{x86_64,arm64}{,.sha256})
           # 重新运行时草稿已经存在，只替换附件；已经发布的版本不会被改动（create 会报错）
           if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber

@@ -1148,3 +1148,37 @@ fn p13c_remote_executors_and_orca_experimental_verification_and_goal_separation(
     assert_eq!(checks.test_build.status, DeliveryStepStatus::Failed);
     assert_eq!(checks.user_goal.status, DeliveryStepStatus::Unknown);
 }
+
+
+// Run only on disposable Linux runners. Exercise the release binary via the generated
+// systemd script. The release directory and ACME issuer are local test fixtures.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an isolated systemd runner"]
+async fn install_restart_and_upgrade_hub() {
+    use cloudlink_core::hub::deploy::build_deploy_plan;
+    use std::process::Command;
+    let dist = std::env::var("CLOUDLINK_TEST_HUB_DIST").unwrap();
+    let secret = "isolated-runner-pairing-secret";
+    let req = DeployHubRequest {
+        asset_id: "test".into(), domain: Some("localhost".into()),
+        tls_mode: HubTlsMode::Acme, deploy_mode: HubDeployMode::SystemdBinary,
+        listen_port: None, tunnel_token: None, expected_revision: None,
+    };
+    let plan = build_deploy_plan(&req, "hub_ci", secret, "localhost").unwrap();
+    let script = plan.script.replace("https://github.com/Furina-he/cloudlink/releases/latest/download", &format!("file://{dist}"));
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("deploy.sh");
+    let script = script.lines().filter(|line| !line.starts_with("certbot certonly ")).collect::<Vec<_>>().join("\n");
+    fs::write(&file, script).unwrap();
+    let mut previous_key = None;
+    for _ in 0..2 {
+        assert!(Command::new("sudo").arg("sh").arg(&file).status().unwrap().success());
+        assert!(Command::new("sudo").args(["systemctl", "restart", "cloudlink-hub"]).status().unwrap().success());
+        assert!(Command::new("curl").args(["--retry", "5", "--retry-connrefused", "-fsS", "https://localhost/health"]).status().unwrap().success());
+        let paired = pair_with_hub_http("https://localhost", secret, "dev_ci", "CI", "test").await.unwrap();
+        assert_eq!(paired.hub_id, "hub_ci");
+        if let Some(previous) = previous_key { assert_eq!(paired.hub_ssh_public_key, previous); }
+        previous_key = Some(paired.hub_ssh_public_key);
+    }
+}

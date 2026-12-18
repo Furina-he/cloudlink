@@ -55,6 +55,21 @@ jobs:
           mkdir -p dist-hub
           cp "src-tauri/target/${{ matrix.target }}/release/cloudlink-hub" "dist-hub/cloudlink-hub-linux-${{ matrix.arch }}"
           sha256sum "dist-hub/cloudlink-hub-linux-${{ matrix.arch }}" > "dist-hub/cloudlink-hub-linux-${{ matrix.arch }}.sha256"
+      - name: Install, pair, restart and upgrade on disposable Ubuntu
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo mkdir -p /etc/letsencrypt/live/cloudlink-localhost
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=CloudLinkCI -addext 'basicConstraints=critical,CA:TRUE' -keyout ca.key -out ca.crt
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout leaf.key -out leaf.csr
+          echo 'subjectAltName=DNS:localhost' > leaf.ext
+          openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile leaf.ext -out leaf.crt
+          sudo install -m 0600 leaf.key /etc/letsencrypt/live/cloudlink-localhost/privkey.pem
+          sudo install -m 0644 leaf.crt /etc/letsencrypt/live/cloudlink-localhost/fullchain.pem
+          sudo install -m 0644 ca.crt /usr/local/share/ca-certificates/cloudlink-ci.crt
+          sudo update-ca-certificates
+          sudo apt-get update -qq
+          sudo apt-get install -y certbot
+          CLOUDLINK_TEST_HUB_DIST="$PWD/dist-hub" cargo test --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-hub --target x86_64-unknown-linux-gnu --test hub_e2e install_restart_and_upgrade_hub -- --ignored --nocapture
       - uses: actions/upload-artifact@v6
         with:
           name: cloudlink-hub-linux-${{ matrix.arch }}
