@@ -89,7 +89,10 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
       if (newer("executors", payload.revision)) void useDelegationStore.getState().refresh()
     }),
     listen<{ projectId: string; revision: number }>("projects://changed", ({ payload }) => {
-      if (newer(`projects/${payload.projectId}`, payload.revision)) void useProjectStore.getState().refresh()
+      if (newer(`projects/${payload.projectId}`, payload.revision)) {
+        void useProjectStore.getState().refresh()
+        void useMemoryStore.getState().refresh()
+      }
     }),
     listen<{ item: ActivityItem }>("activity://new", (e) => {
       useActivityStore.getState()._onNew(e.payload.item)

@@ -21,6 +21,7 @@ import type {
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import { useDeliveryStore } from "./deliveries"
+import { useMemoryStore } from "./memory"
 import { useProjectStore } from "./projects"
 import { useSkillStore } from "./skills"
 
@@ -91,6 +92,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
     useDeliveryStore.getState()._onChanged(result)
     set((s) => ({ lastSaved: { ...s.lastSaved, [result.asset.id]: new Date().toISOString() } }))
     if (!input.id) markFresh(set, [result.asset.id])
+    void useMemoryStore.getState().refresh()
     return result
   }
 
@@ -145,6 +147,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
       })
       useSkillStore.getState()._onCompiled(result.statuses)
       void useProjectStore.getState().refresh()
+      void useMemoryStore.getState().refresh()
       return result
     }),
 
@@ -157,6 +160,7 @@ export const useAssetStore = create<AssetState>()((set, get) => {
       }
       created.forEach((a) => get()._upsert(a))
       markFresh(set, created.map((a) => a.id))
+      void useMemoryStore.getState().refresh()
       return created
     },
 

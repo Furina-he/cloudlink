@@ -294,7 +294,11 @@ export function ProjectDetail({ project }: { project: Project }) {
             asset ? (
               <button
                 type="button"
-                onClick={() => useUIStore.getState().selectAsset(asset.id)}
+                onClick={() => {
+                  const ui = useUIStore.getState()
+                  if (ui.view === "memory") ui.traverseMemoryNode({ kind: "asset", id: asset.id })
+                  else ui.selectAsset(asset.id)
+                }}
                 className="inline-flex max-w-full items-center gap-1 text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring rounded-xs"
               >
                 <span className="truncate">{target}</span>
@@ -496,10 +500,23 @@ export function ProjectDetail({ project }: { project: Project }) {
           title={copy.memory.projectSectionTitle}
           count={projectMemories.length}
           action={
-            <Button type="button" variant="ghost" size="sm" onClick={() => setMemEditor({ open: true })}>
-              <PlusIcon data-icon="inline-start" />
-              {copy.memory.addButton}
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setMemEditor({ open: true })}>
+                <PlusIcon data-icon="inline-start" />
+                {copy.memory.addButton}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  useUIStore.getState().openMemoryLocalGraph({ kind: "project", id: project.id })
+                }
+              >
+                {copy.memory.graph.viewLocalGraph}
+                <ChevronRightIcon data-icon="inline-end" />
+              </Button>
+            </div>
           }
         >
           {projectMemories.length === 0 ? (
@@ -508,13 +525,24 @@ export function ProjectDetail({ project }: { project: Project }) {
             projectMemories.map((m) => {
               const who = m.caller ? invocationName(m.caller) : copy.memory.source[m.source]
               const warn = m.status === "possibly-stale" || m.status === "conflicted"
+              const openDetail = () => {
+                const ui = useUIStore.getState()
+                if (ui.view === "memory") ui.traverseMemoryNode({ kind: "memory", id: m.id })
+                else ui.openMemoryEntry(m.id)
+              }
               return (
                 <PrefRow
                   key={m.id}
                   warn={warn}
                   label={
                     <span className="flex flex-wrap items-baseline gap-x-1.5">
-                      <span>{m.title}</span>
+                      <button
+                        type="button"
+                        onClick={openDetail}
+                        className="rounded-xs text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        {m.title}
+                      </button>
                       <span className="text-xs font-normal text-muted-foreground">
                         · {copy.memory.kind[m.kind]} · v{m.revision}
                       </span>

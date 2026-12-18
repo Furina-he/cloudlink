@@ -1,37 +1,33 @@
-import { CircleXIcon, CopyIcon, InfoIcon, PlusIcon, RefreshCwIcon, TriangleAlertIcon } from "lucide-react"
+import {
+  ChevronRightIcon,
+  CircleXIcon,
+  CopyIcon,
+  InfoIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  TriangleAlertIcon,
+} from "lucide-react"
 import { AnimatePresence, motion } from "motion/react"
 import { useMemo, useState } from "react"
 
-import type { AgentNote, MemoryEntry, MemoryScope } from "@/bindings"
+import type { AgentNote, MemoryEntry } from "@/bindings"
 import { InvocationAvatar, invocationName } from "@/components/app/InvocationAvatar"
 import { FoldRow, ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
-import { formatDay } from "@/lib/format"
+import { formatDay, formatRelative } from "@/lib/format"
 import { toIpcError } from "@/lib/ipc"
+import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
 import { useMemoryStore } from "@/stores/memory"
 import { useNotesStore } from "@/stores/notes"
 import { useProjectStore } from "@/stores/projects"
+import { useUIStore } from "@/stores/ui"
 import { MemoryEditorDialog } from "./MemoryEditorDialog"
-import { MemoryRevisionsDialog } from "./MemoryRevisionsDialog"
-
-type ScopeFilter = "all" | MemoryScope
 
 /** 旧收件箱待核对笔记行：命中密钥需编辑后才可并入共享记忆，疑似注入只能忽略（PRD §6.7） */
 function LegacyNoteRow({ note }: { note: AgentNote }) {
@@ -133,19 +129,17 @@ function LegacyNoteRow({ note }: { note: AgentNote }) {
   )
 }
 
+/** P14 动态页「记忆更新」（PRD §6.7、DESIGN.md）：展示实际写入的变更并直达「记忆」详情，保留旧笔记核对路径 */
 export function MemorySection() {
   const overview = useMemoryStore((s) => s.overview)
   const entries = useMemoryStore((s) => s.entries)
+  const graph = useMemoryStore((s) => s.graph)
   const maintaining = useMemoryStore((s) => s.maintaining)
   const notesByAsset = useNotesStore((s) => s.byAsset)
   const assetsById = useAssetStore((s) => s.byId)
   const projectsById = useProjectStore((s) => s.byId)
 
-  const [scope, setScope] = useState<ScopeFilter>("all")
-  const [editorState, setEditorState] = useState<{ open: boolean; entry?: MemoryEntry }>({ open: false })
-  const [revisionsFor, setRevisionsFor] = useState<MemoryEntry | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<MemoryEntry | null>(null)
-  const [deleting, setDeleting] = useState(false)
+  const [editorOpen, setEditorOpen] = useState(false)
 
   const legacyNotes = useMemo(
     () => Object.values(notesByAsset).flat().sort((a, b) => b.writtenAt.localeCompare(a.writtenAt)),
@@ -157,15 +151,36 @@ export function MemorySection() {
     [entries]
   )
 
-  const shown = useMemo(
-    () => activeEntries.filter((e) => scope === "all" || e.scope === scope),
-    [activeEntries, scope]
-  )
+  const relatedNamesByEntry = useMemo(() => {
+    const map = new Map<string, string[]>()
+    if (!graph) return map
+    const nodeTitles = new Map(graph.nodes.map((n) => [n.key, n.title]))
+    for (const edge of graph.edges) {
+      if (edge.fromKind === "memory") {
+        const peer = nodeTitles.get(edge.toKey)
+        if (peer) {
+          const list = map.get(edge.fromId) ?? []
+          if (!list.includes(peer)) list.push(peer)
+          map.set(edge.fromId, list)
+        }
+      } else if (edge.toKind === "memory") {
+        const peer = nodeTitles.get(edge.fromKey)
+        if (peer) {
+          const list = map.get(edge.toId) ?? []
+          if (!list.includes(peer)) list.push(peer)
+          map.set(edge.toId, list)
+        }
+      }
+    }
+    return map
+  }, [graph])
 
   const advice = overview?.index.l2Advice
   const idx = overview?.index
 
-  const targetLabel = (e: MemoryEntry) => {
+  const targetSummary = (e: MemoryEntry) => {
+    const related = relatedNamesByEntry.get(e.id) ?? []
+    if (related.length > 0) return copy.memory.updates.relationSummary(related.slice(0, 3))
     if (e.scope === "global") return `${copy.memory.globalTarget} · ${e.topic}`
     if (e.scope === "asset") return (e.assetId && assetsById[e.assetId]?.name) ?? copy.feed.deletedAsset
     const pName = (e.projectId && projectsById[e.projectId]?.name) ?? copy.tasks.noProject
@@ -188,37 +203,8 @@ export function MemorySection() {
       .catch(toastError)
   }
 
-  const confirmDelete = () => {
-    if (!deleteTarget) return
-    const target = deleteTarget
-    setDeleting(true)
-    void useMemoryStore
-      .getState()
-      .remove(target.id, target.revision)
-      .then(() => {
-        setDeleteTarget(null)
-        toast.add({ title: copy.memory.deletedToast(target.title) })
-      })
-      .catch(toastError)
-      .finally(() => setDeleting(false))
-  }
-
   const controls = (
-    <>
-      <ToggleGroup
-        aria-label={copy.memory.scopeFilterLabel}
-        variant="outline"
-        size="sm"
-        spacing={0}
-        value={[scope]}
-        onValueChange={(next) => next[0] && setScope(next[0] as ScopeFilter)}
-      >
-        {(["all", "global", "asset", "project"] as const).map((s) => (
-          <ToggleGroupItem key={s} value={s} className="px-2.5">
-            {copy.memory.scope[s]}
-          </ToggleGroupItem>
-        ))}
-      </ToggleGroup>
+    <div className="flex items-center gap-1">
       <Button
         type="button"
         variant="ghost"
@@ -233,20 +219,29 @@ export function MemorySection() {
         type="button"
         variant="outline"
         size="sm"
-        onClick={() => setEditorState({ open: true })}
+        onClick={() => setEditorOpen(true)}
       >
         <PlusIcon data-icon="inline-start" />
         {copy.memory.addButton}
       </Button>
-    </>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => useUIStore.getState().setView("memory")}
+      >
+        {copy.memory.graph.openGraph}
+        <ChevronRightIcon data-icon="inline-end" />
+      </Button>
+    </div>
   )
 
   return (
     <>
       <ListGroup
         id="feed-memory"
-        title={copy.memory.sectionTitle}
-        count={shown.length}
+        title={copy.memory.updates.sectionTitle}
+        count={activeEntries.length}
         action={controls}
       >
         {overview?.syncPending && <PrefRow warn label={copy.memory.syncPending} />}
@@ -291,69 +286,56 @@ export function MemorySection() {
           </FoldRow>
         )}
 
-        {shown.length === 0 ? (
-          <p className="px-3.5 py-3 text-xs text-muted-foreground">
-            {activeEntries.length === 0 ? copy.memory.empty : copy.memory.emptyFiltered}
-          </p>
+        {activeEntries.length === 0 ? (
+          <p className="px-3.5 py-3 text-xs text-muted-foreground">{copy.memory.updates.empty}</p>
         ) : (
-          shown.map((entry) => {
-            const isWarn = entry.status === "possibly-stale" || entry.status === "conflicted"
+          activeEntries.slice(0, 8).map((entry) => {
+            const isWarn =
+              entry.status === "possibly-stale" ||
+              entry.status === "conflicted" ||
+              entry.kind === "inferred"
             const who = entry.caller ? invocationName(entry.caller) : copy.memory.source[entry.source]
             const staleText = entry.staleReason
               ? copy.memory.staleReason[entry.staleReason.id](entry.staleReason.params)
               : undefined
-            const metaParts = [
-              who,
-              entry.writtenDate,
-              entry.verificationEvidence ? copy.memory.evidencePrefix(entry.verificationEvidence) : undefined,
-              `v${entry.revision}`,
-            ].filter(Boolean)
 
             return (
-              <PrefRow
+              <button
                 key={entry.id}
-                warn={isWarn}
-                label={
-                  <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-                    <span>{entry.title}</span>
-                    <span className="text-xs font-normal text-muted-foreground">
-                      · {targetLabel(entry)} · {copy.memory.kind[entry.kind]}
+                type="button"
+                data-activity-memory={entry.id}
+                onClick={() => useUIStore.getState().openMemoryEntry(entry.id)}
+                className={cn(
+                  "flex min-h-14 w-full items-center gap-3 px-3.5 py-2.5 text-left outline-none hover:bg-card-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                  isWarn && "bg-warning/5 hover:bg-warning/8"
+                )}
+              >
+                <InvocationAvatar caller={entry.caller} />
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-[13.5px] font-medium">{entry.title}</span>
+                    <span
+                      className={cn(
+                        "inline-flex h-5 shrink-0 items-center rounded-[5px] px-1.5 font-mono text-[11px] tabular-nums",
+                        isWarn ? "bg-warning-soft text-warning" : "bg-pill text-fg-2"
+                      )}
+                    >
+                      v{entry.revision}
                     </span>
                   </span>
-                }
-                hint={
-                  <span className="flex flex-col gap-0.5">
-                    <span className="text-fg-2 break-words whitespace-pre-wrap">{entry.content}</span>
-                    <span>{metaParts.join(" · ")}</span>
-                    {staleText && <span className="text-warning">{staleText}</span>}
+                  <span className="truncate text-xs text-muted-foreground">
+                    {who} · {copy.memory.kind[entry.kind]} · {targetSummary(entry)}
+                    {staleText ? ` · ${staleText}` : ""}
                   </span>
-                }
-              >
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setEditorState({ open: true, entry })}
+                </span>
+                <time
+                  dateTime={entry.updatedAt}
+                  className="shrink-0 text-xs text-muted-foreground tabular-nums"
                 >
-                  {copy.memory.editAction}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setRevisionsFor(entry)}
-                >
-                  {copy.memory.revisionsAction}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setDeleteTarget(entry)}
-                >
-                  {copy.memory.deleteAction}
-                </Button>
-              </PrefRow>
+                  {formatRelative(entry.updatedAt)}
+                </time>
+                <ChevronRightIcon className="size-4 shrink-0 text-faint" aria-hidden />
+              </button>
             )
           })
         )}
@@ -364,34 +346,8 @@ export function MemorySection() {
         </ListNote>
       </ListGroup>
 
-      {editorState.open && (
-        <MemoryEditorDialog
-          entry={editorState.entry}
-          onClose={() => setEditorState({ open: false })}
-        />
-      )}
-
-      {revisionsFor && (
-        <MemoryRevisionsDialog
-          entry={revisionsFor}
-          onClose={() => setRevisionsFor(null)}
-        />
-      )}
-
-      <AlertDialog open={!!deleteTarget} onOpenChange={(o) => !o && !deleting && setDeleteTarget(null)}>
-        <AlertDialogContent size="sm">
-          <AlertDialogHeader>
-            <AlertDialogTitle>{deleteTarget ? copy.memory.deleteTitle(deleteTarget.title) : ""}</AlertDialogTitle>
-            <AlertDialogDescription>{copy.memory.deleteDescription}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{copy.common.cancel}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={deleting} onClick={confirmDelete}>
-              {copy.memory.deleteAction}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {editorOpen && <MemoryEditorDialog onClose={() => setEditorOpen(false)} />}
     </>
   )
 }
+

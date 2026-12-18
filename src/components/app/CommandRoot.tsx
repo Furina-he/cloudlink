@@ -7,6 +7,7 @@ import {
   FolderGit2Icon,
   FolderMinusIcon,
   FolderSyncIcon,
+  NetworkIcon,
   PackageIcon,
   PlugIcon,
   PlusIcon,
@@ -40,8 +41,16 @@ import { ProviderMark } from "./ProviderMark"
 const VIEW_ICON: Record<ViewId, LucideIcon> = {
   servers: ServerIcon,
   agents: BotIcon,
+  memory: NetworkIcon,
   activity: ActivityIcon,
   settings: SettingsIcon,
+}
+
+const VIEW_SHORTCUT: Partial<Record<ViewId, number>> = {
+  servers: 1,
+  agents: 2,
+  activity: 3,
+  settings: 4,
 }
 
 /** 跳到某项资源：不在资源视图时先切过去（可能被「未保存的修改」拦下，确认后才继续） */
@@ -125,13 +134,14 @@ export function RootPage({ close, goPage }: { close: () => void; goPage: (p: Com
   return (
     <>
       <CommandGroup heading={copy.command.groups.navigate}>
-        {VIEWS.map((id, i) => {
+        {VIEWS.map((id) => {
           const Icon = VIEW_ICON[id]
+          const shortcut = VIEW_SHORTCUT[id]
           return (
             <CommandItem key={id} value={`${copy.command.goTo(copy.nav[id])} ${id}`} onSelect={run(() => ui().setView(id))}>
               <Icon />
               {copy.command.goTo(copy.nav[id])}
-              <CommandShortcut>{KEY_HINT.view(i + 1).join("+")}</CommandShortcut>
+              {shortcut !== undefined && <CommandShortcut>{KEY_HINT.view(shortcut).join("+")}</CommandShortcut>}
             </CommandItem>
           )
         })}

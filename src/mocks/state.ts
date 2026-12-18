@@ -271,7 +271,7 @@ export const db = {
  * - ?mock=degraded：护栏未生效（Windows）、不可用（WSL），编译受阻（hk-edge 红线里有密钥）
  */
 export const scenario = new URLSearchParams(window.location.search).get("mock")
-if (scenario === "empty") {
+if (scenario === "empty" || scenario === "memory-empty") {
   db.assets = []
   db.projects = []
   db.deliveries = []
@@ -323,7 +323,8 @@ if (scenario === "delivery-failed") {
   d.status = "broken"
   d.statusDetail = { id: "path-unavailable" }
 }
-if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13") {
+const P14_GRAPH_SCENARIOS = new Set(["p14", "memory-dense", "memory-dup"])
+if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && P14_GRAPH_SCENARIOS.has(scenario))) {
   const cf = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")
   if (cf) {
     cf.cli.scope.push(
@@ -339,7 +340,7 @@ if (scenario === "website" || scenario === "projects" || scenario === "p11c" || 
     )
   }
 }
-if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13") {
+if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && P14_GRAPH_SCENARIOS.has(scenario))) {
   const ts = fx.ago(2 * fx.HOUR)
   db.projects = [
     {
@@ -484,7 +485,7 @@ if (scenario === "projects" || scenario === "p11c" || scenario === "p12" || scen
     },
   ]
 }
-if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scenario === "p13") {
+if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scenario === "p13" || (scenario && P14_GRAPH_SCENARIOS.has(scenario))) {
   const t1 = fx.ago(12 * 60 * 1000)
   const t0 = fx.ago(50 * 60 * 1000)
   const d1 = t1.slice(0, 10)
@@ -621,6 +622,316 @@ if (scenario === "p11c" || scenario === "projects" || scenario === "p12" || scen
         createdAt: t0,
       },
     ],
+  }
+  db.memoryLinks = [
+    {
+      id: "mlk_prj_release_prj",
+      fromKind: "memory",
+      fromId: "mem_prj_release",
+      toKind: "project",
+      toId: "prj_website",
+      relation: "troubleshooting",
+      meaning: "官网安装包下载排查",
+      source: "agent",
+      verification: "verified",
+      caller: { agent: "codex", provenance: "self-reported" },
+      evidence: "核实 /download/windows 跳转目标",
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t1,
+    },
+    {
+      id: "mlk_prj_release_cf",
+      fromKind: "memory",
+      fromId: "mem_prj_release",
+      toKind: "asset",
+      toId: "ast_cloudflare",
+      relation: "documents",
+      meaning: "Worker 路由转发规则",
+      source: "agent",
+      verification: "verified",
+      caller: { agent: "codex", provenance: "self-reported" },
+      evidence: "cloudlink-web worker/index.js",
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t1,
+    },
+    {
+      id: "mlk_prj_release_gh",
+      fromKind: "memory",
+      fromId: "mem_prj_release",
+      toKind: "asset",
+      toId: "ast_github",
+      relation: "depends-on",
+      meaning: "Release 资产命名约定",
+      source: "agent",
+      verification: "verified",
+      caller: { agent: "codex", provenance: "self-reported" },
+      evidence: "v0.9.0 Release 资产列表",
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t1,
+    },
+    {
+      id: "mlk_hk_deploy_prj",
+      fromKind: "memory",
+      fromId: "mem_hk_deploy",
+      toKind: "project",
+      toId: "prj_api",
+      relation: "documents",
+      meaning: "主站 API 部署目录",
+      source: "agent",
+      verification: "verified",
+      caller: { agent: "claude-code", provenance: "self-reported" },
+      evidence: "docker ps 实测确认",
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: "mlk_hk_deploy_ast",
+      fromKind: "memory",
+      fromId: "mem_hk_deploy",
+      toKind: "asset",
+      toId: "ast_hk_edge",
+      relation: "documents",
+      meaning: "OpenResty 重载前执行 nginx -t",
+      source: "agent",
+      verification: "verified",
+      caller: { agent: "claude-code", provenance: "self-reported" },
+      evidence: "nginx -t 只读探测核实",
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: "mlk_global_rel",
+      fromKind: "memory",
+      fromId: "mem_global_conv",
+      toKind: "memory",
+      toId: "mem_prj_release",
+      relation: "relates-to",
+      meaning: "变更前先准备只读核验",
+      source: "user",
+      verification: "verified",
+      evidence: "用户全局约定",
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t1,
+    },
+  ]
+  if (scenario && P14_GRAPH_SCENARIOS.has(scenario)) {
+    // 补充待核实推断与独立孤立知识节点，完整覆盖 P14c 图谱视觉与验收场景
+    db.memoryEntries.push(
+      {
+        id: "mem_worker_cache",
+        scope: "project",
+        topic: "worker-cache",
+        filePath: "projects/prj-website/worker-cache.md",
+        projectId: "prj_website",
+        assetIds: ["ast_cloudflare"],
+        title: "Worker 边缘缓存 302 约 5 分钟",
+        content: "初步推断 cloudlink-web 在 Cloudflare 边缘节点缓存 latest Release 元数据 300 秒，发版后短时可能返回旧版本。",
+        kind: "inferred",
+        status: "possibly-stale",
+        conflictIds: [],
+        source: "agent",
+        caller: { agent: "claude-code", provenance: "self-reported" },
+        verificationEvidence: "由 worker/index.js 常量推断，待核实线上响应头",
+        writtenDate: d1,
+        revision: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: "mem_orphan_note",
+        scope: "global",
+        topic: "orphan-runbook",
+        filePath: "global/orphan-runbook.md",
+        assetIds: [],
+        title: "月度证书续签巡检清单",
+        content: "每月首个周一抽查到期不足 14 天的 TLS 证书并确认自动续签任务状态。",
+        kind: "experience",
+        status: "active",
+        conflictIds: [],
+        source: "user",
+        verificationEvidence: "人工例行巡检经验",
+        verifiedAt: t0,
+        writtenDate: d1,
+        revision: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      }
+    )
+    db.memoryRevisions.mem_worker_cache = [
+      {
+        id: "mrev_wc_1",
+        entryId: "mem_worker_cache",
+        revision: 1,
+        title: "Worker 边缘缓存 302 约 5 分钟",
+        content: "初步推断 cloudlink-web 在 Cloudflare 边缘节点缓存 latest Release 元数据 300 秒，发版后短时可能返回旧版本。",
+        kind: "inferred",
+        status: "possibly-stale",
+        assetIds: ["ast_cloudflare"],
+        source: "agent",
+        caller: { agent: "claude-code", provenance: "self-reported" },
+        verificationEvidence: "由 worker/index.js 常量推断，待核实线上响应头",
+        snapshotPath: ".revisions/mem_worker_cache/rev_0001.md",
+        createdAt: t0,
+      },
+    ]
+    db.memoryRevisions.mem_orphan_note = [
+      {
+        id: "mrev_orphan_1",
+        entryId: "mem_orphan_note",
+        revision: 1,
+        title: "月度证书续签巡检清单",
+        content: "每月首个周一抽查到期不足 14 天的 TLS 证书并确认自动续签任务状态。",
+        kind: "experience",
+        status: "active",
+        assetIds: [],
+        source: "user",
+        verificationEvidence: "人工例行巡检经验",
+        verifiedAt: t0,
+        snapshotPath: ".revisions/mem_orphan_note/rev_0001.md",
+        createdAt: t0,
+      },
+    ]
+    db.memoryLinks.push(
+      {
+        id: "mlk_worker_cache_prj",
+        fromKind: "memory",
+        fromId: "mem_worker_cache",
+        toKind: "project",
+        toId: "prj_website",
+        relation: "relates-to",
+        meaning: "疑似 5 分钟边缘缓存",
+        source: "agent",
+        verification: "unverified",
+        caller: { agent: "claude-code", provenance: "self-reported" },
+        evidence: "代码常量推断，待线上核实",
+        revision: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      },
+      {
+        id: "mlk_worker_cache_cf",
+        fromKind: "memory",
+        fromId: "mem_worker_cache",
+        toKind: "asset",
+        toId: "ast_cloudflare",
+        relation: "relates-to",
+        meaning: "Cloudflare Worker 缓存",
+        source: "agent",
+        verification: "unverified",
+        caller: { agent: "claude-code", provenance: "self-reported" },
+        evidence: "待复核响应头 Cache-Control",
+        revision: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      }
+    )
+  }
+  if (scenario === "memory-dense") {
+    const extra: [string, string, string, string][] = [
+      ["mem_d1", "prj_website", "ast_cloudflare", "自定义域名 TLS 模式为 Full Strict"],
+      ["mem_d2", "prj_website", "ast_github", "NSIS 签名公钥随 latest.json 校验"],
+      ["mem_d3", "prj_website", "ast_vercel", "预览分支曾使用 Vercel 静态构建"],
+      ["mem_d4", "prj_api", "ast_hk_edge", "1Panel 反代日志位于 /opt/1panel/logs"],
+      ["mem_d5", "prj_api", "ast_sg_db", "PostgreSQL 连接池上限 200"],
+      ["mem_d6", "prj_api", "ast_hk_edge", "Redis 仅监听 Docker 内网桥接"],
+      ["mem_d7", "prj_api", "ast_sg_db", "每日 03:00 定时 pg_dump 备份窗口"],
+      ["mem_d8", "prj_website", "ast_cloudflare", "下载直链 302 仅缓存成功响应"],
+    ]
+    extra.forEach(([id, pid, aid, title], idx) => {
+      db.memoryEntries.push({
+        id,
+        scope: "project",
+        topic: `note-${idx + 1}`,
+        filePath: `projects/${pid}/note-${idx + 1}.md`,
+        projectId: pid,
+        assetIds: [aid],
+        title,
+        content: `${title}（由 Agent 排障后沉淀的长期知识，保留修订历史）。`,
+        kind: idx % 3 === 0 ? "inferred" : "experience",
+        status: "active",
+        conflictIds: [],
+        source: "agent",
+        caller: { agent: idx % 2 === 0 ? "claude-code" : "codex", provenance: "self-reported" },
+        verificationEvidence: "Agent 排障核对",
+        verifiedAt: t0,
+        writtenDate: d1,
+        revision: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      })
+      db.memoryRevisions[id] = [
+        {
+          id: `mrev_${id}_1`,
+          entryId: id,
+          revision: 1,
+          title,
+          content: `${title}（由 Agent 排障后沉淀的长期知识，保留修订历史）。`,
+          kind: idx % 3 === 0 ? "inferred" : "experience",
+          status: "active",
+          assetIds: [aid],
+          source: "agent",
+          snapshotPath: `.revisions/${id}/rev_0001.md`,
+          createdAt: t0,
+        },
+      ]
+      db.memoryLinks.push({
+        id: `mlk_${id}_prj`,
+        fromKind: "memory",
+        fromId: id,
+        toKind: "project",
+        toId: pid,
+        relation: "documents",
+        meaning: "项目运维经验",
+        source: "agent",
+        verification: idx % 3 === 0 ? "unverified" : "verified",
+        revision: 1,
+        createdAt: t0,
+        updatedAt: t0,
+      })
+    })
+  }
+  if (scenario === "memory-dup") {
+    db.memoryEntries.push({
+      id: "mem_dup_release",
+      scope: "project",
+      topic: "api-release",
+      filePath: "projects/prj-api/api-release.md",
+      projectId: "prj_api",
+      assetIds: ["ast_hk_edge"],
+      title: "安装包直链依赖 GitHub Release 命名",
+      content: "同名知识条目（归属主站 API），用于测试搜索和反向引用同名消歧。",
+      kind: "verified-fact",
+      status: "active",
+      conflictIds: [],
+      source: "user",
+      verificationEvidence: "人工记录用于同名消歧",
+      verifiedAt: t0,
+      writtenDate: d1,
+      revision: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    })
+    db.memoryRevisions.mem_dup_release = [
+      {
+        id: "mrev_dup_1",
+        entryId: "mem_dup_release",
+        revision: 1,
+        title: "安装包直链依赖 GitHub Release 命名",
+        content: "同名知识条目（归属主站 API），用于测试搜索和反向引用同名消歧。",
+        kind: "verified-fact",
+        status: "active",
+        assetIds: ["ast_hk_edge"],
+        source: "user",
+        snapshotPath: ".revisions/mem_dup_release/rev_0001.md",
+        createdAt: t0,
+      },
+    ]
   }
   db.memoryMigration = {
     completed: true,

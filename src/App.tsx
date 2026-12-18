@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button"
 import { ActivityView } from "@/features/activity/ActivityView"
 import { AgentsView } from "@/features/agents/AgentsView"
 import { GuardDialogs } from "@/features/agents/GuardDialogs"
+import { MemoryView } from "@/features/memory/MemoryView"
 import { serverActions } from "@/features/servers/actions"
 import { HostKeyDialog } from "@/features/servers/HostKeyDialog"
 import { ImportDialog } from "@/features/servers/ImportDialog"
@@ -31,6 +32,7 @@ import { togglePreview, useUIStore } from "@/stores/ui"
 const VIEW_COMPONENT: Record<ViewId, ComponentType<{ focusTitle: boolean }>> = {
   servers: ServersView,
   agents: AgentsView,
+  memory: MemoryView,
   activity: ActivityView,
   settings: SettingsView,
 }
@@ -115,15 +117,32 @@ function useGlobalHotkeys() {
   )
   useHotkeys(HOTKEYS.navPosition, () => ui().toggleNavPosition(), HOTKEY_OPTIONS)
   useHotkeys(HOTKEYS.settings, () => !isModalOpen() && ui().setView("settings"), HOTKEY_OPTIONS)
-  useHotkeys(HOTKEYS.search, () => !isModalOpen() && ui().setSearchOpen(true), HOTKEY_OPTIONS)
-  useHotkeys(HOTKEYS.focusSearch, () => !isModalOpen() && ui().setSearchOpen(true), SINGLE_KEY_OPTIONS)
+  useHotkeys(
+    HOTKEYS.search,
+    () => {
+      if (isModalOpen()) return
+      if (ui().view === "memory" && !ui().memoryNode) ui().focusMemorySearch()
+      else ui().setSearchOpen(true)
+    },
+    HOTKEY_OPTIONS
+  )
+  useHotkeys(
+    HOTKEYS.focusSearch,
+    () => {
+      if (isModalOpen()) return
+      if (ui().view === "memory" && !ui().memoryNode) ui().focusMemorySearch()
+      else ui().setSearchOpen(true)
+    },
+    SINGLE_KEY_OPTIONS
+  )
   useHotkeys(HOTKEYS.newServer, () => !isModalOpen() && ui().startCreate(), HOTKEY_OPTIONS)
-  // Esc 从详情返回列表（PRD 6.9）；浮层打开时交给浮层，输入框里的 Esc 留给输入框
+  // Esc 从详情返回列表或图谱（PRD 6.7.1、6.9）；浮层打开时交给浮层，输入框里的 Esc 留给输入框
   useHotkeys(
     HOTKEYS.escape,
     () => {
       if (isModalOpen()) return
       if (ui().view === "servers") ui().closeInspector()
+      else if (ui().view === "memory" && ui().memoryNode) ui().backToMemoryGraph()
       else if (ui().view === "activity" && ui().selectedTaskId) ui().closeTask()
     },
     SINGLE_KEY_OPTIONS

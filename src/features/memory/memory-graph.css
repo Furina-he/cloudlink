@@ -1,0 +1,317 @@
+/* CloudLink P14 记忆图谱与独立知识详情（遵循 DESIGN.md「安静钢面」与信号青四处法则） */
+
+.mg-stage {
+  position: relative;
+  flex: 1 1 0%;
+  min-height: 0;
+  width: 100%;
+  background-color: var(--background);
+  background-image: radial-gradient(color-mix(in oklch, var(--faint) 42%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+}
+
+.mg-stage[data-panning="true"] {
+  cursor: grabbing;
+}
+
+.mg-viewport {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.mg-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.mg-edge {
+  stroke: color-mix(in oklch, var(--ctl-fg) 42%, var(--line));
+  stroke-width: 1.4;
+  fill: none;
+  transition: opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    stroke 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    stroke-width 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mg-edge[data-unverified="true"] {
+  stroke-dasharray: 4 3;
+  stroke: var(--muted-foreground);
+}
+
+.mg-edge[data-hi="true"] {
+  stroke: var(--signal);
+  stroke-width: 2;
+  opacity: 1;
+}
+
+.mg-edge[data-dim="true"] {
+  opacity: 0.16;
+}
+
+.mg-edge-label {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  fill: var(--fg-2);
+  text-anchor: middle;
+  pointer-events: none;
+}
+
+.mg-edge-label-bg {
+  fill: var(--card);
+  stroke: var(--line);
+  stroke-width: 1;
+  rx: 5;
+  ry: 5;
+}
+
+/* 图谱节点：全部为可聚焦原生 button，几何中心锚定在 (x, y) 以保证连线精确居中 */
+.mg-node {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 9999px;
+  cursor: pointer;
+  transition: opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mg-node:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 4px;
+}
+
+.mg-node[data-dim="true"] {
+  opacity: 0.24;
+}
+
+.mg-node[data-hi="true"] .mg-label {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+/* 项目：信号青大圆 */
+.mg-shape-project {
+  width: 46px;
+  height: 46px;
+  border-radius: 9999px;
+  background: var(--signal);
+  color: var(--primary-foreground);
+  display: grid;
+  place-items: center;
+  box-shadow:
+    0 2px 10px color-mix(in oklch, var(--signal) 26%, transparent),
+    0 0 0 3px var(--signal-soft);
+  transition: box-shadow 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.dark .mg-shape-project {
+  color: var(--background);
+}
+
+.mg-node:is(:hover, :focus-visible, [data-hi="true"]) .mg-shape-project {
+  box-shadow:
+    0 4px 14px color-mix(in oklch, var(--signal) 36%, transparent),
+    0 0 0 4px var(--signal-soft);
+}
+
+/* 聚合簇（缩小时按项目聚合） */
+.mg-shape-cluster {
+  width: 56px;
+  height: 56px;
+  border-radius: 9999px;
+  background: var(--signal-soft);
+  border: 2px solid var(--signal);
+  color: var(--signal);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  box-shadow: 0 2px 10px color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+
+.mg-shape-cluster strong {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.mg-shape-cluster span {
+  font-size: 10px;
+  color: var(--fg-2);
+  line-height: 1.1;
+}
+
+/* 资源：带品牌图标的中圆 */
+.mg-shape-asset {
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  background: var(--card);
+  border: 1.5px solid var(--line);
+  color: var(--fg-2);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 1px 4px color-mix(in oklch, var(--foreground) 8%, transparent);
+  transition:
+    border-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mg-node:is(:hover, :focus-visible, [data-hi="true"]) .mg-shape-asset {
+  border-color: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-soft);
+}
+
+/* 知识：小菱形 */
+.mg-shape-memory-wrap {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  position: relative;
+}
+
+.mg-shape-memory {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  transform: rotate(45deg);
+  background: var(--card);
+  border: 1.5px solid var(--ctl-fg);
+  box-shadow: 0 1px 3px color-mix(in oklch, var(--foreground) 8%, transparent);
+  transition:
+    border-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mg-node[data-recent="true"] .mg-shape-memory {
+  border-color: var(--signal);
+  background: var(--signal-soft);
+}
+
+.mg-node[data-stale="true"] .mg-shape-memory {
+  border-color: var(--warning);
+  background: var(--color-warning-soft);
+}
+
+.mg-node[data-recent="true"] .mg-shape-memory-wrap::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--signal);
+  box-shadow: 0 0 0 2px var(--background);
+}
+
+.mg-node[data-fresh="true"] .mg-shape-memory {
+  box-shadow: 0 0 0 4px var(--signal-soft);
+}
+
+.mg-node:is(:hover, :focus-visible, [data-hi="true"]) .mg-shape-memory {
+  border-color: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-soft);
+}
+
+.mg-label {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+  white-space: nowrap;
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in oklch, var(--background) 90%, transparent);
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.mg-node[data-kind="memory"] .mg-label {
+  top: calc(100% + 4px);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-2);
+  max-width: 168px;
+}
+
+.mg-sublabel {
+  position: absolute;
+  top: calc(100% + 26px);
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  max-width: 164px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in oklch, var(--background) 90%, transparent);
+  pointer-events: none;
+}
+
+/* 独立知识详情与列表行里的菱形图标 */
+.mg-diamond-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.mg-diamond-glyph {
+  width: 12px;
+  height: 12px;
+  border-radius: 2.5px;
+  transform: rotate(45deg);
+  border: 1.75px solid var(--signal);
+  background: var(--signal-soft);
+}
+
+.mg-diamond-glyph[data-size="lg"] {
+  width: 14px;
+  height: 14px;
+}
+
+/* HUD 浮层底色 */
+.mg-hud-surface {
+  background: color-mix(in oklch, var(--popover) 92%, transparent);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(12px);
+}
+
+/* 减少动态效果：关闭所有过渡，以静态标记代替动画（PRD §6.12、DESIGN.md） */
+@media (prefers-reduced-motion: reduce) {
+  .mg-edge,
+  .mg-node,
+  .mg-shape-project,
+  .mg-shape-asset,
+  .mg-shape-memory {
+    transition: none;
+  }
+}

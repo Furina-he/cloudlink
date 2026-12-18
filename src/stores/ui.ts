@@ -1,10 +1,10 @@
 // UI 状态（PRD 7.5）。主题不在这里，由 ThemeProvider 管理
 import { create } from "zustand"
 
-import type { CliProvider } from "@/bindings"
+import type { CliProvider, MemoryNodeKind } from "@/bindings"
 import type { ViewId } from "@/lib/copy"
 
-export const VIEWS: ViewId[] = ["servers", "agents", "activity", "settings"]
+export const VIEWS: ViewId[] = ["servers", "agents", "memory", "activity", "settings"]
 
 /** 导航位置（F-408）：顶栏或左侧栏，记在 localStorage */
 export type NavPosition = "top" | "side"
@@ -71,6 +71,28 @@ export interface PendingEdit {
   kind: "profile" | "connection"
 }
 
+/** P14 记忆图谱节点引用 */
+export interface MemoryNodeRef {
+  kind: MemoryNodeKind
+  id: string
+}
+
+/** P14 记忆图谱画布视野（平移、缩放、是否自动适配） */
+export interface MemoryViewportState {
+  tx: number
+  ty: number
+  scale: number
+  autoFit: boolean
+}
+
+/** 从图谱进入独立详情前保存的完整上下文，用于连续访问关联后还原 */
+export interface MemoryReturnSnapshot {
+  viewport: MemoryViewportState
+  query: string
+  focusKey: string | null
+  localFocus: MemoryNodeRef | null
+}
+
 interface UIState {
   view: ViewId
   /** 本次会话中切换视图的次数，用于判断是否把焦点移到视图标题 */
@@ -79,6 +101,22 @@ interface UIState {
   selectedProjectId: string | null
   /** P11c：动态页选中的任务详情 ID */
   selectedTaskId: string | null
+  /** P14：记忆视图当前打开的独立节点详情（null 表示全画布图谱） */
+  memoryNode: MemoryNodeRef | null
+  /** P14：记忆图谱当前局部聚焦对象（null 表示全图） */
+  memoryLocalFocus: MemoryNodeRef | null
+  /** P14：记忆图谱当前画布视野 */
+  memoryViewport: MemoryViewportState
+  /** P14：记忆图谱搜索关键词 */
+  memorySearch: string
+  /** P14：记忆图谱当前聚焦的节点 key */
+  memoryFocusKey: string | null
+  /** P14：首次离开图谱进入详情前保存的快照（多跳访问不覆盖，回到图谱时完整恢复） */
+  memoryReturn: MemoryReturnSnapshot | null
+  /** P14：递增触发聚焦记忆搜索框（Ctrl+F / `/`） */
+  memorySearchFocusSeq: number
+  /** P14：从详情回到图谱后待消费的焦点恢复标记 */
+  memoryRestorePending: boolean
   /** 添加资源的弹窗（PRD 6.5）；null 表示没有打开 */
   creating: CreateKind | null
   createPrefill: CreatePrefill | null
@@ -112,6 +150,23 @@ interface UIState {
   selectProject: (id: string | null, opts?: NavOptions) => void
   openTask: (taskId: string) => void
   closeTask: () => void
+  setMemoryViewport: (viewport: MemoryViewportState) => void
+  setMemorySearch: (query: string) => void
+  setMemoryFocusKey: (key: string | null) => void
+  focusMemorySearch: () => void
+  /** 从项目或资源进入记忆的局部图谱 */
+  openMemoryLocalGraph: (focus: MemoryNodeRef) => void
+  /** 退出局部图谱回到全图 */
+  clearMemoryLocalGraph: () => void
+  /** 从图谱单击或回车进入节点详情，保存当前视野、搜索与焦点 */
+  openMemoryNodeFromGraph: (node: MemoryNodeRef) => void
+  /** 在详情内沿关联连续跳转（保留首次离开图谱时的返回快照） */
+  traverseMemoryNode: (node: MemoryNodeRef) => void
+  /** 从动态、项目详情或资源详情直达独立知识详情 */
+  openMemoryEntry: (entryId: string) => void
+  /** 回到记忆图谱并还原进入详情前的视野、搜索和焦点（节点已删除时可传入替代焦点） */
+  backToMemoryGraph: (overrideFocusKey?: string | null) => void
+  consumeMemoryRestore: () => void
   startCreate: (kind?: CreateKind, opts?: NavOptions & { prefill?: CreatePrefill }) => void
   /** 回到资源列表（详情的「← 返回」、Esc、关闭添加弹窗） */
   closeInspector: (opts?: NavOptions) => void
@@ -147,6 +202,14 @@ export const useUIStore = create<UIState>()((set, get) => ({
       selectedAssetId: null,
       selectedProjectId: null,
       selectedTaskId: null,
+      memoryNode: null,
+      memoryLocalFocus: null,
+      memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
+      memorySearch: "",
+      memoryFocusKey: null,
+      memoryReturn: null,
+      memorySearchFocusSeq: 0,
+      memoryRestorePending: false,
       creating: null,
       createPrefill: null,
       returnFocusId: null,
@@ -175,6 +238,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
       goToView: (view) => {
         if (get().view === view && view === "servers") get().closeInspector()
         else if (get().view === view && view === "agents") get().setAgentsPage("main")
+        else if (get().view === view && view === "memory") get().backToMemoryGraph()
         else if (get().view === view && view === "activity") get().closeTask()
         else get().setView(view)
       },
@@ -191,6 +255,92 @@ export const useUIStore = create<UIState>()((set, get) => ({
         )
       },
       closeTask: () => set({ selectedTaskId: null }),
+      setMemoryViewport: (memoryViewport) => set({ memoryViewport }),
+      setMemorySearch: (memorySearch) => set({ memorySearch }),
+      setMemoryFocusKey: (memoryFocusKey) => set({ memoryFocusKey }),
+      focusMemorySearch: () => set((s) => ({ memorySearchFocusSeq: s.memorySearchFocusSeq + 1 })),
+      openMemoryLocalGraph: (focus) => {
+        const stay = get().view === "memory" && get().memoryNode === null
+        guarded({ force: stay }, () =>
+          set((st) => ({
+            view: "memory",
+            viewSwitches: st.view === "memory" ? st.viewSwitches : st.viewSwitches + 1,
+            memoryNode: null,
+            memoryLocalFocus: focus,
+            memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
+            memorySearch: "",
+            memoryFocusKey: null,
+            memoryReturn: null,
+            previewOpen: false,
+            probeSheetAssetId: null,
+          }))
+        )
+      },
+      clearMemoryLocalGraph: () =>
+        set({
+          memoryLocalFocus: null,
+          memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
+        }),
+      openMemoryNodeFromGraph: (node) =>
+        set((s) => ({
+          memoryNode: node,
+          memoryFocusKey: `${node.kind}:${node.id}`,
+          memoryReturn: s.memoryReturn ?? {
+            viewport: { ...s.memoryViewport, autoFit: false },
+            query: s.memorySearch,
+            focusKey: `${node.kind}:${node.id}`,
+            localFocus: s.memoryLocalFocus,
+          },
+        })),
+      traverseMemoryNode: (node) => {
+        const stay = get().view === "memory"
+        guarded({ force: stay }, () =>
+          set((st) => ({
+            view: "memory",
+            viewSwitches: st.view === "memory" ? st.viewSwitches : st.viewSwitches + 1,
+            memoryNode: node,
+            memoryReturn: st.memoryReturn ?? {
+              viewport: { ...st.memoryViewport, autoFit: st.memoryViewport.autoFit },
+              query: st.memorySearch,
+              focusKey: st.memoryFocusKey ?? `${node.kind}:${node.id}`,
+              localFocus: st.memoryLocalFocus,
+            },
+            previewOpen: false,
+            probeSheetAssetId: null,
+          }))
+        )
+      },
+      openMemoryEntry: (entryId) => {
+        const stay = get().view === "memory"
+        guarded({ force: stay }, () =>
+          set((st) => ({
+            view: "memory",
+            viewSwitches: st.view === "memory" ? st.viewSwitches : st.viewSwitches + 1,
+            memoryNode: { kind: "memory", id: entryId },
+            memoryFocusKey: `memory:${entryId}`,
+            memoryReturn: st.memoryReturn,
+            previewOpen: false,
+            probeSheetAssetId: null,
+          }))
+        )
+      },
+      backToMemoryGraph: (overrideFocusKey) =>
+        set((s) => {
+          if (!s.memoryNode) return {}
+          const snap = s.memoryReturn
+          const nextFocus =
+            overrideFocusKey !== undefined ? overrideFocusKey : (snap?.focusKey ?? s.memoryFocusKey)
+          return {
+            memoryNode: null,
+            memoryReturn: null,
+            memoryViewport: snap ? snap.viewport : s.memoryViewport,
+            memorySearch: snap ? snap.query : s.memorySearch,
+            memoryLocalFocus: snap ? snap.localFocus : s.memoryLocalFocus,
+            memoryFocusKey: nextFocus,
+            memoryRestorePending: true,
+          }
+        }),
+      consumeMemoryRestore: () => set({ memoryRestorePending: false }),
       selectAsset: (selectedAssetId, opts) => {
         const s = get()
         if (s.selectedAssetId === selectedAssetId && !s.selectedProjectId && !s.creating) return
@@ -326,7 +476,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
 /** 命令面板的「预览 Skill」：在当前视图打开预览；设置页没有预览，先切到 Agent 页再打开 */
 export function openPreviewHere() {
   const s = useUIStore.getState()
-  if (s.view === "settings" || s.view === "activity") s.setView("agents", { then: () => useUIStore.getState().openPreview() })
+  if (s.view === "settings" || s.view === "activity" || s.view === "memory") s.setView("agents", { then: () => useUIStore.getState().openPreview() })
   else s.openPreview()
 }
 

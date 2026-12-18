@@ -142,7 +142,8 @@ describe("后端事件订阅", () => {
     expect(fake.guard).toHaveBeenCalledExactlyOnceWith(statuses)
     expect(fake.update).toHaveBeenCalledExactlyOnceWith(status)
     expect(fake.setup).toHaveBeenCalledExactlyOnceWith(setup)
-    expect(fake.memory).toHaveBeenCalledTimes(1)
+    // memory://changed 与 projects://changed 各触发一次图谱与共享记忆刷新
+    expect(fake.memory).toHaveBeenCalledTimes(2)
     expect(fake.tasks).toHaveBeenCalledExactlyOnceWith("tsk_1")
     expect(fake.remote).toHaveBeenCalledTimes(1)
     expect(fake.hub).toHaveBeenCalledTimes(1)

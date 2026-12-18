@@ -12,7 +12,7 @@ async function openActivityP11c(page: Page) {
   await page.keyboard.press("Control+3")
   await expect(page.getByRole("heading", { name: "进行中" })).toBeVisible()
   await expect(page.getByRole("heading", { name: "操作记录" })).toBeVisible()
-  await expect(page.getByRole("heading", { name: "共享记忆" })).toBeVisible()
+  await expect(page.getByRole("heading", { name: "记忆更新" })).toBeVisible()
 }
 
 test.describe("P11c 自动记忆与任务交接", () => {
@@ -112,7 +112,7 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await expect(page.getByText("上次执行结果未知", { exact: true })).toHaveCount(0)
   })
 
-  test("共享记忆：范围筛选、写前密钥与注入拦截、新建与历史修订回退（生成新版本保留原历史）", async ({ page }) => {
+  test("共享记忆：写前密钥与注入拦截、新建与独立详情历史修订回退（生成新版本保留原历史）", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await openActivityP11c(page)
 
@@ -120,13 +120,6 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await page.locator("#feed-memory").scrollIntoViewIfNeeded()
     await expect(page.getByText("建议整理共享记忆")).toBeVisible()
     await p11Shot(page, "p11c-memory-section-light-top-1000")
-
-    // 分段范围筛选
-    const scopeGroup = page.getByRole("group", { name: "按记忆范围筛选" })
-    await scopeGroup.getByText("项目", { exact: true }).click()
-    await expect(page.getByText("安装包直链依赖 GitHub Release 命名")).toBeVisible()
-    await expect(page.getByText("API 容器部署目录与重载顺序")).toHaveCount(0)
-    await scopeGroup.getByText("全部", { exact: true }).click()
 
     // 新建记忆：先触发密钥拦截，再触发注入拦截，最后正常保存
     await page.getByRole("button", { name: "记录记忆" }).click()
@@ -147,12 +140,14 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await expect(toastText(page, "已保存记忆「发布流程检查项」")).toBeVisible()
     await expect(page.getByText("发布流程检查项", { exact: true })).toBeVisible()
 
-    // 打开有 2 个历史版本的用户约定，回退到 v1 -> 生成 v3，原 v1/v2 仍保留
-    const convRow = page
-      .locator("section:has(#feed-memory) > div:last-child > div")
-      .filter({ hasText: "变更前先确认回滚方案与只读验证命令" })
-      .first()
-    await convRow.getByRole("button", { name: "历史" }).click()
+    // 整理检查
+    await page.getByRole("button", { name: "整理检查" }).click()
+    await expect(toastText(page, "已完成过期与归档检查")).toBeVisible()
+
+    // 点击记忆更新直达「记忆」独立知识详情，打开有 2 个历史版本的用户约定并回退到 v1 -> 生成 v3，原 v1/v2 仍保留
+    await page.locator('[data-activity-memory="mem_global_conv"]').click()
+    await expect(page.locator("h2#detail-title")).toHaveText("变更前先确认回滚方案与只读验证命令")
+    await page.getByRole("button", { name: "全部历史" }).click()
     const revDialog = page.getByRole("dialog", { name: /修订历史/ })
     await expect(revDialog).toBeVisible()
     await expect(revDialog.getByText("v2", { exact: true })).toBeVisible()
@@ -163,9 +158,6 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await expect(revDialog.getByText("回退自 v1")).toBeVisible()
     await revDialog.getByRole("button", { name: "关闭", exact: true }).last().click()
 
-    // 整理检查与标记已整理
-    await page.getByRole("button", { name: "整理检查" }).click()
-    await expect(toastText(page, "已完成过期与归档检查")).toBeVisible()
     expect(errors).toEqual([])
   })
 

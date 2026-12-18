@@ -77,13 +77,14 @@ function SearchControl() {
 function Actions() {
   const side = useUIStore((s) => s.navPosition === "side")
   const onServers = useUIStore((s) => s.view === "servers")
+  const onMemoryGraph = useUIStore((s) => s.view === "memory" && s.memoryNode === null)
   const noAssets = useAssetStore((s) => s.status === "ready" && s.ids.length === 0)
   const noProjects = useProjectStore((s) => s.status === "ready" && s.ids.length === 0)
   const ui = useUIStore.getState
   return (
     <div className="flex shrink-0 items-center gap-1">
       <UpdateReminder />
-      <SearchControl />
+      {!onMemoryGraph && <SearchControl />}
       <IconButton label={side ? copy.shell.navToTop : copy.shell.navToSide} hint={KEY_HINT.navPosition} onClick={() => ui().toggleNavPosition()}>{side ? <PanelTopIcon /> : <PanelLeftIcon />}</IconButton>
       {!(onServers && noAssets && noProjects) && <Tooltip>
         <TooltipTrigger render={<Button variant="add" size="icon-sm" className="ml-0.5" aria-label={copy.shell.add} onClick={() => ui().startCreate()} />}><PlusIcon /></TooltipTrigger>

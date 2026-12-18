@@ -19,7 +19,11 @@ export function AssetProjectsGroup({ assetId }: { assetId: string }) {
         <button
           key={project.id}
           type="button"
-          onClick={() => useUIStore.getState().selectProject(project.id)}
+          onClick={() => {
+            const ui = useUIStore.getState()
+            if (ui.view === "memory") ui.traverseMemoryNode({ kind: "project", id: project.id })
+            else ui.selectProject(project.id)
+          }}
           className="flex min-h-12 w-full items-center gap-3 px-3.5 py-2.5 text-left outline-none hover:bg-card-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         >
           <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />

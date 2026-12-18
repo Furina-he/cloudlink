@@ -2,15 +2,16 @@ import { expect, test } from "@playwright/test"
 
 import { collectConsoleErrors, detailTitle, openServer, ready, row, shot } from "./helpers"
 
-// 应用外壳（PRD 6.2、6.11、6.12）：顶栏或侧栏、四项导航与标记、快捷键、命令面板
-const VIEWS = ["资源", "Agent", "动态", "设置"]
+// 应用外壳（PRD 6.2、6.11、6.12）：顶栏或侧栏、五项导航与标记、快捷键、命令面板
+const NAV_VIEWS = ["资源", "Agent", "记忆", "动态", "设置"]
+const SHORTCUT_VIEWS = ["资源", "Agent", "动态", "设置"]
 
 test.describe("应用外壳", () => {
-  test("顶栏：四项导航、资源数和动态圆点；不重复应用名、不自绘窗口按钮或拖动区", async ({ page }) => {
+  test("顶栏：五项导航、资源数和动态圆点；不重复应用名、不自绘窗口按钮或拖动区", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await ready(page)
     const nav = page.getByRole("navigation", { name: "主导航" })
-    for (const v of VIEWS) await expect(nav.getByRole("button", { name: new RegExp(`^${v}`) })).toBeVisible()
+    for (const v of NAV_VIEWS) await expect(nav.getByRole("button", { name: new RegExp(`^${v}`) })).toBeVisible()
     await expect(nav.getByRole("button", { name: /^资源/ })).toHaveAttribute("aria-current", "page")
     await expect(nav.getByText("共 6 项资源")).toBeAttached()
     await expect(nav.getByText("有待确认的事项")).toBeAttached()
@@ -44,7 +45,7 @@ test.describe("应用外壳", () => {
   test("Ctrl+1 到 Ctrl+4 切换视图，焦点移到新视图标题", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await ready(page)
-    for (const [i, v] of [...VIEWS.entries()].reverse()) {
+    for (const [i, v] of [...SHORTCUT_VIEWS.entries()].reverse()) {
       await page.keyboard.press(`Control+${i + 1}`)
       const h1 = page.getByRole("heading", { level: 1, name: v })
       await expect(h1).toBeAttached()

@@ -1,0 +1,256 @@
+import { expect, test, type Page } from "@playwright/test"
+import { fileURLToPath } from "node:url"
+
+import { collectConsoleErrors, openServer, ready, toastText } from "./helpers"
+
+const P14_SHOTS = fileURLToPath(new URL("../test-results/p14/app", import.meta.url))
+const p14Shot = async (page: Page, name: string) => {
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+  await page.screenshot({ path: `${P14_SHOTS}/${name}.png`, animations: "disabled" })
+}
+
+async function openMemoryNav(page: Page) {
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "记忆", exact: true }).click()
+}
+
+test.describe("P14c 全画布记忆图谱与独立知识详情", () => {
+  test("全画布首屏、单搜索框约束、平移、缩放、适配全图与孤立节点（浅色顶栏 1000×680）", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=p14")
+    await openMemoryNav(page)
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    // 记忆图谱下顶栏隐藏全局资源搜索，整屏仅保留画布右上一个搜索框
+    await expect(page.getByRole("banner").getByRole("button", { name: "搜索资源" })).toHaveCount(0)
+    await expect(stage.locator('[data-mg-search="true"]')).toBeVisible()
+
+    // 项目、资源、知识及孤立节点全部可见
+    await expect(stage.locator('[data-mg-node="project:prj_website"]')).toBeVisible()
+    await expect(stage.locator('[data-mg-node="asset:ast_cloudflare"]')).toBeVisible()
+    await expect(stage.locator('[data-mg-node="memory:mem_prj_release"]')).toBeVisible()
+    await expect(stage.locator('[data-mg-node="memory:mem_orphan_note"]')).toBeVisible()
+    await p14Shot(page, "p14c-graph-light-top-1000")
+
+    // Ctrl+F 与 `/` 聚焦画布搜索框，键盘可检索并清除无匹配
+    await page.keyboard.press("Control+f")
+    const search = stage.locator('[data-mg-search="true"]')
+    await expect(search).toBeFocused()
+    await search.fill("不存在的关键字")
+    await expect(stage.getByText("没有匹配的节点")).toBeVisible()
+    await stage.getByRole("button", { name: "清除搜索" }).last().click()
+    await expect(search).toHaveValue("")
+
+    // 平移与缩放按钮
+    const viewport = stage.locator('[data-mg-viewport="true"]')
+    const beforeTx = Number(await viewport.getAttribute("data-tx"))
+    const beforeScale = Number(await viewport.getAttribute("data-scale"))
+    await stage.getByRole("button", { name: "放大" }).click()
+    const afterZoomIn = Number(await viewport.getAttribute("data-scale"))
+    expect(afterZoomIn).toBeGreaterThan(beforeScale)
+
+    // 拖动空白区域平移
+    const box = (await stage.boundingBox())!
+    await page.mouse.move(box.x + box.width * 0.5, box.y + 42)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * 0.5 + 80, box.y + 82)
+    await page.mouse.up()
+    const afterPanTx = Number(await viewport.getAttribute("data-tx"))
+    expect(afterPanTx).not.toBe(beforeTx)
+
+    // 适配全图
+    await stage.getByRole("button", { name: "适配全图" }).click()
+    const fittedScale = Number(await viewport.getAttribute("data-scale"))
+    expect(fittedScale).toBeGreaterThanOrEqual(0.74)
+    expect(errors).toEqual([])
+  })
+
+  test("单击或回车进入独立知识详情、连续多跳关联访问后返回，完整还原原视野、搜索与焦点", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=p14")
+    await openMemoryNav(page)
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage.locator('[data-mg-node="memory:mem_prj_release"]')).toBeVisible()
+
+    // 先调整缩放、平移并输入搜索关键词
+    await stage.getByRole("button", { name: "放大" }).click()
+    const search = stage.locator('[data-mg-search="true"]')
+    await search.fill("安装包直链")
+    await expect(stage.locator('[data-mg-pick="memory:mem_prj_release"]')).toBeVisible()
+
+    const viewport = stage.locator('[data-mg-viewport="true"]')
+    const savedTx = await viewport.getAttribute("data-tx")
+    const savedTy = await viewport.getAttribute("data-ty")
+    const savedScale = await viewport.getAttribute("data-scale")
+
+    // 通过键盘回车从搜索结果进入知识详情
+    await page.keyboard.press("Enter")
+    await expect(page.locator("h2#detail-title")).toHaveText("安装包直链依赖 GitHub Release 命名")
+    await expect(page.locator('[data-memory-traverse="project:prj_website"]')).toBeVisible()
+    await expect(page.getByRole("heading", { name: "修订历史" })).toBeVisible()
+    await p14Shot(page, "p14c-knowledge-detail-light-top-1000")
+
+    // 移除一条显式知识关联，确认不破坏项目绑定
+    const ghLinkRow = page.locator('[data-memory-link-row="asset:ast_github"]').first()
+    await ghLinkRow.getByRole("button", { name: "移除关联" }).click()
+    await expect(toastText(page, "已移除知识关联")).toBeVisible()
+
+    // 连续多跳：知识详情 → 关联项目详情 → 关联资源详情
+    await page.locator('[data-memory-traverse="project:prj_website"]').click()
+    await expect(page.locator("h2#detail-title")).toHaveText("CloudLink 官网")
+    // 项目绑定中的 GitHub 链接仍然完整保留
+    await expect(page.getByText("Furina-he/cloudlink", { exact: false }).first()).toBeVisible()
+    await page.getByRole("button", { name: /cloudlink-web/ }).click()
+    await expect(page.locator("h2#detail-title")).toHaveText("Cloudflare")
+
+    // 按 Esc 返回图谱：一次性回到图谱并完整还原平移、缩放、搜索条件和焦点
+    await page.keyboard.press("Escape")
+    await expect(stage).toBeVisible()
+    await expect(viewport).toHaveAttribute("data-tx", savedTx!)
+    await expect(viewport).toHaveAttribute("data-ty", savedTy!)
+    await expect(viewport).toHaveAttribute("data-scale", savedScale!)
+    await expect(stage.locator('[data-mg-search="true"]')).toHaveValue("安装包直链")
+    await expect(stage.locator('[data-mg-node="memory:mem_prj_release"]')).toBeFocused()
+    expect(errors).toEqual([])
+  })
+
+  test("从项目详情与资源详情进入局部图谱，再回到全图；并验证动态页记忆更新直达详情", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=p14")
+
+    // 从项目详情进入局部图谱
+    await page.getByRole("button", { name: /CloudLink 官网/ }).click()
+    await expect(page.locator("h2#detail-title")).toHaveText("CloudLink 官网")
+    await page.locator("section:has(#project-memory)").getByRole("button", { name: "局部图谱" }).click()
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage.getByText("局部：CloudLink 官网")).toBeVisible()
+    await expect(stage.locator('[data-mg-node="project:prj_website"]')).toBeVisible()
+    // 孤立节点不在项目局部 1-hop 子图内
+    await expect(stage.locator('[data-mg-node="memory:mem_orphan_note"]')).toHaveCount(0)
+    await p14Shot(page, "p14c-local-graph-light-top-1000")
+
+    // 回到全图
+    await stage.getByRole("button", { name: "回到全图" }).click()
+    await expect(stage.locator('[data-mg-node="memory:mem_orphan_note"]')).toBeVisible()
+
+    // 从资源详情进入局部图谱
+    await page.keyboard.press("Control+1")
+    await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
+    await openServer(page, "hk-edge")
+    await page.locator("section:has(#detail-shared-memory)").getByRole("button", { name: "局部图谱" }).click()
+    await expect(stage.getByText("局部：香港边缘节点")).toBeVisible()
+    await expect(stage.locator('[data-mg-node="asset:ast_hk_edge"]')).toBeVisible()
+
+    // 从动态页「记忆更新」直接点击直达知识详情
+    await page.keyboard.press("Control+3")
+    await expect(page.getByRole("heading", { name: "记忆更新" })).toBeVisible()
+    await p14Shot(page, "p14c-activity-updates-light-top-1000")
+    await page.locator('[data-activity-memory="mem_worker_cache"]').click()
+    await expect(page.locator("h2#detail-title")).toHaveText("Worker 边缘缓存 302 约 5 分钟")
+    // 标为已核实
+    await page.getByRole("button", { name: "标为已核实" }).click()
+    await expect(toastText(page, "已标为已核实")).toBeVisible()
+    expect(errors).toEqual([])
+  })
+
+  test("密集图缩放聚合与点击聚合簇展开", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=memory-dense")
+    await openMemoryNav(page)
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    // 连续缩小触发按项目聚合（scale < 0.72，落在约 60% 的清晰聚类比例）
+    const zoomOut = stage.getByRole("button", { name: "缩小" })
+    for (let i = 0; i < 2; i++) {
+      await zoomOut.click()
+    }
+    await expect(stage).toHaveAttribute("data-clustered", "true")
+    const clusterNode = stage.locator('[data-mg-node="project:prj_website"][data-kind="cluster"]')
+    await expect(clusterNode).toBeVisible()
+    await p14Shot(page, "p14c-dense-cluster-light-top-1000")
+
+    // 点击聚合簇放大展开
+    await clusterNode.click()
+    await expect(stage).toHaveAttribute("data-clustered", "false")
+    await expect(stage.locator('[data-mg-node="project:prj_website"][data-kind="project"]')).toBeVisible()
+    expect(errors).toEqual([])
+  })
+
+  test("空图谱状态、同名消歧与阅读中节点被删除恢复", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+
+    // 1. 空图谱
+    await page.goto("/?mock=memory-empty")
+    await expect(page.getByRole("heading", { name: "添加第一项资源或项目" })).toBeVisible()
+    await openMemoryNav(page)
+    await expect(page.getByRole("heading", { name: "记忆图谱还是空的" })).toBeVisible()
+    await p14Shot(page, "p14c-empty-light-top-1000")
+
+    // 2. 同名消歧
+    await ready(page, "?mock=memory-dup")
+    await openMemoryNav(page)
+    const stage = page.locator('[data-mg-stage="true"]')
+    const search = stage.locator('[data-mg-search="true"]')
+    await search.fill("安装包直链依赖")
+    const options = stage.getByRole("option")
+    await expect(options).toHaveCount(2)
+    // 两条同名知识通过不同项目名 + 短 ID 清晰区分
+    await expect(options.nth(0)).toContainText("CloudLink 官网")
+    await expect(options.nth(1)).toContainText("主站 API")
+
+    // 3. 阅读中节点被外部删除时平滑恢复回图谱并聚焦最近可见节点
+    await options.nth(0).click()
+    await expect(page.locator("h2#detail-title")).toHaveText("安装包直链依赖 GitHub Release 命名")
+    await page.evaluate(async () => {
+      const mod = await import("/src/stores/memory.ts")
+      await mod.useMemoryStore.getState().remove("mem_prj_release")
+    })
+    await expect(stage).toBeVisible()
+    await expect(toastText(page, "正在查看的对象已移除或超出当前授权范围，已回到图谱")).toBeVisible()
+    // 焦点平滑落在最近可见节点或搜索框，不崩溃
+    const activeFocused = await page.evaluate(() => {
+      const el = document.activeElement
+      return el?.hasAttribute("data-mg-node") || el?.hasAttribute("data-mg-search")
+    })
+    expect(activeFocused).toBe(true)
+    expect(errors).toEqual([])
+  })
+
+  test("深色侧栏窄窗 760×520、减少动态效果与更新提醒在记忆页可见", async ({ browser }) => {
+    const context = await browser.newContext({
+      reducedMotion: "reduce",
+      colorScheme: "dark",
+      viewport: { width: 760, height: 520 },
+    })
+    const page = await context.newPage()
+    const errors = collectConsoleErrors(page)
+    await page.addInitScript(() => localStorage.setItem("cloudlink-nav-position", "side"))
+    await ready(page, "?mock=p14&update=available")
+    await openMemoryNav(page)
+
+    // 更新提醒在记忆页顶栏保持可见
+    await expect(page.getByRole("banner").getByRole("button", { name: "有新版本 0.2.0，查看并更新" })).toBeVisible()
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    // 减少动态效果时边与节点不播放过渡
+    const edgeTransition = await stage.locator(".mg-edge").first().evaluate((el) => getComputedStyle(el).transitionDuration)
+    expect(edgeTransition).toBe("0s")
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    expect(overflow).toBe(false)
+    await p14Shot(page, "p14c-graph-dark-side-760")
+
+    // 进入知识详情确认深色窄窗无水平溢出
+    await stage.locator('[data-mg-node="memory:mem_prj_release"]').click()
+    await expect(page.locator("h2#detail-title")).toHaveText("安装包直链依赖 GitHub Release 命名")
+    await expect(page.locator('[data-memory-traverse="project:prj_website"]')).toBeVisible()
+    const detailOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+    expect(detailOverflow).toBe(false)
+    await p14Shot(page, "p14c-detail-dark-side-760")
+
+    expect(errors.filter((e) => !e.includes("reduced-motion-disabled"))).toEqual([])
+    await context.close()
+  })
+})

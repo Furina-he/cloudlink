@@ -17,6 +17,7 @@ import type {
 import { ipc, toIpcError } from "@/lib/ipc"
 import { handleOf, type LoadStatus } from "./assets"
 import { useDeliveryStore } from "./deliveries"
+import { useMemoryStore } from "./memory"
 import { useSkillStore } from "./skills"
 
 export interface ProjectState {
@@ -97,6 +98,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => {
     useSkillStore.getState()._onCompiled(result.statuses)
     useDeliveryStore.getState()._onChanged(result)
     if (!input.id) markFresh(set, [result.project.id])
+    void useMemoryStore.getState().refresh()
     return result
   }
 
@@ -214,6 +216,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => {
         })
         useSkillStore.getState()._onCompiled(result.statuses)
         useDeliveryStore.getState()._onChanged(result)
+        void useMemoryStore.getState().refresh()
         return result
       }),
 

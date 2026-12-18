@@ -35,6 +35,9 @@ import type {
   LintId,
   LintLevel,
   MemoryKind,
+  MemoryLinkRelation,
+  MemoryLinkVerification,
+  MemoryNodeKind,
   MemoryOrganizeReasonId,
   MemoryScope,
   MemorySource,
@@ -295,12 +298,12 @@ const DISTRIBUTE_BLOCK: Record<DistributeBlockReason, string> = {
   "github-scope-unverified": "GitHub 登录有效，但仓库范围尚未完整核对；请用上方「重新核对」，不必重复登录",
 }
 
-export type ViewId = "servers" | "agents" | "activity" | "settings"
+export type ViewId = "servers" | "agents" | "memory" | "activity" | "settings"
 
 export const copy = {
   app: { name: "CloudLink", skipToMain: "跳到主内容" },
 
-  nav: { servers: "资源", agents: "Agent", activity: "动态", settings: "设置" } satisfies Record<
+  nav: { servers: "资源", agents: "Agent", memory: "记忆", activity: "动态", settings: "设置" } satisfies Record<
     ViewId,
     string
   >,
@@ -3166,6 +3169,100 @@ export const copy = {
     revisionRevertedFrom: (rev: number) => `回退自 v${rev}`,
     revisionsEmpty: "暂无历史修订。",
     openInActivity: "管理全部记忆",
+    linkRelation: {
+      documents: "文档记录",
+      "depends-on": "依赖",
+      "deploys-to": "部署目标",
+      "relates-to": "相关联",
+      supersedes: "替代旧说明",
+      "conflicts-with": "存在冲突",
+      "derived-from": "推导来源",
+      troubleshooting: "排障依据",
+    } satisfies Record<MemoryLinkRelation, string>,
+    linkVerification: {
+      verified: "已验证",
+      unverified: "待核实",
+    } satisfies Record<MemoryLinkVerification, string>,
+    linkDirection: {
+      outgoing: "指向",
+      incoming: "被引用",
+    },
+    nodeKind: {
+      project: "项目",
+      asset: "资源",
+      memory: "知识",
+    } satisfies Record<MemoryNodeKind, string>,
+    graph: {
+      title: "记忆",
+      searchPlaceholder: "搜索项目、资源或知识…",
+      searchLabel: "搜索可见节点",
+      searchResultsLabel: "匹配节点",
+      searchEmpty: "没有匹配的节点",
+      clearSearch: "清除搜索",
+      legendLabel: "图例",
+      clusterLabel: "项目簇",
+      clusterHint: "已按项目聚合 · 放大查看知识",
+      clusterSubtitle: (assets: number, memories: number) => `${assets} 项资源 · ${memories} 篇知识`,
+      counts: (projects: number, assets: number, memories: number) =>
+        `${projects} 项目 · ${assets} 资源 · ${memories} 知识`,
+      localPrefix: (title: string) => `局部：${title}`,
+      backToFullGraph: "回到全图",
+      zoomIn: "放大",
+      zoomOut: "缩小",
+      fitAll: "适配全图",
+      emptyTitle: "记忆图谱还是空的",
+      emptyHint:
+        "当前工作的 Agent 在完成排障、部署或核实后，会按授权范围把长期经验和关联自动写进共享 Wiki，无需重新编译 Skill。",
+      emptyExample: "排查完问题后，把结论和依据记进 CloudLink 记忆",
+      emptyGoResources: "先去管理资源",
+      emptyCreateMemory: "记录第一篇知识",
+      nodeAria: (kind: string, title: string, subtitle?: string) =>
+        subtitle ? `${kind}：${title}，${subtitle}` : `${kind}：${title}`,
+      clusterAria: (title: string, count: number, subtitle: string) =>
+        `项目聚合：${title}，包含 ${count} 个节点，${subtitle}`,
+      viewLocalGraph: "局部图谱",
+      openGraph: "打开记忆图谱",
+      backToGraph: "回到图谱",
+      nodeRemovedToast: "正在查看的对象已移除或超出当前授权范围，已回到图谱",
+    },
+    detail: {
+      bodyTitle: "正文",
+      evidenceTitle: "验证依据",
+      linksTitle: "关联对象",
+      linksEmpty: "当前没有与其他项目、资源或知识的关联",
+      linksHonest: "知识关联仅提供上下文；移除知识关联只删除该链接，不改变项目绑定、分发或执行档位。",
+      addLink: "新增关联",
+      removeLink: "移除关联",
+      linkRemovedToast: "已移除知识关联",
+      linkSavedToast: "已建立知识关联",
+      revisionsTitle: "修订历史",
+      allRevisionsAction: "全部历史",
+      verifyAction: "标为已核实",
+      verifiedToast: "已标为已核实",
+      verifiedAt: (dt: string) => `最近核实 ${dt}`,
+      recordedAt: (dt: string) => `记录于 ${dt}`,
+      organizeInline: (count: number) =>
+        `共有 ${count} 篇共享知识；可在当前对话中让 Agent 去重压缩，保留用户约定与冲突依据。`,
+      staleBannerHint: "保留原记录，待 Agent 在现场核实后更新为验证事实。",
+      inferredBannerTitle: "待核实推断",
+      addLinkDialogTitle: "新增知识关联",
+      addLinkDialogDesc: "关联说明仅用于知识图谱和上下文检索，不影响项目绑定、Skill 分发或执行档位。",
+      addLinkTargetKind: "目标类型",
+      addLinkTarget: "目标对象",
+      addLinkRelation: "关联语义",
+      addLinkMeaning: "关系说明（可选）",
+      addLinkMeaningPlaceholder: "例如：官网安装包下载排查、OpenResty 重载步骤",
+      addLinkVerification: "核实状态",
+      addLinkEvidence: "依据（可选）",
+      addLinkEvidencePlaceholder: "例如：只读探测确认",
+      addLinkSubmit: "保存关联",
+      addLinkNoTargets: "当前类型下没有可关联的对象",
+    },
+    updates: {
+      sectionTitle: "记忆更新",
+      empty: "还没有长期记忆更新。Agent 在排障、部署或核实后写入的经验会出现在这里，并自动呈现到「记忆」图谱。",
+      relationSummary: (names: string[]) => `关联 ${names.join("、")}`,
+    },
   },
 
   activityView: {

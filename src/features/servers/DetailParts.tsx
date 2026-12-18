@@ -31,7 +31,22 @@ export function DetailPage({ children, onBlurCapture }: { children: ReactNode; o
 }
 
 export function BackLink() {
-  return <Button variant="ghost" size="sm" className="-ml-2 w-fit text-muted-foreground" onClick={() => useUIStore.getState().closeInspector()}><ChevronLeftIcon data-icon="inline-start" />{copy.detail.back}</Button>
+  const fromMemory = useUIStore((s) => s.view === "memory" && s.memoryNode !== null)
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="-ml-2 w-fit text-muted-foreground"
+      onClick={() =>
+        fromMemory
+          ? useUIStore.getState().backToMemoryGraph()
+          : useUIStore.getState().closeInspector()
+      }
+    >
+      <ChevronLeftIcon data-icon="inline-start" />
+      {fromMemory ? copy.memory.graph.backToGraph : copy.detail.back}
+    </Button>
+  )
 }
 
 export function DetailTitle({ mark, name, nameControl, handle, titleRef, actions, status }: {

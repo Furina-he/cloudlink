@@ -46,9 +46,11 @@ export function AssetMemoryGroup({ assetId }: { assetId: string }) {
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => useUIStore.getState().setView("activity")}
+              onClick={() =>
+                useUIStore.getState().openMemoryLocalGraph({ kind: "asset", id: assetId })
+              }
             >
-              {copy.memory.openInActivity}
+              {copy.memory.graph.viewLocalGraph}
               <ChevronRightIcon data-icon="inline-end" />
             </Button>
           </>
@@ -60,13 +62,24 @@ export function AssetMemoryGroup({ assetId }: { assetId: string }) {
           items.map((entry) => {
             const who = entry.caller ? invocationName(entry.caller) : copy.memory.source[entry.source]
             const warn = entry.status === "possibly-stale" || entry.status === "conflicted"
+            const openDetail = () => {
+              const ui = useUIStore.getState()
+              if (ui.view === "memory") ui.traverseMemoryNode({ kind: "memory", id: entry.id })
+              else ui.openMemoryEntry(entry.id)
+            }
             return (
               <PrefRow
                 key={entry.id}
                 warn={warn}
                 label={
                   <span className="flex flex-wrap items-baseline gap-x-1.5">
-                    <span>{entry.title}</span>
+                    <button
+                      type="button"
+                      onClick={openDetail}
+                      className="rounded-xs text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {entry.title}
+                    </button>
                     <span className="text-xs font-normal text-muted-foreground">
                       · {copy.memory.kind[entry.kind]} · v{entry.revision}
                     </span>
