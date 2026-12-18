@@ -10,7 +10,7 @@ use crate::model::env::EnvId;
 use crate::model::misc::IpcErrorId;
 use crate::model::project::{ProjectInput, ProjectWorkspaceInput};
 use crate::model::remote::*;
-use crate::model::task::TaskStatus;
+use crate::model::task::{Task, TaskStatus};
 
 fn ipc_err_id(err: AppError) -> IpcErrorId {
     match err {
