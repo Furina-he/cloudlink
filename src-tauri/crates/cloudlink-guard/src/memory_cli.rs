@@ -363,7 +363,12 @@ fn run_memory_search(db: &Db, args: &[String], now_secs: i64) -> Result<Value, A
     let _ = parse_agent_caller(agent.as_deref())?;
     validate_session(session.as_deref())?;
 
-    let scope = memory::resolve_cli_scope(db, &env_id, target.as_deref(), asset.as_deref())?;
+    let scope = memory::resolve_cli_scope(
+        db,
+        &env_id,
+        target.as_deref(),
+        if target.is_some() { None } else { asset.as_deref() },
+    )?;
     let query = MemorySearchQuery {
         query: query_text,
         scope: mem_scope,
@@ -415,7 +420,12 @@ fn run_memory_links(db: &Db, args: &[String], now_secs: i64) -> Result<Value, Ap
     let _ = parse_agent_caller(agent.as_deref())?;
     validate_session(session.as_deref())?;
 
-    let scope = memory::resolve_cli_scope(db, &env_id, target.as_deref(), asset.as_deref())?;
+    let scope = memory::resolve_cli_scope(
+        db,
+        &env_id,
+        target.as_deref(),
+        if target.is_some() { None } else { asset.as_deref() },
+    )?;
     let (resolved_kind, resolved_id) = match (node_kind, node_id, id, project, asset) {
         (Some(k), Some(nid), _, _, _) => (k, nid),
         (None, None, Some(eid), _, _) => (MemoryNodeKind::Memory, eid),
@@ -595,7 +605,17 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     let caller = parse_agent_caller(agent.as_deref())?;
     validate_session(session.as_deref())?;
 
-    let scope_guard = memory::resolve_cli_scope(db, &env_id, target.as_deref(), scope_asset.as_deref())?;
+    let scope_guard = memory::resolve_cli_scope(
+        db,
+        &env_id,
+        target.as_deref(),
+        if target.is_some() { None } else { scope_asset.as_deref() },
+    )?;
+    if let Some(a) = &scope_asset
+        && !scope_guard.allows_asset(a)
+    {
+        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+    }
 
     let input = if from_stdin_json {
         let raw = read_bounded_stdin()?;
@@ -946,7 +966,17 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     let caller = parse_agent_caller(agent.as_deref())?;
     validate_session(session.as_deref())?;
 
-    let scope_guard = memory::resolve_cli_scope(db, &env_id, target.as_deref(), scope_asset.as_deref())?;
+    let scope_guard = memory::resolve_cli_scope(
+        db,
+        &env_id,
+        target.as_deref(),
+        if target.is_some() { None } else { scope_asset.as_deref() },
+    )?;
+    if let Some(a) = &scope_asset
+        && !scope_guard.allows_asset(a)
+    {
+        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+    }
 
     let mut input = if from_stdin_json {
         let raw = read_bounded_stdin()?;

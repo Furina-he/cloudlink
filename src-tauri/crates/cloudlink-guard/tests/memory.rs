@@ -866,6 +866,30 @@ fn p14b_runner_memory_search_links_and_two_agent_wiki_update_flow() {
     );
     assert!(!restricted_links.to_string().contains(&fx.sg_id));
 
+    // 受限目标试图通过 --link 挂接未授权资源（sg）时必须被 scope-denied 拦截
+    let denied_link = fx.json_err(
+        &[
+            "memory",
+            "write",
+            "--env",
+            "windows",
+            "--target",
+            "universal",
+            "--scope",
+            "asset",
+            "--asset",
+            &fx.hk_id,
+            "--title",
+            "试图越权关联",
+            "--content",
+            "仅 hk 说明",
+            "--link",
+            &format!("asset:{}:relates-to:越权", fx.sg_id),
+        ],
+        b"",
+    );
+    assert_eq!(denied_link["reasonId"], "scope-denied");
+
     // Agent 2 移除未核实的 sg 链接并提交修订 v2
     let updated = fx.json_ok(
         &[
