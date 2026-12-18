@@ -897,7 +897,20 @@ impl DelegationManager {
         self.active.lock().is_ok_and(|g| !g.is_empty())
     }
 
-    /// 幂等发起委派任务（同 `idempotency_key` 返回已有任务与运行进度，最多启动一次；启动失败记为 `failed`）
+    /// 供测试挂接已在途的存量委派句柄（仅用于查询与取消核实，绝不启动新委派）
+    #[doc(hidden)]
+    pub fn track_existing_run(
+        &self,
+        task_id: String,
+        run_id: String,
+        handle: Arc<dyn DelegatedRunHandle>,
+    ) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.insert(task_id, (run_id, handle));
+        }
+    }
+
+    /// 幂等发起委派任务（P14a 暂缓新委派与旧队列启动）
     pub fn delegate_task(
         &self,
         paths: &Paths,
@@ -905,6 +918,9 @@ impl DelegationManager {
         req: DelegateTaskRequest,
         now_secs: i64,
     ) -> Result<Task> {
+        if super::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let config = db.get_execution_config()?;
         let is_remote = req.client_id.is_some();
         if is_remote && !config.allow_remote_delegation {
@@ -1252,13 +1268,16 @@ impl DelegationManager {
         Ok(changed)
     }
 
-    /// 扫描全部 `waiting-device` 任务：若目标设备已恢复在线且权限/工作区仍有效，自动重新核验并启动一次
+    /// 扫描全部 `waiting-device` 任务：P14a 暂缓期间绝不自动启动旧队列委派
     pub fn resume_waiting_tasks(
         &self,
         paths: Option<&Paths>,
         db: &Db,
         now_secs: i64,
     ) -> Result<Vec<Task>> {
+        if super::delegation_paused() {
+            return Ok(Vec::new());
+        }
         let waiting_ids: BTreeSet<String> = db
             .list_tasks()?
             .into_iter()
@@ -1294,7 +1313,10 @@ impl DelegationManager {
                 continue;
             }
             let orphaned = task.execution_mode == Some(ExecutionModeChoice::Delegate)
-                && matches!(task.status, TaskStatus::InProgress | TaskStatus::Cancelling)
+                && matches!(
+                    task.status,
+                    TaskStatus::InProgress | TaskStatus::Cancelling | TaskStatus::Pending
+                )
                 && task.runs.iter().any(|r| {
                     r.channel == TaskChannel::Delegated
                         && r.external_run_ref.is_some()
@@ -1329,6 +1351,9 @@ impl DelegationManager {
         mut task: Task,
         now_secs: i64,
     ) -> Result<Task> {
+        if super::delegation_paused() {
+            return Ok(task);
+        }
         if task.status != TaskStatus::WaitingDevice {
             return Ok(task);
         }
@@ -1612,6 +1637,9 @@ impl DelegationManager {
         workspace_id: Option<String>,
         now_secs: i64,
     ) -> Result<Task> {
+        if super::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         // 1. 幂等优先：重复改派直接返回已生效任务，绝不停止刚刚接手的新执行者
         if let Some(key) = req.idempotency_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Some(matched) = find_task_by_idempotency_key(db, key)?
@@ -2162,8 +2190,44 @@ mod tests {
     use crate::delegation::executors::FakeExecutorProbe;
     use crate::model::delegation::GlobalExecutionConfig;
 
+    fn seed_legacy_delegated_task(db: &Db, id: &str, status: TaskStatus, ext_ref: Option<&str>) -> Task {
+        let now_iso = "2026-12-17T00:00:00Z";
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "taskKey": id,
+            "title": format!("Legacy task {id}"),
+            "goal": "Verify upgrade compatibility",
+            "status": status,
+            "executionMode": "delegate",
+            "executorId": "ex_win_codex",
+            "deviceLabel": "Desktop",
+            "envId": "windows",
+            "revision": 2,
+            "resultUnknown": status == TaskStatus::NeedsVerification,
+            "latestHandoffRevision": 1,
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+            "runs": [{
+                "id": format!("run_{id}"),
+                "taskId": id,
+                "executionMode": "delegate",
+                "executorId": "ex_win_codex",
+                "deviceLabel": "Desktop",
+                "envId": "windows",
+                "channel": "delegated",
+                "status": status,
+                "externalRunRef": ext_ref,
+                "operationIds": [],
+                "startedAt": now_iso
+            }]
+        }))
+        .unwrap();
+        db.upsert_task(&task).unwrap();
+        task
+    }
+
     #[test]
-    fn idempotent_delegation_starts_once_and_preserves_diffs_on_cancel_and_switch() {
+    fn paused_delegation_blocks_new_and_queued_launches_but_keeps_existing_run_controls() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::isolated_in(dir.path());
         let db = Db::open_in_memory().unwrap();
@@ -2180,32 +2244,70 @@ mod tests {
         let mgr = DelegationManager::new(Arc::clone(&driver) as Arc<dyn DelegationDriver>);
         let now = 1_766_000_000;
 
-        let req = DelegateTaskRequest {
-            task_id: None,
-            expected_revision: None,
-            idempotency_key: Some("idem-1".into()),
-            project_id: None,
-            title: "Fix download worker".into(),
-            goal: Some("Update installer matcher".into()),
-            asset_ids: vec![],
-            workspace_id: None,
-            executor_id: ex.id.clone(),
-            initiator: Some(InvocationSource {
-                agent: Some(AgentBrand::ClaudeCode),
-                provenance: InvocationProvenance::RemoteClient,
-            }),
-            client_id: Some("rc_1".into()),
-            return_scope: Some(RemoteReturnScope::SummaryOnly),
-            read_only_phase: false,
-            wait_for_device: false,
-        };
-        let t1 = mgr.delegate_task(&paths, &db, req.clone(), now).unwrap();
-        let t2 = mgr.delegate_task(&paths, &db, req, now + 2).unwrap();
-        assert_eq!(t1.id, t2.id);
-        assert_eq!(*driver.start_count.lock().unwrap(), 1);
+        // 1. New delegation & switch are paused and never call driver.start
+        let err = mgr
+            .delegate_task(
+                &paths,
+                &db,
+                DelegateTaskRequest {
+                    task_id: None,
+                    expected_revision: None,
+                    idempotency_key: Some("idem-1".into()),
+                    project_id: None,
+                    title: "Fix download worker".into(),
+                    goal: Some("Update installer matcher".into()),
+                    asset_ids: vec![],
+                    workspace_id: None,
+                    executor_id: ex.id.clone(),
+                    initiator: Some(InvocationSource {
+                        agent: Some(AgentBrand::ClaudeCode),
+                        provenance: InvocationProvenance::RemoteClient,
+                    }),
+                    client_id: Some("rc_1".into()),
+                    return_scope: Some(RemoteReturnScope::SummaryOnly),
+                    read_only_phase: false,
+                    wait_for_device: false,
+                },
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err.to_ipc().id, IpcErrorId::DelegationPaused);
 
-        // Summary-only strips diff body
-        let mut with_diff = t1.clone();
+        // 2. Queued waiting-device & pending legacy tasks never auto-start, and can be cancelled
+        let queued = seed_legacy_delegated_task(&db, "tsk_wait", TaskStatus::WaitingDevice, None);
+        let pending = seed_legacy_delegated_task(&db, "tsk_pend", TaskStatus::Pending, None);
+        assert!(mgr.resume_waiting_tasks(Some(&paths), &db, now + 1).unwrap().is_empty());
+        assert_eq!(mgr.refresh_task_run_with_paths(Some(&paths), &db, &queued.id, now + 1).unwrap().status, TaskStatus::WaitingDevice);
+        assert_eq!(*driver.start_count.lock().unwrap(), 0);
+        let cancelled_q = mgr
+            .cancel_task_run_with_paths(
+                Some(&paths),
+                &db,
+                CancelTaskRunRequest {
+                    task_id: queued.id.clone(),
+                    expected_revision: Some(queued.revision),
+                    reason: Some("Paused".into()),
+                },
+                now + 2,
+            )
+            .unwrap();
+        assert_eq!(cancelled_q.status, TaskStatus::Cancelled);
+        let cancelled_p = mgr
+            .cancel_task_run_with_paths(
+                Some(&paths),
+                &db,
+                CancelTaskRunRequest {
+                    task_id: pending.id.clone(),
+                    expected_revision: Some(pending.revision),
+                    reason: Some("Paused".into()),
+                },
+                now + 2,
+            )
+            .unwrap();
+        assert_eq!(cancelled_p.status, TaskStatus::Cancelled);
+
+        // 3. Summary-only still strips diffs and switch returns DelegationPaused
+        let mut with_diff = seed_legacy_delegated_task(&db, "tsk_live", TaskStatus::InProgress, Some("pid:42"));
         with_diff.workspace_diffs.push(TaskFileDiff {
             id: "diff_1".into(),
             workspace_id: "ws_1".into(),
@@ -2221,16 +2323,14 @@ mod tests {
         let summary_view = sanitize_task_for_return_scope(&with_diff, RemoteReturnScope::SummaryOnly);
         assert!(!summary_view.workspace_diffs[0].unified_diff.contains("secret_code"));
 
-        assert!(tasks::delete_task(&paths, &db, &t1.id, now + 3).is_err());
-        let late = mgr.poll_active_handles();
-        // Switch mid-task from delegate back to direct preserves task_id
-        let switched = mgr
+        assert!(tasks::delete_task(&paths, &db, &with_diff.id, now + 3).is_err());
+        let sw_err = mgr
             .switch_task_executor(
                 &paths,
                 &db,
                 SwitchTaskExecutorRequest {
-                    task_id: t1.id.clone(),
-                    expected_revision: Some(t1.revision),
+                    task_id: with_diff.id.clone(),
+                    expected_revision: Some(with_diff.revision),
                     mode: ExecutionModeChoice::Direct,
                     executor_id: None,
                     reason: Some("Verify directly".into()),
@@ -2238,12 +2338,9 @@ mod tests {
                 },
                 now + 5,
             )
-            .unwrap();
-        assert_eq!(switched.id, t1.id);
-        assert_eq!(switched.execution_mode, Some(ExecutionModeChoice::Direct));
-        assert!(switched.runs.len() >= 2);
-        assert!(mgr.apply_polled_statuses(Some(&paths), &db, late, now + 6).unwrap().is_empty());
-        assert_eq!(db.require_task(&t1.id).unwrap(), switched);
+            .unwrap_err();
+        assert_eq!(sw_err.to_ipc().id, IpcErrorId::DelegationPaused);
+        assert_eq!(*driver.start_count.lock().unwrap(), 0);
     }
 
     #[test]
@@ -2261,18 +2358,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_exit_zero_with_failed_tests_marks_test_build_failed() {
+    fn agent_exit_zero_with_failed_tests_marks_test_build_failed_on_existing_run() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::isolated_in(dir.path());
         let db = Db::open_in_memory().unwrap();
-        db.put_execution_config(&GlobalExecutionConfig {
-            allow_remote_delegation: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut ex = FakeExecutorProbe::default().executors[0].clone();
-        ex.enabled = true;
-        db.upsert_executor(&ex).unwrap();
+        let task = seed_legacy_delegated_task(&db, "tsk_ref", TaskStatus::InProgress, Some("pid:100"));
 
         let driver = Arc::new(FakeDelegationDriver::default());
         *driver.next_status.lock().unwrap() = DelegatedRunStatus::Succeeded {
@@ -2291,80 +2381,53 @@ mod tests {
                 created_at: "2026-12-17T00:00:00Z".into(),
             }],
         };
-        let mgr = DelegationManager::new(driver);
-        let task = mgr
-            .delegate_task(
-                &paths,
-                &db,
-                DelegateTaskRequest {
-                    task_id: None,
-                    expected_revision: None,
-                    idempotency_key: None,
-                    project_id: None,
-                    title: "Refactor".into(),
-                    goal: None,
-                    asset_ids: vec![],
-                    workspace_id: None,
-                    executor_id: ex.id,
-                    initiator: None,
-                    client_id: None,
-                    return_scope: None,
-                    read_only_phase: false,
-                    wait_for_device: false,
-                },
-                1_766_000_000,
-            )
+        let handle = driver
+            .start(&DelegatedRunRequest {
+                task_id: task.id.clone(),
+                run_id: task.runs[0].id.clone(),
+                executor: FakeExecutorProbe::default().executors[0].clone(),
+                workspace_path: None,
+                prompt: String::new(),
+                read_only_phase: false,
+                summary_only: false,
+            })
             .unwrap();
-        assert_eq!(task.status, TaskStatus::Failed);
-        assert_eq!(task.delivery.code_change.status, DeliveryStepStatus::Passed);
-        assert_eq!(task.delivery.test_build.status, DeliveryStepStatus::Failed);
-        assert_eq!(task.delivery.commit_push.status, DeliveryStepStatus::NotStarted);
-        assert_eq!(task.delivery.deploy.status, DeliveryStepStatus::NotStarted);
+        let mgr = DelegationManager::new(driver);
+        mgr.track_existing_run(task.id.clone(), task.runs[0].id.clone(), handle);
+        let polled = mgr.refresh_task_run_with_paths(Some(&paths), &db, &task.id, 1_766_000_005).unwrap();
+        assert_eq!(polled.status, TaskStatus::Failed);
+        assert_eq!(polled.delivery.code_change.status, DeliveryStepStatus::Passed);
+        assert_eq!(polled.delivery.test_build.status, DeliveryStepStatus::Failed);
+        assert_eq!(polled.delivery.commit_push.status, DeliveryStepStatus::NotStarted);
+        assert_eq!(polled.delivery.deploy.status, DeliveryStepStatus::NotStarted);
     }
 
     #[test]
-    fn unverified_cancel_marks_task_needs_verification() {
+    fn unverified_cancel_marks_existing_run_needs_verification() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::isolated_in(dir.path());
         let db = Db::open_in_memory().unwrap();
-        db.put_execution_config(&GlobalExecutionConfig {
-            allow_remote_delegation: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut ex = FakeExecutorProbe::default().executors[0].clone();
-        ex.enabled = true;
-        db.upsert_executor(&ex).unwrap();
+        let task = seed_legacy_delegated_task(&db, "tsk_long", TaskStatus::InProgress, Some("pid:200"));
 
         let driver = Arc::new(FakeDelegationDriver::default());
         *driver.cancel_verifies.lock().unwrap() = false;
-        let mgr = DelegationManager::new(driver);
-        let task = mgr
-            .delegate_task(
-                &paths,
-                &db,
-                DelegateTaskRequest {
-                    task_id: None,
-                    expected_revision: None,
-                    idempotency_key: None,
-                    project_id: None,
-                    title: "Long run".into(),
-                    goal: None,
-                    asset_ids: vec![],
-                    workspace_id: None,
-                    executor_id: ex.id,
-                    initiator: None,
-                    client_id: None,
-                    return_scope: None,
-                    read_only_phase: false,
-                    wait_for_device: false,
-                },
-                1_766_000_000,
-            )
+        let handle = driver
+            .start(&DelegatedRunRequest {
+                task_id: task.id.clone(),
+                run_id: task.runs[0].id.clone(),
+                executor: FakeExecutorProbe::default().executors[0].clone(),
+                workspace_path: None,
+                prompt: String::new(),
+                read_only_phase: false,
+                summary_only: false,
+            })
             .unwrap();
+        let mgr = DelegationManager::new(driver);
+        mgr.track_existing_run(task.id.clone(), task.runs[0].id.clone(), handle);
 
         let cancelled = mgr
-            .cancel_task_run(
+            .cancel_task_run_with_paths(
+                Some(&paths),
                 &db,
                 CancelTaskRunRequest {
                     task_id: task.id,

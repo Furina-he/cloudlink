@@ -56,7 +56,7 @@ test.describe("P13 自托管 Hub、离机能力、云平台官方 API 与远程�
     expect(errors).toEqual([])
   })
 
-  test("P13a–c：Hub 冲突处理、单行/OCI 云平台离机 API、远程与 Orca 执行端及用户目标交付步骤（多主题多布局截图）", async ({
+  test("P13a–b + P14a：Hub 冲突处理、单行/OCI 云平台离机 API、隐藏执行端预览及用户目标交付步骤（多主题多布局截图）", async ({
     page,
   }) => {
     const errors = collectConsoleErrors(page)
@@ -91,27 +91,10 @@ test.describe("P13 自托管 Hub、离机能力、云平台官方 API 与远程�
     await p13Shot(page, "p13-cloud-oci-dialog")
     await cloudDlg.getByRole("button", { name: "取消" }).click()
 
-    // 任务执行区块：验证本地实验性 Orca 保持不可用，并登记 & 独立核验新的远程执行端
-    const execSec = page.getByRole("region", { name: "任务执行" })
-    await execSec.evaluate((el) => el.scrollIntoView({ block: "start" }))
-    await expect(execSec.getByText("Orca · Windows", { exact: true })).toBeVisible()
-    await expect(execSec.getByRole("switch", { name: "启用执行端 Orca · Windows" })).toBeDisabled()
-    await expect(execSec.getByText("Codex · 香港边缘节点", { exact: true })).toBeVisible()
-    await p13Shot(page, "p13-executors-light-top-1000")
-
-    await execSec.getByRole("button", { name: "登记远程执行端" }).click()
-    const regDlg = page.getByRole("dialog", { name: "登记远程执行端" })
-    await regDlg.getByLabel("设备名称").fill("东京构建机")
-    await regDlg.getByLabel("显示名称").fill("Codex · 东京构建机")
-    await regDlg.getByRole("button", { name: "登记执行端" }).click()
-    await expect(toastText(page, /已登记远程执行端「Codex · 东京构建机」/)).toBeVisible()
-
-    // 仅核验主机可达时仍不可启用
-    const tokyoSwitch = execSec.getByRole("switch", { name: "启用执行端 Codex · 东京构建机" })
-    await expect(tokyoSwitch).toBeDisabled()
-    await execSec.getByRole("button", { name: "核验", exact: true }).last().click()
-    await expect(toastText(page, /未通过能力核验/)).toBeVisible()
-    await expect(tokyoSwitch).toBeDisabled()
+    // P14a 暂缓委派：Agent 页不显示任务执行区块，离机预览也不列出执行端
+    await expect(page.locator("#agents-execution")).toHaveCount(0)
+    await remoteSec.getByText("电脑关机后的可用能力预览", { exact: true }).click()
+    await expect(remoteSec.getByText(/执行端/)).toHaveCount(0)
 
     // 任务详情：区分「代码修改」「测试与构建」与「用户目标达成」
     await page.keyboard.press("Control+3")

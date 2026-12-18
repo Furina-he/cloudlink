@@ -217,7 +217,7 @@ fn p12a_remote_defaults_off_named_token_isolated_in_vault_and_scope_confirmation
 fn p12bc_executors_project_remote_delegate_only_and_task_lifecycle() {
     let f = Fixture::new();
 
-    // 全局默认：按需选择，远程委派默认关闭
+    // 全局默认：只读查询仍可用，保留历史偏好设置
     let exec_overview = f.backend.get_execution_overview().unwrap();
     assert_eq!(
         exec_overview.config.default_preference,
@@ -225,37 +225,34 @@ fn p12bc_executors_project_remote_delegate_only_and_task_lifecycle() {
     );
     assert!(!exec_overview.config.allow_remote_delegation);
 
-    // 检测执行端（FakeExecutorProbe 返回已验证可用的与不可用的执行端）
-    let detected = f.backend.detect_executors().unwrap();
-    assert!(!detected.executors.is_empty());
-    let available = detected
-        .executors
-        .iter()
-        .find(|e| e.available)
-        .expect("at least one available executor")
-        .clone();
-
-    // 启用已验证执行端
-    let enabled_ex = f
-        .backend
-        .set_executor_enabled(SetExecutorEnabledRequest {
-            executor_id: available.id.clone(),
-            enabled: true,
-        })
-        .unwrap();
-    assert!(enabled_ex.enabled);
-
-    // 不可用执行端拒绝启用
-    if let Some(unavail) = detected.executors.iter().find(|e| !e.available) {
-        let err = f
-            .backend
-            .set_executor_enabled(SetExecutorEnabledRequest {
-                executor_id: unavail.id.clone(),
-                enabled: true,
-            })
-            .unwrap_err();
-        assert_eq!(ipc_err_id(err), IpcErrorId::ExecutorUnavailable);
-    }
+    // P14a：执行端检测、偏好修改、执行端启停均返回暂缓状态
+    assert_eq!(
+        ipc_err_id(f.backend.detect_executors().unwrap_err()),
+        IpcErrorId::DelegationPaused
+    );
+    assert_eq!(
+        ipc_err_id(
+            f.backend
+                .update_execution_config(UpdateExecutionConfigRequest {
+                    expected_revision: Some(exec_overview.config.revision),
+                    allow_remote_delegation: Some(true),
+                    ..Default::default()
+                })
+                .unwrap_err()
+        ),
+        IpcErrorId::DelegationPaused
+    );
+    assert_eq!(
+        ipc_err_id(
+            f.backend
+                .set_executor_enabled(SetExecutorEnabledRequest {
+                    executor_id: "ex_any".into(),
+                    enabled: true,
+                })
+                .unwrap_err()
+        ),
+        IpcErrorId::DelegationPaused
+    );
 
     // 创建带本机工作区的项目
     let ws_dir = f.paths.data_dir.join("p12-project-ws");
@@ -280,39 +277,26 @@ fn p12bc_executors_project_remote_delegate_only_and_task_lifecycle() {
     assert!(!project.remote_access.enabled);
     assert!(project.execution_pref.mode.is_none());
 
-    // 项目执行偏好：未显式声明用户意图必须拒绝
-    let no_intent = f
-        .backend
-        .update_project_execution_pref(UpdateProjectExecutionPrefRequest {
-            project_id: project.id.clone(),
-            expected_revision: Some(project.revision),
-            execution_pref: ProjectExecutionPreference {
-                mode: Some(ExecutionPreference::PreferDelegate),
-                default_device_id: None,
-                default_executor_id: Some(available.id.clone()),
-            },
-            explicit_user_intent: false,
-        })
-        .unwrap_err();
-    assert_eq!(ipc_err_id(no_intent), IpcErrorId::PreferenceIntentRequired);
+    // P14a：项目执行偏好修改返回暂缓状态，不改写已有偏好
+    assert_eq!(
+        ipc_err_id(
+            f.backend
+                .update_project_execution_pref(UpdateProjectExecutionPrefRequest {
+                    project_id: project.id.clone(),
+                    expected_revision: Some(project.revision),
+                    execution_pref: ProjectExecutionPreference {
+                        mode: Some(ExecutionPreference::PreferDelegate),
+                        default_device_id: None,
+                        default_executor_id: None,
+                    },
+                    explicit_user_intent: true,
+                })
+                .unwrap_err()
+        ),
+        IpcErrorId::DelegationPaused
+    );
 
-    // 显式确认后保存项目偏好
-    let project = f
-        .backend
-        .update_project_execution_pref(UpdateProjectExecutionPrefRequest {
-            project_id: project.id.clone(),
-            expected_revision: Some(project.revision),
-            execution_pref: ProjectExecutionPreference {
-                mode: Some(ExecutionPreference::PreferDelegate),
-                default_device_id: None,
-                default_executor_id: Some(available.id.clone()),
-            },
-            explicit_user_intent: true,
-        })
-        .unwrap();
-    assert_eq!(project.execution_pref.mode, Some(ExecutionPreference::PreferDelegate));
-
-    // 开启项目远程访问并勾选 delegate_only：直接读写工作区开关必须被自动清空
+    // 存量 delegate_only 项目保持强制关闭直接工作区读写与运行权限，绝不静默扩权
     let project = f
         .backend
         .update_project_remote_access(UpdateProjectRemoteAccessRequest {
@@ -337,19 +321,19 @@ fn p12bc_executors_project_remote_delegate_only_and_task_lifecycle() {
     assert!(project.workspaces[0].remote_access.delegate_only);
     assert!(!project.workspaces[0].remote_access.read_files);
 
-    // 未开启全局 allow_remote_delegation 时，远程委派任务必须拒绝
-    let denied_delegate = f
+    // P14a：新委派与改派请求均明确返回 DelegationPaused
+    let paused_delegate = f
         .backend
         .delegate_task(DelegateTaskRequest {
             task_id: None,
             expected_revision: None,
-            idempotency_key: Some("p12-idem-1".into()),
+            idempotency_key: Some("p14a-idem-1".into()),
             project_id: Some(project.id.clone()),
             title: "Update landing page".into(),
             goal: Some("Refresh hero copy".into()),
             asset_ids: vec![],
             workspace_id: Some(project.workspaces[0].id.clone()),
-            executor_id: available.id.clone(),
+            executor_id: "ex_win_codex".into(),
             initiator: None,
             client_id: Some("rc_remote".into()),
             return_scope: Some(RemoteReturnScope::SummaryOnly),
@@ -357,98 +341,75 @@ fn p12bc_executors_project_remote_delegate_only_and_task_lifecycle() {
             wait_for_device: false,
         })
         .unwrap_err();
-    assert_eq!(ipc_err_id(denied_delegate), IpcErrorId::DelegationDisabled);
+    assert_eq!(ipc_err_id(paused_delegate), IpcErrorId::DelegationPaused);
 
-    // 开启允许远程委派后，委派 → 切换执行者 → 取消运行全链路通过
-    f.backend
-        .update_execution_config(UpdateExecutionConfigRequest {
-            expected_revision: Some(exec_overview.config.revision),
-            allow_remote_delegation: Some(true),
-            default_preference: Some(ExecutionPreference::AskAsNeeded),
-            ..Default::default()
-        })
-        .unwrap();
+    // 写入一条存量已委派待执行任务，确认改派拒绝，且取消仍可用
+    let legacy_task: Task = serde_json::from_value(serde_json::json!({
+        "id": "tsk_legacy_p14a",
+        "taskKey": "legacy-p14a",
+        "title": "Legacy delegated task",
+        "goal": "Check cancel & verify",
+        "projectId": project.id,
+        "status": "waiting-device",
+        "executionMode": "delegate",
+        "executorId": "ex_win_codex",
+        "deviceLabel": "Desktop",
+        "envId": "windows",
+        "revision": 1,
+        "resultUnknown": false,
+        "latestHandoffRevision": 1,
+        "createdAt": "2026-12-17T00:00:00Z",
+        "updatedAt": "2026-12-17T00:00:00Z",
+        "runs": [{
+            "id": "run_legacy_1",
+            "taskId": "tsk_legacy_p14a",
+            "executionMode": "delegate",
+            "executorId": "ex_win_codex",
+            "deviceLabel": "Desktop",
+            "envId": "windows",
+            "channel": "delegated",
+            "status": "waiting-device",
+            "operationIds": [],
+            "startedAt": "2026-12-17T00:00:00Z"
+        }]
+    }))
+    .unwrap();
+    f.backend.database().unwrap().upsert_task(&legacy_task).unwrap();
 
-    let delegated = f
-        .backend
-        .delegate_task(DelegateTaskRequest {
-            task_id: None,
-            expected_revision: None,
-            idempotency_key: Some("p12-idem-2".into()),
-            project_id: Some(project.id.clone()),
-            title: "Update landing page".into(),
-            goal: Some("Refresh hero copy".into()),
-            asset_ids: vec![],
-            workspace_id: Some(project.workspaces[0].id.clone()),
-            executor_id: available.id.clone(),
-            initiator: None,
-            client_id: None,
-            return_scope: Some(RemoteReturnScope::SummaryOnly),
-            read_only_phase: false,
-            wait_for_device: false,
-        })
-        .unwrap();
-    assert_eq!(delegated.execution_mode, Some(ExecutionModeChoice::Delegate));
-    assert_eq!(delegated.executor_id.as_deref(), Some(available.id.as_str()));
+    // 后台同步不会启动旧队列任务
+    assert!(f.backend.sync_delegated_runs().unwrap().is_empty());
+    assert_eq!(
+        f.backend
+            .database()
+            .unwrap()
+            .require_task(&legacy_task.id)
+            .unwrap()
+            .status,
+        TaskStatus::WaitingDevice
+    );
 
-    // 项目启用了 delegate_only，直接切换为 Direct 必须被拦截
-    let blocked_switch = f
+    let paused_switch = f
         .backend
         .switch_task_executor(SwitchTaskExecutorRequest {
-            task_id: delegated.id.clone(),
-            expected_revision: Some(delegated.revision),
+            task_id: legacy_task.id.clone(),
+            expected_revision: Some(legacy_task.revision),
             mode: ExecutionModeChoice::Direct,
             executor_id: None,
-            reason: Some("Try direct while delegate_only".into()),
+            reason: Some("Switch blocked while paused".into()),
             idempotency_key: None,
         })
         .unwrap_err();
-    assert_eq!(ipc_err_id(blocked_switch), IpcErrorId::ScopeDenied);
-
-    // 关闭项目 delegate_only 后，允许同 task_id 切换为 Direct
-    f.backend
-        .update_project_remote_access(UpdateProjectRemoteAccessRequest {
-            project_id: project.id.clone(),
-            expected_revision: Some(project.revision),
-            remote_access: ProjectRemoteAccess {
-                enabled: true,
-                allow_metadata: true,
-                allow_ws_read: true,
-                allow_ws_edit: false,
-                allow_ws_exec: false,
-                allow_delegate: true,
-                delegate_only: false,
-                summary_only: true,
-            },
-        })
-        .unwrap();
-
-    let switched = f
-        .backend
-        .switch_task_executor(SwitchTaskExecutorRequest {
-            task_id: delegated.id.clone(),
-            expected_revision: Some(delegated.revision),
-            mode: ExecutionModeChoice::Direct,
-            executor_id: None,
-            reason: Some("Switch to direct verification".into()),
-            idempotency_key: None,
-        })
-        .unwrap();
-    assert_eq!(switched.id, delegated.id);
-    assert_eq!(switched.execution_mode, Some(ExecutionModeChoice::Direct));
+    assert_eq!(ipc_err_id(paused_switch), IpcErrorId::DelegationPaused);
 
     let cancelled = f
         .backend
         .cancel_task_run(CancelTaskRunRequest {
-            task_id: switched.id.clone(),
-            expected_revision: Some(switched.revision),
-            reason: Some("User stopped".into()),
+            task_id: legacy_task.id.clone(),
+            expected_revision: Some(legacy_task.revision),
+            reason: Some("User stopped queued legacy task".into()),
         })
         .unwrap();
-    assert!(matches!(
-        cancelled.status,
-        TaskStatus::Cancelled | TaskStatus::NeedsVerification
-    ));
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
 }
 
 #[test]
@@ -619,56 +580,70 @@ fn p12a_named_tunnel_validates_before_vault_and_supervisor_tracks_delayed_url_an
 }
 
 #[test]
-fn p12c_background_delegation_watcher_tracks_exited_run_without_caller_poll() {
+fn p12c_background_delegation_watcher_tracks_existing_exited_run_without_caller_poll() {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use crate::delegation::DelegatedRunStatus;
+    use crate::delegation::{DelegatedRunRequest, DelegatedRunStatus, DelegationDriver, FakeExecutorProbe};
 
     let f = Fixture::new();
     f.backend.delegation.watcher_poll_ms.store(30, Ordering::SeqCst);
 
-    let detected = f.backend.detect_executors().unwrap();
-    let available = detected.executors.iter().find(|e| e.available).unwrap().clone();
-    f.backend
-        .set_executor_enabled(SetExecutorEnabledRequest {
-            executor_id: available.id.clone(),
-            enabled: true,
-        })
-        .unwrap();
-
-    let task = f
-        .backend
-        .delegate_task(DelegateTaskRequest {
-            task_id: None,
-            expected_revision: None,
-            idempotency_key: Some("bg-watch-1".into()),
-            project_id: None,
-            title: "Background fix".into(),
-            goal: Some("Finish after chat closes".into()),
-            asset_ids: vec![],
-            workspace_id: None,
-            executor_id: available.id,
-            initiator: None,
-            client_id: None,
-            return_scope: None,
+    let task: Task = serde_json::from_value(serde_json::json!({
+        "id": "tsk_bg_watch",
+        "taskKey": "bg-watch",
+        "title": "Background fix",
+        "goal": "Finish after chat closes",
+        "status": "in-progress",
+        "executionMode": "delegate",
+        "executorId": "ex_win_codex",
+        "deviceLabel": "Desktop",
+        "envId": "windows",
+        "revision": 1,
+        "resultUnknown": false,
+        "latestHandoffRevision": 1,
+        "createdAt": "2026-12-17T00:00:00Z",
+        "updatedAt": "2026-12-17T00:00:00Z",
+        "runs": [{
+            "id": "run_bg_1",
+            "taskId": "tsk_bg_watch",
+            "executionMode": "delegate",
+            "executorId": "ex_win_codex",
+            "deviceLabel": "Desktop",
+            "envId": "windows",
+            "channel": "delegated",
+            "status": "in-progress",
+            "externalRunRef": "fake:1",
+            "operationIds": [],
+            "startedAt": "2026-12-17T00:00:00Z"
+        }]
+    }))
+    .unwrap();
+    f.backend.database().unwrap().upsert_task(&task).unwrap();
+    let driver = f.backend.delegation.fake_driver.as_ref().expect("fake driver in test");
+    let handle = driver
+        .start(&DelegatedRunRequest {
+            task_id: task.id.clone(),
+            run_id: "run_bg_1".into(),
+            executor: FakeExecutorProbe::default().executors[0].clone(),
+            workspace_path: None,
+            prompt: String::new(),
             read_only_phase: false,
-            wait_for_device: false,
+            summary_only: false,
         })
         .unwrap();
-    assert_eq!(task.status, TaskStatus::InProgress);
-
-    // 模拟发起会话已关闭且未再轮询，而后台 Agent 进程退出完成
     f.backend
         .delegation
-        .fake_driver
-        .as_ref()
-        .expect("fake driver in test")
-        .transition_running(DelegatedRunStatus::Succeeded {
-            summary: "Background agent completed edit".into(),
-            tests_passed: None,
-            diffs: vec![],
-        });
+        .manager
+        .track_existing_run(task.id.clone(), "run_bg_1".into(), handle);
+    f.backend.ensure_delegation_watcher();
+
+    // 模拟发起会话已关闭且未再轮询，而存量后台 Agent 进程退出完成
+    driver.transition_running(DelegatedRunStatus::Succeeded {
+        summary: "Background agent completed edit".into(),
+        tests_passed: None,
+        diffs: vec![],
+    });
 
     // 仅检查底层数据库（不触发 list_tasks / task_status），验证后台监控线程自动落盘新状态与交接快照
     let deadline = Instant::now() + Duration::from_secs(3);

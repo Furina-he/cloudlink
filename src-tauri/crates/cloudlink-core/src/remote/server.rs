@@ -1131,6 +1131,25 @@ mod tests {
         assert_eq!(st, 200);
         assert!(!list_body.contains("ws_read_file"));
         assert!(!list_body.contains("ws_edit_file"));
+        // P14a: delegation tools hidden while task_status/task_cancel stay available
+        assert!(!list_body.contains("task_delegate"));
+        assert!(!list_body.contains("task_switch"));
+        assert!(!list_body.contains("execution_options"));
+        assert!(!list_body.contains("execution_remember_preference"));
+        assert!(list_body.contains("task_status"));
+        assert!(list_body.contains("task_cancel"));
+
+        // P14a: direct legacy call to task_delegate returns explicit delegation_paused
+        let (st, _, del_resp) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth_hdr),
+            Some(json!({"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "task_delegate", "arguments": {"title": "Blocked", "executorId": "ex_1"}}})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(del_resp.contains("delegation_paused"));
 
         // 7. Switching from auto-ops (sg) to confirm-changes (hk): sg infra_auto runs, hk infra_exec pauses without elicitation!
         let (st, _, sg_resp) = http_call(

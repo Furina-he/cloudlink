@@ -91,35 +91,6 @@ export function computeMockPreviews(): OfflineResourcePreview[] {
     }
   }
 
-  for (const ex of db.executors) {
-    let status: OfflineCapabilityStatus
-    let reasonId: OfflineReasonId
-    if (ex.remote) {
-      if (!paired) {
-        status = "unavailable"
-        reasonId = "hub-disconnected"
-      } else if (ex.available && ex.enabled) {
-        status = "available-offline"
-        reasonId = "remote-executor-ready"
-      } else {
-        status = "unavailable"
-        reasonId = "executor-unverified"
-      }
-    } else {
-      status = "requires-desktop"
-      reasonId = "desktop-executor-only"
-    }
-    previews.push({
-      kind: "executor",
-      id: ex.id,
-      name: ex.label,
-      status,
-      reasonId,
-      verifiedAt: ex.verifiedAt,
-      detail: ex.deviceLabel,
-    })
-  }
-
   return previews
 }
 

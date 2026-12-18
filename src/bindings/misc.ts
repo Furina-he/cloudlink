@@ -260,6 +260,7 @@ export type IpcErrorId =
   | "remote-scope-confirmation-required"
   | "executor-unavailable"
   | "delegation-disabled"
+  | "delegation-paused"
   | "workspace-conflict"
   | "workspace-path-blocked"
   | "preference-intent-required"

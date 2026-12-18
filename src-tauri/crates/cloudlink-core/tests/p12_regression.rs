@@ -16,7 +16,7 @@ use cloudlink_core::model::env::EnvId;
 use cloudlink_core::model::guard::OperationQuery;
 use cloudlink_core::model::project::*;
 use cloudlink_core::model::remote::*;
-use cloudlink_core::model::task::{DeliveryStepStatus, TaskInput, TaskStatus};
+use cloudlink_core::model::task::{DeliveryStepStatus, TaskStatus};
 use cloudlink_core::paths::Paths;
 use cloudlink_core::remote::{
     InfraCommandExecutor, InfraExecOutput, InfraExecRequest,
@@ -283,256 +283,246 @@ fn registered_workspace_works_across_all_ws_tools_and_ws_exec_classifies_deliver
     assert!(workspace::is_test_or_build_command("pnpm", &["build".into()]));
 }
 
+fn seed_legacy_task(
+    db: &Db,
+    id: &str,
+    status: TaskStatus,
+    ext_ref: Option<&str>,
+    project_id: Option<&str>,
+) -> cloudlink_core::model::task::Task {
+    let task: cloudlink_core::model::task::Task = serde_json::from_value(json!({
+        "id": id,
+        "taskKey": id,
+        "title": format!("Legacy {id}"),
+        "goal": "Upgrade compatibility check",
+        "projectId": project_id,
+        "status": status,
+        "executionMode": "delegate",
+        "executorId": "ex_win_codex",
+        "deviceLabel": "Desktop",
+        "envId": "windows",
+        "revision": 2,
+        "resultUnknown": status == TaskStatus::NeedsVerification,
+        "latestHandoffRevision": 1,
+        "createdAt": NOW_ISO,
+        "updatedAt": NOW_ISO,
+        "runs": [{
+            "id": format!("run_{id}"),
+            "taskId": id,
+            "executionMode": "delegate",
+            "executorId": "ex_win_codex",
+            "deviceLabel": "Desktop",
+            "envId": "windows",
+            "channel": "delegated",
+            "status": status,
+            "externalRunRef": ext_ref,
+            "operationIds": [],
+            "startedAt": NOW_ISO
+        }]
+    }))
+    .unwrap();
+    db.upsert_task(&task).unwrap();
+    task
+}
+
 #[test]
-fn delegation_lifecycle_failures_unverified_cancel_switch_ordering_and_waiting_resume() {
-    // 1. Failed launch persists Failed and never turns into InProgress on retry
+fn p14a_delegation_paused_upgrade_matrix_and_existing_run_controls() {
+    // 1. New delegation & switch requests return DelegationPaused and NEVER call driver.start
     {
         let (_dir, paths, db, req) = base_fixture();
         let driver = Arc::new(ControlledDriver::default());
         let mgr = DelegationManager::new(driver.clone());
-        driver.fail.store(true, Ordering::SeqCst);
-        assert!(mgr.delegate_task(&paths, &db, req.clone(), NOW).is_err());
-        let retry = mgr.delegate_task(&paths, &db, req, NOW + 1).unwrap();
-        assert_eq!(retry.status, TaskStatus::Failed);
-        assert_eq!(driver.starts.load(Ordering::SeqCst), 1);
-    }
+        let err = mgr.delegate_task(&paths, &db, req.clone(), NOW).unwrap_err();
+        assert_eq!(err.to_ipc().id, cloudlink_core::model::misc::IpcErrorId::DelegationPaused);
+        assert_eq!(driver.starts.load(Ordering::SeqCst), 0);
 
-    // 2. Repeated unverified cancel keeps handle and blocks switching to a 2nd executor
-    {
-        let (_dir, paths, db, req) = base_fixture();
-        let driver = Arc::new(FakeDelegationDriver::default());
-        *driver.cancel_verifies.lock().unwrap() = false;
-        let mgr = DelegationManager::new(driver.clone());
-        let task = mgr.delegate_task(&paths, &db, req.clone(), NOW).unwrap();
-        let first = mgr
-            .cancel_task_run(
-                &db,
-                CancelTaskRunRequest {
-                    task_id: task.id.clone(),
-                    expected_revision: Some(task.revision),
-                    reason: None,
-                },
-                NOW + 1,
-            )
-            .unwrap();
-        assert_eq!(first.status, TaskStatus::NeedsVerification);
-        let second = mgr
-            .cancel_task_run(
-                &db,
-                CancelTaskRunRequest {
-                    task_id: task.id.clone(),
-                    expected_revision: Some(first.revision),
-                    reason: None,
-                },
-                NOW + 2,
-            )
-            .unwrap();
-        assert_eq!(second.status, TaskStatus::NeedsVerification);
-        let switched = mgr
+        let running = seed_legacy_task(&db, "tsk_inprog", TaskStatus::InProgress, Some("pid:11"), None);
+        let sw_err = mgr
             .switch_task_executor(
                 &paths,
                 &db,
                 SwitchTaskExecutorRequest {
-                    task_id: task.id,
-                    expected_revision: Some(second.revision),
+                    task_id: running.id,
+                    expected_revision: Some(running.revision),
                     mode: ExecutionModeChoice::Delegate,
                     executor_id: Some(req.executor_id),
                     reason: None,
-                    idempotency_key: Some("reg-new-attempt".into()),
-                },
-                NOW + 3,
-            )
-            .unwrap();
-        assert_eq!(switched.status, TaskStatus::NeedsVerification);
-        assert_eq!(*driver.start_count.lock().unwrap(), 1);
-    }
-
-    // 3. Unavailable replacement keeps old run alive; retried switch keeps new run alive; verified stop writes handoff snapshot
-    {
-        let (_dir, paths, db, req) = base_fixture();
-        let driver = Arc::new(ControlledDriver::default());
-        let mgr = DelegationManager::new(driver.clone());
-        let mut second = db.get_executor(&req.executor_id).unwrap().unwrap();
-        second.id = "ex_second".into();
-        db.upsert_executor(&second).unwrap();
-
-        let mut task = mgr.delegate_task(&paths, &db, req, NOW).unwrap();
-        task.verified_results.push("Verified in build B42".into());
-        db.upsert_task(&task).unwrap();
-
-        // Unavailable target fails before stopping old run
-        assert!(
-            mgr.switch_task_executor(
-                &paths,
-                &db,
-                SwitchTaskExecutorRequest {
-                    task_id: task.id.clone(),
-                    expected_revision: Some(task.revision),
-                    mode: ExecutionModeChoice::Delegate,
-                    executor_id: Some("missing-agent".into()),
-                    reason: None,
-                    idempotency_key: None,
+                    idempotency_key: Some("reg-switch-paused".into()),
                 },
                 NOW + 1,
             )
-            .is_err()
-        );
-        assert_eq!(driver.stops.load(Ordering::SeqCst), 0);
+            .unwrap_err();
+        assert_eq!(sw_err.to_ipc().id, cloudlink_core::model::misc::IpcErrorId::DelegationPaused);
+        assert_eq!(driver.starts.load(Ordering::SeqCst), 0);
+    }
 
-        // Unchanged poll preserves revision
-        let polled = mgr.refresh_task_run(&db, &task.id, NOW + 2).unwrap();
-        assert_eq!(polled.revision, task.revision);
+    // 2. Startup upgrade matrix across running, queued (pending & waiting-device), cancelling, and unknown tasks
+    {
+        let (_dir, paths, db, _req) = base_fixture();
+        let driver = Arc::new(ControlledDriver::default());
+        let mgr = DelegationManager::new(driver.clone());
 
-        // Idempotent switch stops old run once, carries B42 into prompt, and retry doesn't stop new run
-        let sw_req = SwitchTaskExecutorRequest {
-            task_id: task.id.clone(),
-            expected_revision: Some(task.revision),
-            mode: ExecutionModeChoice::Delegate,
-            executor_id: Some(second.id),
-            reason: None,
-            idempotency_key: Some("reg-switch-1".into()),
-        };
-        let switched = mgr.switch_task_executor(&paths, &db, sw_req.clone(), NOW + 3).unwrap();
-        let retried = mgr.switch_task_executor(&paths, &db, sw_req, NOW + 4).unwrap();
-        assert_eq!(retried.status, TaskStatus::InProgress);
-        assert_eq!(driver.stops.load(Ordering::SeqCst), 1);
-        assert_eq!(driver.starts.load(Ordering::SeqCst), 2);
-        assert!(driver.requests.lock().unwrap().last().unwrap().prompt.contains("B42"));
+        let t_run = seed_legacy_task(&db, "tsk_up_run", TaskStatus::InProgress, Some("pid:1"), None);
+        let t_cancel = seed_legacy_task(&db, "tsk_up_cancel", TaskStatus::Cancelling, Some("pid:2"), None);
+        let t_wait = seed_legacy_task(&db, "tsk_up_wait", TaskStatus::WaitingDevice, None, None);
+        let t_pend = seed_legacy_task(&db, "tsk_up_pend", TaskStatus::Pending, None, None);
+        let t_unk = seed_legacy_task(&db, "tsk_up_unk", TaskStatus::NeedsVerification, Some("pid:3"), None);
 
-        // Verified cancel records latest handoff snapshot with Cancelled status
-        let stopped = mgr
-            .cancel_task_run(
+        let reconciled = mgr.reconcile_orphaned_runs_on_startup(&paths, &db, NOW).unwrap();
+        assert_eq!(reconciled.len(), 2);
+        assert_eq!(db.require_task(&t_run.id).unwrap().status, TaskStatus::NeedsVerification);
+        assert!(db.require_task(&t_run.id).unwrap().result_unknown);
+        assert_eq!(db.require_task(&t_cancel.id).unwrap().status, TaskStatus::NeedsVerification);
+        assert_eq!(db.require_task(&t_unk.id).unwrap().status, TaskStatus::NeedsVerification);
+
+        // Old queued tasks must NEVER auto-launch even when executor is online
+        assert!(mgr.resume_waiting_tasks(Some(&paths), &db, NOW + 1).unwrap().is_empty());
+        assert_eq!(mgr.refresh_task_run(&db, &t_wait.id, NOW + 1).unwrap().status, TaskStatus::WaitingDevice);
+        assert_eq!(mgr.refresh_task_run(&db, &t_pend.id, NOW + 1).unwrap().status, TaskStatus::Pending);
+        assert_eq!(driver.starts.load(Ordering::SeqCst), 0);
+
+        // Queued tasks can be cancelled cleanly
+        let c_wait = mgr
+            .cancel_task_run_with_paths(
+                Some(&paths),
                 &db,
                 CancelTaskRunRequest {
-                    task_id: switched.id.clone(),
-                    expected_revision: Some(switched.revision),
+                    task_id: t_wait.id,
+                    expected_revision: Some(t_wait.revision),
+                    reason: Some("Paused".into()),
+                },
+                NOW + 2,
+            )
+            .unwrap();
+        assert_eq!(c_wait.status, TaskStatus::Cancelled);
+        let c_pend = mgr
+            .cancel_task_run_with_paths(
+                Some(&paths),
+                &db,
+                CancelTaskRunRequest {
+                    task_id: t_pend.id,
+                    expected_revision: Some(t_pend.revision),
+                    reason: Some("Paused".into()),
+                },
+                NOW + 2,
+            )
+            .unwrap();
+        assert_eq!(c_pend.status, TaskStatus::Cancelled);
+    }
+
+    // 3. Already-running tracked handle can still be polled and verified-cancelled while paused
+    {
+        let (_dir, paths, db, _) = base_fixture();
+        let driver = Arc::new(ControlledDriver::default());
+        let mgr = DelegationManager::new(driver.clone());
+        let task = seed_legacy_task(&db, "tsk_active", TaskStatus::InProgress, Some("reg-run"), None);
+        mgr.track_existing_run(
+            task.id.clone(),
+            task.runs[0].id.clone(),
+            Arc::new(RunningHandle(driver.stops.clone())),
+        );
+
+        // Unchanged poll preserves revision
+        let polled = mgr.refresh_task_run_with_paths(Some(&paths), &db, &task.id, NOW + 2).unwrap();
+        assert_eq!(polled.revision, task.revision);
+
+        // Verified cancel stops the live handle once and persists Cancelled handoff snapshot
+        let stopped = mgr
+            .cancel_task_run_with_paths(
+                Some(&paths),
+                &db,
+                CancelTaskRunRequest {
+                    task_id: task.id.clone(),
+                    expected_revision: Some(task.revision),
                     reason: None,
                 },
                 NOW + 5,
             )
             .unwrap();
         assert_eq!(stopped.status, TaskStatus::Cancelled);
-        let snaps = db.list_handoff_revisions(&switched.id).unwrap();
+        assert_eq!(driver.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.starts.load(Ordering::SeqCst), 0);
+        let snaps = db.list_handoff_revisions(&task.id).unwrap();
         assert_eq!(snaps[0].status, TaskStatus::Cancelled);
-    }
-
-    // 4. WaitingDevice resumes once when device comes online
-    {
-        let (_dir, paths, db, mut req) = base_fixture();
-        let mut ex = db.get_executor(&req.executor_id).unwrap().unwrap();
-        ex.online = false;
-        db.upsert_executor(&ex).unwrap();
-        req.wait_for_device = true;
-        let driver = Arc::new(ControlledDriver::default());
-        let mgr = DelegationManager::new(driver.clone());
-        let waiting = mgr.delegate_task(&paths, &db, req.clone(), NOW).unwrap();
-        assert_eq!(waiting.status, TaskStatus::WaitingDevice);
-        ex.online = true;
-        db.upsert_executor(&ex).unwrap();
-        let resumed = mgr.refresh_task_run(&db, &waiting.id, NOW + 10).unwrap();
-        assert_eq!(resumed.status, TaskStatus::InProgress);
-        let retry = mgr.delegate_task(&paths, &db, req, NOW + 11).unwrap();
-        assert_eq!(retry.status, TaskStatus::InProgress);
-        assert_eq!(driver.starts.load(Ordering::SeqCst), 1);
     }
 }
 
 #[test]
-fn multi_workspace_switch_requires_explicit_workspace_and_policy_asks_without_default() {
-    // Policy: PreferDelegate with two ready agents and no default asks for a target
-    let mut agents = FakeExecutorProbe::default().executors;
-    for a in &mut agents {
-        a.enabled = true;
+fn p14a_mcp_hides_delegation_tools_preserves_delegate_only_and_keeps_direct_handoff() {
+    let (_dir, ctx, ws_id) = workspace_only_context();
+
+    // 1. tools/list hides delegation tools and keeps direct + task status/cancel + handoff
+    {
+        let db = ctx.db.lock().unwrap();
+        let client = db.require_remote_client("rc_reg").unwrap();
+        let names: Vec<String> = cloudlink_core::remote::tools::list_tools_for_client(&db, &client)
+            .into_iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        for paused_tool in [
+            "task_delegate",
+            "task_switch",
+            "execution_options",
+            "execution_remember_preference",
+        ] {
+            assert!(!names.contains(&paused_tool.to_string()), "unexpected {paused_tool} in {names:?}");
+        }
+        for kept in ["task_status", "task_cancel", "handoff_load", "handoff_save", "ws_read_file"] {
+            assert!(names.contains(&kept.to_string()), "missing {kept} in {names:?}");
+        }
     }
-    let decision = resolve_execution(
-        &GlobalExecutionConfig {
-            allow_remote_delegation: true,
-            default_preference: ExecutionPreference::PreferDelegate,
-            ..Default::default()
-        },
-        None,
-        None,
-        &agents,
-        &Default::default(),
-    );
-    assert_eq!(decision.kind, ExecutionResolutionKind::NeedsChoice);
 
-    // Multi-workspace project rejects implicit switch, accepts explicit workspace_id
-    let (dir, ctx, _) = workspace_only_context();
-    let second_dir = dir.path().join("SecondWorkspace");
-    std::fs::create_dir_all(&second_dir).unwrap();
-    let db = ctx.db.lock().unwrap();
-    let mut prj = db.require_project("prj_local").unwrap();
-    let extra = projects::build_workspaces(
-        &[ProjectWorkspaceInput {
-            id: None,
-            env_id: EnvId::windows(),
-            path: second_dir.to_string_lossy().into_owned(),
-            label: Some("worker/".into()),
-        }],
-        &[],
-        &[EnvContext::windows(&ctx.paths)],
+    // 2. Legacy calls to paused MCP tools return explicit delegation_paused
+    for tool in ["task_delegate", "task_switch", "execution_options", "execution_remember_preference"] {
+        let resp = dispatch_tool_call(&ctx, "rc_reg", tool, &json!({}), true, NOW);
+        assert_eq!(resp["isError"], true);
+        assert_eq!(resp["structuredContent"]["error"], "delegation_paused", "{tool}: {resp:?}");
+        assert_eq!(resp["structuredContent"]["paused"], true);
+    }
+
+    // 3. Direct project keeps working & handoff can be loaded across Agents
+    let saved = dispatch_tool_call(
+        &ctx,
+        "rc_reg",
+        "handoff_save",
+        &json!({
+            "projectId": "prj_local",
+            "title": "Direct investigation",
+            "verifiedResults": ["Checked hello.txt directly"],
+            "nextSteps": ["Continue from another Agent"]
+        }),
         true,
-        NOW_ISO,
-    )
-    .unwrap();
-    let second_ws_id = extra[0].id.clone();
-    let second_ws_path = extra[0].path.clone();
-    prj.workspaces.extend(extra);
-    db.upsert_project(&prj).unwrap();
-
-    let executor = db.list_executors().unwrap().remove(0);
-    let input: TaskInput = serde_json::from_value(json!({
-        "projectId": "prj_local",
-        "title": "Switch multi-workspace task",
-        "channel": "desktop"
-    }))
-    .unwrap();
-    let (task, _) = tasks::save_task(&ctx.paths, &db, input, &VisibilityScope::desktop(), NOW).unwrap();
-    let driver = Arc::new(ControlledDriver::default());
-    let mgr = DelegationManager::new(driver.clone());
-
-    // Without workspace_id -> rejected without launching
-    assert!(
-        mgr.switch_task_executor(
-            &ctx.paths,
-            &db,
-            SwitchTaskExecutorRequest {
-                task_id: task.id.clone(),
-                expected_revision: Some(task.revision),
-                mode: ExecutionModeChoice::Delegate,
-                executor_id: Some(executor.id.clone()),
-                reason: None,
-                idempotency_key: None,
-            },
-            NOW + 1,
-        )
-        .is_err()
+        NOW + 1,
     );
-    assert_eq!(driver.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(saved["isError"], false, "{saved:?}");
+    let tid = saved["structuredContent"]["id"].as_str().unwrap().to_string();
+    let loaded = dispatch_tool_call(&ctx, "rc_reg", "handoff_load", &json!({"taskId": tid}), true, NOW + 2);
+    assert_eq!(loaded["isError"], false, "{loaded:?}");
+    assert_eq!(loaded["structuredContent"]["task"]["verifiedResults"][0], "Checked hello.txt directly");
 
-    // With explicit workspace_id -> launches with exact workspace path
-    let switched = mgr
-        .switch_task_executor_in_workspace(
-            &ctx.paths,
-            &db,
-            SwitchTaskExecutorRequest {
-                task_id: task.id,
-                expected_revision: Some(task.revision),
-                mode: ExecutionModeChoice::Delegate,
-                executor_id: Some(executor.id),
-                reason: None,
-                idempotency_key: None,
-            },
-            Some(second_ws_id.clone()),
-            NOW + 2,
-        )
-        .unwrap();
-    assert_eq!(switched.workspace_id.as_deref(), Some(second_ws_id.as_str()));
-    assert_eq!(
-        driver.requests.lock().unwrap()[0].workspace_path.as_deref(),
-        Some(second_ws_path.as_str())
+    // 4. Setting delegate_only on project still hides and blocks ws_* (never widens on P14a)
+    {
+        let db = ctx.db.lock().unwrap();
+        let mut prj = db.require_project("prj_local").unwrap();
+        prj.remote_access.delegate_only = true;
+        db.upsert_project(&prj).unwrap();
+        let client = db.require_remote_client("rc_reg").unwrap();
+        let names: Vec<String> = cloudlink_core::remote::tools::list_tools_for_client(&db, &client)
+            .into_iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        assert!(!names.contains(&"ws_read_file".to_string()));
+    }
+    let blocked = dispatch_tool_call(
+        &ctx,
+        "rc_reg",
+        "ws_read_file",
+        &json!({"projectId": "prj_local", "workspaceId": ws_id, "path": "hello.txt"}),
+        true,
+        NOW + 3,
     );
+    assert_eq!(blocked["isError"], true);
+    assert_eq!(blocked["structuredContent"]["error"], "delegate_only_blocked");
 }
 
 #[derive(Default)]

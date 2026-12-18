@@ -112,10 +112,11 @@ pub fn resolve_execution(
         || grant.is_some_and(|g| g.return_scope == RemoteReturnScope::SummaryOnly);
 
     let direct_allowed = ctx.direct_authorized && !delegate_only;
+    let paused = super::delegation_paused();
     let project_delegate_allowed = project.is_none_or(|p| p.remote_access.enabled && p.remote_access.allow_delegate);
     let grant_delegate_allowed = grant.is_none_or(|g| g.allow_delegate);
     let delegation_permitted =
-        global.allow_remote_delegation && project_delegate_allowed && grant_delegate_allowed;
+        !paused && global.allow_remote_delegation && project_delegate_allowed && grant_delegate_allowed;
 
     let ready_executors: Vec<&Executor> = if delegation_permitted {
         executors
@@ -234,7 +235,11 @@ pub fn resolve_execution(
                             executor_id: None,
                             device_label: None,
                             recommended: true,
-                            reason: "Remote delegation is currently disabled.".into(),
+                            reason: if paused {
+                                "Coding Agent delegation is currently paused.".into()
+                            } else {
+                                "Remote delegation is currently disabled.".into()
+                            },
                         });
                     }
                     return ExecutionResolution {
@@ -247,10 +252,14 @@ pub fn resolve_execution(
                         read_only_phase: ctx.read_only_phase,
                         delegate_only,
                         summary_only,
-                        reason_id: Some("delegation-disabled".into()),
+                        reason_id: Some(if paused { "delegation-paused" } else { "delegation-disabled" }.into()),
                         text_prompt: build_text_prompt(
                             &options,
-                            "Delegation is not enabled for this environment or project.",
+                            if paused {
+                                "Coding Agent delegation is currently paused."
+                            } else {
+                                "Delegation is not enabled for this environment or project."
+                            },
                             false,
                         ),
                         options,
@@ -672,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_overrides_project_which_overrides_global_and_inherit_restores_global() {
+    fn paused_delegation_never_selects_delegate_and_preserves_delegate_only_guard() {
         let global = GlobalExecutionConfig {
             default_preference: ExecutionPreference::PreferDirect,
             default_device_id: None,
@@ -683,7 +692,7 @@ mod tests {
         let prj = project_with(Some(ExecutionPreference::PreferDelegate), false, false);
         let executors = vec![exec("ex_codex", true)];
 
-        // Explicit direct overrides project prefer-delegate
+        // Explicit direct works when project is not delegate-only
         let r1 = resolve_execution(
             &global,
             Some(&prj),
@@ -698,7 +707,7 @@ mod tests {
         assert_eq!(r1.kind, ExecutionResolutionKind::Direct);
         assert_eq!(r1.source, ExecutionPreferenceSource::Explicit);
 
-        // New task without explicit choice uses project prefer-delegate
+        // Stored project prefer-delegate never launches delegation while paused; falls back to direct if authorized
         let r2 = resolve_execution(
             &global,
             Some(&prj),
@@ -709,54 +718,28 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(r2.kind, ExecutionResolutionKind::Delegate);
-        assert_eq!(r2.source, ExecutionPreferenceSource::Project);
+        assert_eq!(r2.kind, ExecutionResolutionKind::Direct);
+        assert!(!r2.options.iter().any(|o| o.action == ExecutionOptionAction::Delegate));
 
-        // Restoring inherit uses global prefer-direct
-        let inherited = project_with(None, false, false);
+        // Explicit delegate request returns delegation-paused
         let r3 = resolve_execution(
-            &global,
-            Some(&inherited),
-            None,
-            &executors,
-            &ExecutionDecisionContext {
-                direct_authorized: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(r3.kind, ExecutionResolutionKind::Direct);
-        assert_eq!(r3.source, ExecutionPreferenceSource::Global);
-    }
-
-    #[test]
-    fn project_explicit_ask_as_needed_overrides_global_prefer_delegate() {
-        let global = GlobalExecutionConfig {
-            default_preference: ExecutionPreference::PreferDelegate,
-            default_device_id: None,
-            default_executor_id: Some("ex_codex".into()),
-            allow_remote_delegation: true,
-            revision: 1,
-        };
-        let prj = project_with(Some(ExecutionPreference::AskAsNeeded), false, false);
-        let executors = vec![exec("ex_codex", true)];
-        let res = resolve_execution(
             &global,
             Some(&prj),
             None,
             &executors,
             &ExecutionDecisionContext {
+                explicit_mode: Some(ExecutionModeChoice::Delegate),
                 direct_authorized: true,
                 ..Default::default()
             },
         );
-        assert_eq!(res.kind, ExecutionResolutionKind::NeedsChoice);
-        assert_eq!(res.options.len(), 2);
-        assert!(res.text_prompt.contains("Direct execution"));
-        assert!(res.text_prompt.contains("Codex"));
+        assert_eq!(r3.kind, ExecutionResolutionKind::Unavailable);
+        assert_eq!(r3.reason_id.as_deref(), Some("delegation-paused"));
+        assert!(!r3.options.iter().any(|o| o.action == ExecutionOptionAction::Delegate));
     }
 
     #[test]
-    fn plain_read_only_query_runs_directly_unless_explicitly_delegated() {
+    fn plain_read_only_query_runs_directly_and_explicit_delegate_is_paused() {
         let global = GlobalExecutionConfig {
             default_preference: ExecutionPreference::PreferDelegate,
             default_device_id: None,
@@ -790,11 +773,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(explicit_delegate_query.kind, ExecutionResolutionKind::Delegate);
+        assert_eq!(explicit_delegate_query.kind, ExecutionResolutionKind::Unavailable);
+        assert_eq!(explicit_delegate_query.reason_id.as_deref(), Some("delegation-paused"));
     }
 
     #[test]
-    fn delegate_only_blocks_direct_and_hides_direct_alternative_when_offline() {
+    fn delegate_only_still_blocks_direct_without_widening_permissions_while_paused() {
         let global = GlobalExecutionConfig {
             default_preference: ExecutionPreference::AskAsNeeded,
             default_device_id: None,
@@ -803,12 +787,29 @@ mod tests {
             revision: 1,
         };
         let prj = project_with(None, true, true);
-        let offline = vec![exec("ex_codex", false)];
-        let res = resolve_execution(
+        let online = vec![exec("ex_codex", true)];
+        let direct_try = resolve_execution(
             &global,
             Some(&prj),
             None,
-            &offline,
+            &online,
+            &ExecutionDecisionContext {
+                explicit_mode: Some(ExecutionModeChoice::Direct),
+                direct_authorized: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(direct_try.kind, ExecutionResolutionKind::Unavailable);
+        assert_eq!(direct_try.reason_id.as_deref(), Some("delegate-only-blocked"));
+        assert!(direct_try.delegate_only);
+        assert!(direct_try.summary_only);
+        assert!(direct_try.options.is_empty());
+
+        let delegate_try = resolve_execution(
+            &global,
+            Some(&prj),
+            None,
+            &online,
             &ExecutionDecisionContext {
                 explicit_mode: Some(ExecutionModeChoice::Delegate),
                 explicit_executor_id: Some("ex_codex".into()),
@@ -816,12 +817,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(res.kind, ExecutionResolutionKind::Unavailable);
-        assert_eq!(res.reason_id.as_deref(), Some("device-offline"));
-        assert!(res.summary_only);
-        assert!(res.delegate_only);
-        assert!(res.options.iter().any(|o| o.action == ExecutionOptionAction::WaitDevice));
-        // Direct option MUST be hidden when delegate_only is enabled
-        assert!(!res.options.iter().any(|o| o.action == ExecutionOptionAction::Direct));
+        assert_eq!(delegate_try.kind, ExecutionResolutionKind::Unavailable);
+        assert_eq!(delegate_try.reason_id.as_deref(), Some("delegation-paused"));
+        assert!(delegate_try.delegate_only);
+        assert!(!delegate_try.options.iter().any(|o| o.action == ExecutionOptionAction::Direct));
     }
 }

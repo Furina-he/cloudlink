@@ -10,7 +10,6 @@ use super::tests::Fixture;
 use crate::error::AppError;
 use crate::hub::server::{HubServerConfig, start_hub_server};
 use crate::model::asset::{Asset, AssetAgent, CliAsset, CliBinary, CliInfo, CliProvider, CliTag, Guardrails, Mode};
-use crate::model::delegation::{ExecutorUnavailableReason, SetExecutorEnabledRequest};
 use crate::model::delivery::AgentBrand;
 use crate::model::env::EnvId;
 use crate::model::hub::*;
@@ -314,109 +313,44 @@ fn p13b_p13c_offline_cloud_vault_isolation_and_remote_orca_executors() {
     assert_eq!(verified_cfg.status, CloudOfflineCredentialStatus::Verified);
     assert_eq!(verified_cfg.verified_identity.as_deref(), Some("cf-prod"));
 
-    // 2. P13b/P13c：登记远程 Codex 与远程实验性 Orca 执行端，验证独立核验与重检保留
+    // 2. P14a：远程与实验性执行端管理统一暂缓，明确返回 DelegationPaused
     let srv = f.seed_ready_server();
     let srv_id = srv.id().to_string();
 
-    let reg_codex = f
-        .backend
-        .register_remote_executor(RegisterRemoteExecutorRequest {
-            device_id: "dev_hk_build".into(),
-            device_label: "香港编译机".into(),
-            env_id: EnvId::parse("linux").unwrap(),
-            agent: AgentBrand::Codex,
-            label: "Codex · 香港编译机".into(),
-            endpoint_url: None,
-            ssh_asset_id: Some(srv_id.clone()),
-            binary_path: Some("/usr/local/bin/codex".into()),
-            experimental: false,
-        })
-        .unwrap();
-    let codex_ex = reg_codex
-        .executors
-        .iter()
-        .find(|e| e.device_id == "dev_hk_build" && e.agent == AgentBrand::Codex)
-        .expect("remote codex registered");
-    assert!(codex_ex.remote);
-    assert!(!codex_ex.available);
     assert_eq!(
         ipc_err_id(
             f.backend
-                .set_executor_enabled(SetExecutorEnabledRequest {
-                    executor_id: codex_ex.id.clone(),
-                    enabled: true,
+                .register_remote_executor(RegisterRemoteExecutorRequest {
+                    device_id: "dev_hk_build".into(),
+                    device_label: "香港编译机".into(),
+                    env_id: EnvId::parse("linux").unwrap(),
+                    agent: AgentBrand::Codex,
+                    label: "Codex · 香港编译机".into(),
+                    endpoint_url: None,
+                    ssh_asset_id: Some(srv_id.clone()),
+                    binary_path: Some("/usr/local/bin/codex".into()),
+                    experimental: false,
                 })
                 .unwrap_err()
         ),
-        IpcErrorId::ExecutorUnavailable
+        IpcErrorId::DelegationPaused
     );
-
-    let after_verify = f
-        .backend
-        .verify_remote_executor(VerifyRemoteExecutorRequest {
-            executor_id: codex_ex.id.clone(),
-        })
-        .unwrap();
-    let verified_codex = after_verify.executors.iter().find(|e| e.id == codex_ex.id).unwrap();
-    assert!(verified_codex.online);
-    assert!(!verified_codex.available);
-    assert!(!verified_codex.capabilities.can_start);
     assert_eq!(
         ipc_err_id(
             f.backend
-                .set_executor_enabled(SetExecutorEnabledRequest {
-                    executor_id: codex_ex.id.clone(),
-                    enabled: true,
+                .verify_remote_executor(VerifyRemoteExecutorRequest {
+                    executor_id: "ex_remote_1".into(),
                 })
                 .unwrap_err()
         ),
-        IpcErrorId::ExecutorUnavailable
+        IpcErrorId::DelegationPaused
     );
-
-    // 重新检测本机执行端不得清空已登记的远程执行端
-    let after_redetect = f.backend.detect_executors().unwrap();
-    assert!(
-        after_redetect
-            .executors
-            .iter()
-            .any(|e| e.id == codex_ex.id && !e.enabled),
-        "local redetection must preserve registered remote executors without enabling them"
-    );
-
-    // 远程 Orca（实验性）：核验后未暴露完整调度标志，必须保持 ExperimentalUnverified
-    let reg_orca = f
-        .backend
-        .register_remote_executor(RegisterRemoteExecutorRequest {
-            device_id: "dev_hk_build".into(),
-            device_label: "香港编译机".into(),
-            env_id: EnvId::parse("linux").unwrap(),
-            agent: AgentBrand::Orca,
-            label: "Orca · 香港编译机".into(),
-            endpoint_url: None,
-            ssh_asset_id: Some(srv_id),
-            binary_path: Some("/usr/local/bin/orca".into()),
-            experimental: true,
-        })
-        .unwrap();
-    let orca_ex = reg_orca
-        .executors
-        .iter()
-        .find(|e| e.agent == AgentBrand::Orca && e.remote)
-        .unwrap();
-    let after_orca_verify = f
-        .backend
-        .verify_remote_executor(VerifyRemoteExecutorRequest {
-            executor_id: orca_ex.id.clone(),
-        })
-        .unwrap();
-    let orca_checked = after_orca_verify.executors.iter().find(|e| e.id == orca_ex.id).unwrap();
-    assert!(!orca_checked.available);
     assert_eq!(
-        orca_checked.unavailable_reason,
-        Some(ExecutorUnavailableReason::ExperimentalUnverified)
+        ipc_err_id(f.backend.remove_remote_executor("ex_remote_1").unwrap_err()),
+        IpcErrorId::DelegationPaused
     );
-
-    // 移除远程执行端
-    let after_rm = f.backend.remove_remote_executor(&orca_ex.id).unwrap();
-    assert!(!after_rm.executors.iter().any(|e| e.id == orca_ex.id));
+    assert_eq!(
+        ipc_err_id(f.backend.detect_executors().unwrap_err()),
+        IpcErrorId::DelegationPaused
+    );
 }

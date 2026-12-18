@@ -171,6 +171,9 @@ impl Backend {
     }
 
     pub fn detect_executors(&self) -> Result<ExecutionOverview> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let _edit = self.edit()?;
         let envs = self.contexts(false)?;
         let (device_id, device_label) = local_device_identity(self.paths.isolated);
@@ -200,6 +203,9 @@ impl Backend {
     }
 
     pub fn update_execution_config(&self, req: UpdateExecutionConfigRequest) -> Result<ExecutionOverview> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let _edit = self.edit()?;
         let mut config = self.database()?.get_execution_config()?;
         if let Some(expected) = req.expected_revision
@@ -238,6 +244,9 @@ impl Backend {
     }
 
     pub fn set_executor_enabled(&self, req: SetExecutorEnabledRequest) -> Result<Executor> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let _edit = self.edit()?;
         let mut ex = self
             .database()?
@@ -318,6 +327,9 @@ impl Backend {
     }
 
     pub fn update_project_execution_pref(&self, req: UpdateProjectExecutionPrefRequest) -> Result<Project> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         if !req.explicit_user_intent {
             return Err(AppError::ipc(IpcErrorId::PreferenceIntentRequired));
         }
@@ -350,6 +362,9 @@ impl Backend {
     }
 
     pub fn delegate_task(self: &Arc<Self>, req: DelegateTaskRequest) -> Result<Task> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let _edit = self.edit()?;
         let now_secs = crate::time::now_secs();
         let task = {
@@ -380,6 +395,9 @@ impl Backend {
         req: SwitchTaskExecutorRequest,
         workspace_id: Option<String>,
     ) -> Result<Task> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let _edit = self.edit()?;
         let now_secs = crate::time::now_secs();
         let task = {
@@ -428,6 +446,9 @@ impl Backend {
 
     /// P13b/c：按设备独立登记远程执行端（初始必为未核验、不可用，绝不因 Hub 在线直接视为可用）
     pub fn register_remote_executor(&self, req: RegisterRemoteExecutorRequest) -> Result<ExecutionOverview> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         if req.device_id.trim().is_empty()
             || req.device_label.trim().is_empty()
             || req.label.trim().is_empty()
@@ -464,6 +485,9 @@ impl Backend {
 
     /// P13b/c：独立核验已登记的远程执行端（诚实区分不可达、缺少能力、实验性未验证与通过）
     pub fn verify_remote_executor(&self, req: VerifyRemoteExecutorRequest) -> Result<ExecutionOverview> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let ex = self
             .database()?
             .get_executor(&req.executor_id)?
@@ -599,6 +623,9 @@ impl Backend {
     }
 
     pub fn remove_remote_executor(&self, executor_id: &str) -> Result<ExecutionOverview> {
+        if crate::delegation::delegation_paused() {
+            return Err(AppError::ipc(IpcErrorId::DelegationPaused));
+        }
         let _edit = self.edit()?;
         let mut all = self.database()?.list_executors()?;
         let Some(pos) = all.iter().position(|e| e.id == executor_id) else {

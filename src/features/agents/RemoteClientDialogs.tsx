@@ -65,7 +65,7 @@ export function NewRemoteClientDialog({ onClose }: { onClose: () => void }) {
             {copy.remote.newClientDescription}
           </DialogDescription>
         </DialogHeader>
-        <ScrollArea className="min-h-0 flex-1">
+        <ScrollArea layout="flex" className="min-h-0 flex-1">
           <div className="flex flex-col gap-3.5 px-5 py-4">
             {!created ? (
               <>
@@ -283,7 +283,7 @@ export function RemoteClientGrantsDialog({ client, onClose }: { client: RemoteCl
             {copy.remote.grantsDescription}
           </DialogDescription>
         </DialogHeader>
-        <ScrollArea className="min-h-0 flex-1">
+        <ScrollArea layout="flex" className="min-h-0 flex-1">
           <div className="flex flex-col gap-4 px-5 py-4">
             <ListGroup id="client-asset-grants" title={copy.remote.grantsAssetsGroup} count={assets.length}>
               {assets.length === 0 ? (
@@ -369,6 +369,9 @@ export function RemoteClientGrantsDialog({ client, onClose }: { client: RemoteCl
               <ListGroup id="client-project-grants" title={copy.remote.grantsProjectsGroup} count={projects.length}>
                 {projects.map((project) => {
                   const g = projectMap[project.id] ?? emptyProjectGrant(project.id)
+                  const hadDelegateOnly = client.projectGrants.some(
+                    (prev) => prev.projectId === project.id && prev.delegateOnly
+                  )
                   const directLocked = g.delegateOnly || project.remoteAccess.delegateOnly
                   return (
                     <div key={project.id} className="flex flex-col gap-2 px-3.5 py-3">
@@ -442,20 +445,15 @@ export function RemoteClientGrantsDialog({ client, onClose }: { client: RemoteCl
                             {copy.remote.grantsPermWsExec}
                           </span>
                         </label>
-                        <label className="flex items-center gap-1.5">
-                          <Checkbox
-                            checked={g.allowDelegate}
-                            onCheckedChange={(on) => patchProject(project.id, { allowDelegate: Boolean(on) })}
-                          />
-                          <span>{copy.remote.grantsPermDelegate}</span>
-                        </label>
-                        <label className="flex items-center gap-1.5">
-                          <Checkbox
-                            checked={g.delegateOnly}
-                            onCheckedChange={(on) => patchProject(project.id, { delegateOnly: Boolean(on) })}
-                          />
-                          <span>{copy.remote.grantsPermDelegateOnly}</span>
-                        </label>
+                        {(hadDelegateOnly || g.delegateOnly) && (
+                          <label className="flex items-center gap-1.5 text-warning">
+                            <Checkbox
+                              checked={g.delegateOnly}
+                              onCheckedChange={(on) => patchProject(project.id, { delegateOnly: Boolean(on) })}
+                            />
+                            <span>{copy.remote.grantsPermDelegateOnly}</span>
+                          </label>
+                        )}
                       </div>
                     </div>
                   )

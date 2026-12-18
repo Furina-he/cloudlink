@@ -619,6 +619,25 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     assert_eq!(hk_prev.status, OfflineCapabilityStatus::AvailableOffline);
     assert_eq!(sg_prev.status, OfflineCapabilityStatus::RequiresDesktop);
     assert_eq!(ws_prev.status, OfflineCapabilityStatus::RequiresDesktop);
+    assert!(
+        !previews.iter().any(|p| p.kind == OfflineResourceKind::Executor),
+        "P14a must not advertise executors in Hub offline preview"
+    );
+
+    // P14a: Hub 在线时调用旧委派工具也直接返回 delegation_paused
+    let (_, del_online) = mcp_call(
+        &http,
+        &hub_url,
+        &bearer_token,
+        "task_delegate",
+        json!({ "title": "Blocked online", "executorId": "ex_1" }),
+    )
+    .await;
+    assert_eq!(del_online["result"]["isError"], json!(true));
+    assert_eq!(
+        del_online["result"]["structuredContent"]["error"],
+        json!("delegation_paused")
+    );
 
     // 7. 模拟电脑关机（停止桌面 WS 反向挂载连接）
     link.stop();
@@ -648,6 +667,17 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     .await;
     assert_eq!(ws_offline["result"]["isError"], json!(true));
     assert_eq!(ws_offline["result"]["structuredContent"]["error"], json!("desktop_offline"));
+
+    // P14a: Hub 关机后调用旧委派与改派工具同样明确返回 delegation_paused，而非 desktop_offline
+    for paused_tool in ["task_delegate", "task_switch", "execution_options"] {
+        let (_, resp) = mcp_call(&http, &hub_url, &bearer_token, paused_tool, json!({})).await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"],
+            json!("delegation_paused"),
+            "{paused_tool}: {resp}"
+        );
+    }
 
     //    (c) 开启离机 SSH 的 ast_hk 直接通过 Hub 专属公钥执行成功！
     let (_, hk_offline) = mcp_call(

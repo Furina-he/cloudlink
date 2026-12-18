@@ -33,7 +33,6 @@ import { compileLabel, useAgentOptions } from "./agentKeys"
 import { allowExamples, groupAllowlist } from "./guardGroups"
 import { RemoteAccessSection } from "./RemoteAccessSection"
 import { ConventionsBlock, HealthCheckRow, RelationsBlock } from "./SkillContentSection"
-import { TaskExecutionSection } from "./TaskExecutionSection"
 
 const EMPTY_CONFIG: SkillConfigValues = { relationNotes: [], hiddenRelations: [], conventions: [] }
 
@@ -309,7 +308,6 @@ export function AgentsView({ focusTitle }: { focusTitle: boolean }) {
                 <CompileLine />
                 <AgentList />
                 <RemoteAccessSection />
-                <TaskExecutionSection />
                 <ContentRows control={form.control} />
                 <EnvironmentsGroup />
               </>

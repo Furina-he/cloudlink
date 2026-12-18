@@ -906,29 +906,31 @@ pub fn compute_offline_previews(
         }
     }
 
-    // 3. 执行端：远程已验证执行端可离机使用；本机执行端依赖电脑在线
-    for ex in &executors {
-        let (status, reason_id) = if ex.remote {
-            if !hub_paired {
-                (OfflineCapabilityStatus::Unavailable, OfflineReasonId::HubDisconnected)
-            } else if ex.ready_for_delegation() {
-                (OfflineCapabilityStatus::AvailableOffline, OfflineReasonId::RemoteExecutorReady)
+    // 3. 执行端：P14a 暂缓委派期间不对外宣称执行端离机或在线委派能力
+    if !crate::delegation::delegation_paused() {
+        for ex in &executors {
+            let (status, reason_id) = if ex.remote {
+                if !hub_paired {
+                    (OfflineCapabilityStatus::Unavailable, OfflineReasonId::HubDisconnected)
+                } else if ex.ready_for_delegation() {
+                    (OfflineCapabilityStatus::AvailableOffline, OfflineReasonId::RemoteExecutorReady)
+                } else {
+                    (OfflineCapabilityStatus::Unavailable, OfflineReasonId::ExecutorUnverified)
+                }
             } else {
-                (OfflineCapabilityStatus::Unavailable, OfflineReasonId::ExecutorUnverified)
-            }
-        } else {
-            (OfflineCapabilityStatus::RequiresDesktop, OfflineReasonId::DesktopExecutorOnly)
-        };
-        out.push(OfflineResourcePreview {
-            kind: OfflineResourceKind::Executor,
-            id: ex.id.clone(),
-            name: ex.label.clone(),
-            project_name: None,
-            status,
-            reason_id,
-            verified_at: ex.verified_at.clone(),
-            detail: Some(ex.device_label.clone()),
-        });
+                (OfflineCapabilityStatus::RequiresDesktop, OfflineReasonId::DesktopExecutorOnly)
+            };
+            out.push(OfflineResourcePreview {
+                kind: OfflineResourceKind::Executor,
+                id: ex.id.clone(),
+                name: ex.label.clone(),
+                project_name: None,
+                status,
+                reason_id,
+                verified_at: ex.verified_at.clone(),
+                detail: Some(ex.device_label.clone()),
+            });
+        }
     }
 
     // 若存在未同步到 Hub 的撤销记录，对原本可用项标注同步待确认提示（不扩大可用性）

@@ -235,6 +235,7 @@ fn tool_def(name: &str, description: &str, schema: Value, read_only: bool, destr
 pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
     let projects = db.list_projects().unwrap_or_default();
     let exec_cfg = db.get_execution_config().unwrap_or_default();
+    let paused = crate::delegation::delegation_paused();
     let mut tools = Vec::new();
 
     // P12a 发现与上下文
@@ -261,7 +262,7 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
     ));
     tools.push(tool_def(
         "project_list",
-        "List authorized projects, confirmed links and effective execution preferences.",
+        "List authorized projects and confirmed links.",
         json!({"type": "object", "properties": {}}),
         true,
         false,
@@ -513,68 +514,70 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
         ));
     }
 
-    // P12c 执行方式选择与委派工具
-    tools.push(tool_def(
-        "execution_options",
-        "Evaluate direct vs delegated execution options based on current permissions, project preference, global preference and explicit user choice.",
-        json!({
-            "type": "object",
-            "properties": {
-                "projectId": {"type": "string"},
-                "explicitMode": {"type": "string", "enum": ["direct", "delegate"]},
-                "explicitExecutorId": {"type": "string"},
-                "explicitDeviceId": {"type": "string"},
-                "isPlainReadOnlyQuery": {"type": "boolean"},
-                "readOnlyPhase": {"type": "boolean"}
-            }
-        }),
-        true,
-        false,
-    ));
-    tools.push(tool_def(
-        "execution_remember_preference",
-        "Save an explicit project execution preference when the user explicitly opted to remember it for this project.",
-        json!({
-            "type": "object",
-            "properties": {
-                "projectId": {"type": "string"},
-                "expectedRevision": {"type": "integer"},
-                "mode": {"type": ["string", "null"], "enum": ["ask-as-needed", "prefer-direct", "prefer-delegate", null]},
-                "defaultDeviceId": {"type": ["string", "null"]},
-                "defaultExecutorId": {"type": ["string", "null"]},
-                "explicitUserIntent": {"type": "boolean"}
-            },
-            "required": ["projectId", "explicitUserIntent"]
-        }),
-        false,
-        false,
-    ));
-
-    let client_can_delegate = exec_cfg.allow_remote_delegation
-        && client.project_grants.iter().any(|g| g.allow_delegate);
-    if client_can_delegate {
+    // P12c 执行方式选择与委派工具（P14a 暂缓收起发起、改派与偏好入口，保留任务查询与取消）
+    if !paused {
         tools.push(tool_def(
-            "task_delegate",
-            "Delegate a task to a verified and enabled Coding Agent executor with idempotency and scope checks.",
+            "execution_options",
+            "Evaluate direct vs delegated execution options based on current permissions, project preference, global preference and explicit user choice.",
             json!({
                 "type": "object",
                 "properties": {
-                    "taskId": {"type": "string"},
-                    "idempotencyKey": {"type": "string"},
                     "projectId": {"type": "string"},
-                    "title": {"type": "string"},
-                    "goal": {"type": "string"},
-                    "assetIds": {"type": "array", "items": {"type": "string"}},
-                    "workspaceId": {"type": "string"},
-                    "executorId": {"type": "string"},
-                    "readOnlyPhase": {"type": "boolean"},
-                    "waitForDevice": {"type": "boolean"}
+                    "explicitMode": {"type": "string", "enum": ["direct", "delegate"]},
+                    "explicitExecutorId": {"type": "string"},
+                    "explicitDeviceId": {"type": "string"},
+                    "isPlainReadOnlyQuery": {"type": "boolean"},
+                    "readOnlyPhase": {"type": "boolean"}
+                }
+            }),
+            true,
+            false,
+        ));
+        tools.push(tool_def(
+            "execution_remember_preference",
+            "Save an explicit project execution preference when the user explicitly opted to remember it for this project.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "projectId": {"type": "string"},
+                    "expectedRevision": {"type": "integer"},
+                    "mode": {"type": ["string", "null"], "enum": ["ask-as-needed", "prefer-direct", "prefer-delegate", null]},
+                    "defaultDeviceId": {"type": ["string", "null"]},
+                    "defaultExecutorId": {"type": ["string", "null"]},
+                    "explicitUserIntent": {"type": "boolean"}
                 },
-                "required": ["title", "executorId"]
+                "required": ["projectId", "explicitUserIntent"]
             }),
             false,
             false,
         ));
+
+        let client_can_delegate = exec_cfg.allow_remote_delegation
+            && client.project_grants.iter().any(|g| g.allow_delegate);
+        if client_can_delegate {
+            tools.push(tool_def(
+                "task_delegate",
+                "Delegate a task to a verified and enabled Coding Agent executor with idempotency and scope checks.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "taskId": {"type": "string"},
+                        "idempotencyKey": {"type": "string"},
+                        "projectId": {"type": "string"},
+                        "title": {"type": "string"},
+                        "goal": {"type": "string"},
+                        "assetIds": {"type": "array", "items": {"type": "string"}},
+                        "workspaceId": {"type": "string"},
+                        "executorId": {"type": "string"},
+                        "readOnlyPhase": {"type": "boolean"},
+                        "waitForDevice": {"type": "boolean"}
+                    },
+                    "required": ["title", "executorId"]
+                }),
+                false,
+                false,
+            ));
+        }
     }
     tools.push(tool_def(
         "task_status",
@@ -583,25 +586,27 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
         true,
         false,
     ));
-    tools.push(tool_def(
-        "task_switch",
-        "Switch a task between direct and delegated execution (or another verified executor) preserving the same taskId.",
-        json!({
-            "type": "object",
-            "properties": {
-                "taskId": {"type": "string"},
-                "expectedRevision": {"type": "integer"},
-                "mode": {"type": "string", "enum": ["direct", "delegate"]},
-                "executorId": {"type": "string"},
-                "workspaceId": {"type": "string"},
-                "reason": {"type": "string"},
-                "idempotencyKey": {"type": "string"}
-            },
-            "required": ["taskId", "mode"]
-        }),
-        false,
-        false,
-    ));
+    if !paused {
+        tools.push(tool_def(
+            "task_switch",
+            "Switch a task between direct and delegated execution (or another verified executor) preserving the same taskId.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "taskId": {"type": "string"},
+                    "expectedRevision": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["direct", "delegate"]},
+                    "executorId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "idempotencyKey": {"type": "string"}
+                },
+                "required": ["taskId", "mode"]
+            }),
+            false,
+            false,
+        ));
+    }
     tools.push(tool_def(
         "task_cancel",
         "Cancel an active delegated task and verify executor stop while preserving produced diffs.",
@@ -747,20 +752,25 @@ fn sanitize_project_view(
             })
         })
         .collect();
-    json!({
+    let paused = crate::delegation::delegation_paused();
+    let mut view = json!({
         "id": project.id,
         "name": project.name,
         "summary": project.summary,
         "revision": project.revision,
         "links": links,
         "workspaces": workspaces,
-        "executionPref": project.execution_pref,
         "remoteAccess": {
             "delegateOnly": project.remote_access.delegate_only || grant.delegate_only,
             "summaryOnly": project.remote_access.summary_only || grant.return_scope == RemoteReturnScope::SummaryOnly,
-            "allowDelegate": project.remote_access.allow_delegate && grant.allow_delegate
+            "allowDelegate": !paused && project.remote_access.allow_delegate && grant.allow_delegate,
+            "delegationPaused": paused
         }
-    })
+    });
+    if !paused {
+        view["executionPref"] = serde_json::to_value(&project.execution_pref).unwrap_or(Value::Null);
+    }
+    view
 }
 
 fn asset_policy_json(asset: &Asset, env_id: &str) -> Value {
@@ -813,6 +823,20 @@ pub fn dispatch_tool_call(
     };
     if client.revoked {
         return err_result("remote_unauthorized", "Client connection has been revoked", None);
+    }
+
+    // P14a：委派、改派与执行偏好旧调用在桌面与 Hub 上一律立即返回暂缓状态
+    if crate::delegation::delegation_paused()
+        && matches!(
+            name,
+            "task_delegate" | "task_switch" | "execution_options" | "execution_remember_preference"
+        )
+    {
+        return err_result(
+            "delegation_paused",
+            "Coding Agent delegation and execution preference controls are currently paused. Use direct tools and task handoffs instead.",
+            Some(json!({ "paused": true, "reasonId": "delegation-paused" })),
+        );
     }
 
     // Desktop owns process handles. Never run an offline fallback or wait on the

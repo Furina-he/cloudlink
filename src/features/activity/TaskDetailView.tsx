@@ -46,7 +46,6 @@ import { useMemoryStore } from "@/stores/memory"
 import { useProjectStore } from "@/stores/projects"
 import { isTaskEnded, useTaskStore } from "@/stores/tasks"
 import { useUIStore } from "@/stores/ui"
-import { TaskDelegateDialog } from "./TaskDelegateDialog"
 import { TaskHandoffDialog } from "./TaskHandoffDialog"
 import { TaskVerificationDialog } from "./TaskVerificationDialog"
 import { taskStatusTone } from "./TasksSection"
@@ -91,7 +90,6 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const [loadedTaskId, setLoadedTaskId] = useState<string | null>(detail ? taskId : null)
   const loading = !detail && loadedTaskId !== taskId
   const [busy, setBusy] = useState(false)
-  const [delegateOpen, setDelegateOpen] = useState(false)
   const [handoffOpen, setHandoffOpen] = useState(false)
   const [verifyOpen, setVerifyOpen] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
@@ -157,7 +155,9 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const needsVerify = !ended && (task.resultUnknown || task.status === "needs-verification")
   const run = task.runs.at(-1)
   const unsettled = run?.channel === "delegated" && !run.finishedAt && !isTaskEnded(run.status)
-  const active = unsettled && run.status !== "needs-verification"
+  const active = unsettled && (run.status === "in-progress" || run.status === "cancelling")
+  const delegatedQueuePaused =
+    !ended && task.executionMode === "delegate" && (task.status === "pending" || task.status === "waiting-device")
   const initiatorLabel = task.initiator ? invocationName(task.initiator) : copy.tasks.fieldExecutorUnassigned
   const executorLabel = task.currentExecutor ? invocationName(task.currentExecutor) : initiatorLabel
   const latestHandoff = detail?.handoffRevisions[0]
@@ -241,9 +241,6 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
               {!ended && (
                 <>
-                  <Button variant="outline" size="sm" disabled={busy} onClick={() => setDelegateOpen(true)}>
-                    {copy.tasks.actionDelegate}
-                  </Button>
                   <Button variant="outline" size="sm" disabled={busy || active} onClick={() => setHandoffOpen(true)}>
                     <RefreshCwIcon data-icon="inline-start" />
                     {copy.tasks.actionHandoff}
@@ -322,6 +319,23 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
         </header>
 
         {syncPending && <p role="status" className="text-xs text-muted-foreground">{copy.memory.syncPending}</p>}
+
+        {delegatedQueuePaused && (
+          <section
+            aria-label={copy.tasks.delegatedQueuePausedTitle}
+            className="overflow-hidden rounded-list border border-line bg-card"
+          >
+            <PrefRow
+              warn
+              label={copy.tasks.delegatedQueuePausedTitle}
+              hint={copy.tasks.delegatedQueuePausedHint}
+            >
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmCancel(true)}>
+                {copy.tasks.actionCancel}
+              </Button>
+            </PrefRow>
+          </section>
+        )}
 
         {needsVerify && (
           <section
@@ -519,7 +533,6 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
         )}
       </DetailPage>
 
-      {delegateOpen && <TaskDelegateDialog task={task} onClose={() => setDelegateOpen(false)} />}
       {handoffOpen && <TaskHandoffDialog task={task} onClose={() => setHandoffOpen(false)} />}
       {verifyOpen && <TaskVerificationDialog task={task} onClose={() => setVerifyOpen(false)} />}
 

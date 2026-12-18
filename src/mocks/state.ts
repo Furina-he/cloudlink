@@ -909,6 +909,19 @@ if (scenario === "p12" || scenario === "p13") {
       defaultExecutorId: "exec_win_codex",
     }
   }
+  const api = db.projects.find((p) => p.id === "prj_api")
+  if (api) {
+    api.remoteAccess = {
+      enabled: true,
+      allowMetadata: true,
+      allowWsRead: false,
+      allowWsEdit: false,
+      allowWsExec: false,
+      allowDelegate: true,
+      delegateOnly: true,
+      summaryOnly: false,
+    }
+  }
   const task = db.tasks.find((t) => t.id === "tsk_download_fix")
   if (task) {
     task.executionMode = "delegate"

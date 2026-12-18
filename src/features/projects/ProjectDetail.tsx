@@ -51,7 +51,6 @@ import { useTaskStore } from "@/stores/tasks"
 import { useUIStore } from "@/stores/ui"
 import { evidenceText, PROJECT_LINK_ROLES } from "./linkHelpers"
 import { ProjectEditorDialog } from "./ProjectEditorDialog"
-import { ProjectExecutionSection } from "./ProjectExecutionSection"
 import { ProjectName } from "./ProjectName"
 import { ProjectRemoteSection } from "./ProjectRemoteSection"
 
@@ -489,8 +488,6 @@ export function ProjectDetail({ project }: { project: Project }) {
             <p className="px-3.5 py-3 text-xs text-muted-foreground">{copy.projects.emptyDeploy}</p>
           )}
         </ListGroup>
-
-        <ProjectExecutionSection project={project} />
 
         <ProjectRemoteSection project={project} />
 

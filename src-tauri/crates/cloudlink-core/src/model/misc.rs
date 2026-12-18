@@ -329,6 +329,7 @@ pub enum IpcErrorId {
     RemoteScopeConfirmationRequired,
     ExecutorUnavailable,
     DelegationDisabled,
+    DelegationPaused,
     WorkspaceConflict,
     WorkspacePathBlocked,
     PreferenceIntentRequired,

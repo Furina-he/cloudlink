@@ -17,12 +17,13 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     // 默认关闭时，资源行不显示独立远程 MCP 按钮
     await expect(page.locator("[data-remote-asset]")).toHaveCount(0)
 
-    // 进入 Agent 页：远程接入默认关闭，任务执行默认按需选择、远程委派关闭
+    // 进入 Agent 页：远程接入默认关闭，任务执行委派入口在 P14a 暂缓隐藏
     await page.keyboard.press("Control+2")
     await expect(page.locator("#agents-remote")).toBeVisible()
     const enableRemote = page.getByRole("switch", { name: "开启远程接入（MCP）" })
     await expect(enableRemote).toHaveAttribute("aria-checked", "false")
-    await expect(page.getByRole("switch", { name: "允许远程委派任务" })).toHaveAttribute("aria-checked", "false")
+    await expect(page.locator("#agents-execution")).toHaveCount(0)
+    await expect(page.getByRole("switch", { name: "允许远程委派任务" })).toHaveCount(0)
     await p12Shot(page, "p12-agents-default-off-light-top-1000")
 
     // 开启远程接入
@@ -87,7 +88,7 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     expect(errors).toEqual([])
   })
 
-  test("P12b–c：Agent 远程与执行端、项目执行偏好与仅委派约束、任务 Diff 与双向切换执行者（多主题多布局截图）", async ({
+  test("P12b + P14a：Agent 远程接入（隐藏委派入口）、旧项目仅委派限制保持生效与手动解除、既有任务详情与交接保留", async ({
     page,
   }) => {
     const errors = collectConsoleErrors(page)
@@ -97,66 +98,60 @@ test.describe("P12 远程接入、直接执行与任务委派", () => {
     await expect(page.locator('[data-remote-asset="ast_hk_edge"]')).toHaveAttribute("aria-pressed", "true")
     await p12Shot(page, "p12-servers-light-top-1000")
 
-    // Agent 页：展示远程接入已连接客户端 + 任务执行偏好 + 已验证/不可用执行端
+    // Agent 页：展示远程接入已连接客户端，隐藏任务执行委派区块
     await page.keyboard.press("Control+2")
     await expect(page.getByText("Claude 手机端", { exact: true })).toBeVisible()
     await expect(page.getByText("Orca 工作台", { exact: true })).toBeVisible()
     // 已完成真实握手的客户端试连应报告握手与通道正常
     await page.getByRole("button", { name: "试连" }).first().click()
     await expect(toastText(page, /Claude 手机端 已完成握手且通道正常/)).toBeVisible()
-    await expect(page.locator("#agents-execution")).toBeVisible()
-    await expect(page.getByRole("switch", { name: "启用执行端 Codex · Windows" })).toHaveAttribute("aria-checked", "true")
-    await expect(page.getByText("Codex · WSL Ubuntu-24.04", { exact: true })).toBeVisible()
-    await expect(page.getByRole("switch", { name: "启用执行端 Codex · WSL Ubuntu-24.04" })).toBeDisabled()
+    await expect(page.locator("#agents-execution")).toHaveCount(0)
     await page.locator("#agents-remote").scrollIntoViewIfNeeded()
     await p12Shot(page, "p12-agents-remote-light-top-1000")
-    await page.locator("#agents-execution").scrollIntoViewIfNeeded()
-    await p12Shot(page, "p12-agents-exec-light-top-1000")
 
-    // 切换全局默认执行方式
-    await page.getByRole("group", { name: "默认执行方式" }).getByText("优先直接执行", { exact: true }).click()
-    await expect(toastText(page, "已更新任务执行偏好")).toBeVisible()
+    // 客户端管理授权弹窗不再展示「允许委派」，未曾开启仅委派的项目也不展示「仅允许委派」
+    await page.getByRole("button", { name: "管理授权" }).first().click()
+    const clientGrantsDlg = page.getByRole("dialog", { name: /管理「Claude 手机端」的远程授权/ })
+    await expect(clientGrantsDlg).toBeVisible()
+    await expect(clientGrantsDlg.getByText("允许委派", { exact: true })).toHaveCount(0)
+    await expect(clientGrantsDlg.getByText("仅允许委派", { exact: true })).toHaveCount(0)
+    await clientGrantsDlg.getByRole("button", { name: "取消" }).click()
 
-    // 打开项目详情：验证项目执行偏好覆盖 / 恢复继承，以及项目远程访问仅委派与仅摘要
+    // 打开普通项目详情：无执行偏好区块，无委派/仅委派开关，直接访问与仅摘要保留
     await page.keyboard.press("Control+1")
     await page.getByRole("button", { name: /CloudLink 官网/ }).click()
-    await expect(page.locator("#project-execution")).toBeVisible()
+    await expect(page.locator("#project-execution")).toHaveCount(0)
     await expect(page.locator("#project-remote")).toBeVisible()
+    await expect(page.getByRole("switch", { name: "允许远程委派此项目任务" })).toHaveCount(0)
+    await expect(page.getByRole("switch", { name: "仅允许委派" })).toHaveCount(0)
+    await expect(page.getByRole("switch", { name: "允许远程直接读取源码" })).toBeEnabled()
     await page.locator("#project-remote").scrollIntoViewIfNeeded()
     await p12Shot(page, "p12-project-detail-light-top-1000")
 
-    // 开启「仅允许委派」后，直接读写源码与运行构建测试开关被自动关闭并禁用
-    const delegateOnlySwitch = page.getByRole("switch", { name: "仅允许委派" })
-    await delegateOnlySwitch.click()
-    await expect(toastText(page, "已更新项目远程访问设置")).toBeVisible()
+    // 打开旧版已开启「仅允许委派」的项目：直接读写仍被禁用，直到用户显式解除限制且不会自动打开直接读写
+    await page.locator("main").getByRole("button", { name: "资源" }).click()
+    await page.getByRole("button", { name: /主站 API/ }).click()
+    await expect(page.locator("#project-remote")).toBeVisible()
+    await expect(page.getByText("此项目保留着旧版「仅允许委派」限制", { exact: true })).toBeVisible()
     await expect(page.getByRole("switch", { name: "允许远程直接读取源码" })).toBeDisabled()
     await expect(page.getByRole("switch", { name: "允许远程直接编辑源码" })).toBeDisabled()
     await expect(page.getByRole("switch", { name: "允许远程运行构建与测试" })).toBeDisabled()
+    await page.getByRole("button", { name: "解除仅委派限制" }).click()
+    await expect(toastText(page, /已解除仅委派限制/)).toBeVisible()
+    await expect(page.getByRole("switch", { name: "允许远程直接读取源码" })).toBeEnabled()
+    await expect(page.getByRole("switch", { name: "允许远程直接读取源码" })).toHaveAttribute("aria-checked", "false")
 
-    // 关闭「仅允许委派」以便后续验证任务双向切换，并验证「恢复继承」
-    await delegateOnlySwitch.click()
-    await page.getByRole("button", { name: "恢复继承" }).click()
-    await expect(toastText(page, "已恢复跟随全局执行偏好")).toBeVisible()
-    await expect(page.getByText(/当前生效：跟随全局/)).toBeVisible()
-
-    // 进入动态页与任务详情：验证脱敏 Diff、PatchApplyState、委派/切换执行者弹窗
+    // 进入动态页与任务详情：既有任务记录、脱敏 Diff、交接与取消入口保留，不再提供「委派 / 切换执行者」
     await page.keyboard.press("Control+3")
     await expect(page.getByText("远程 MCP", { exact: false }).first()).toBeVisible()
     await page.getByRole("button", { name: /排查官网 Windows 安装包下载失败/ }).click()
     await expect(page.locator("#task-diffs")).toBeVisible()
     await expect(page.getByText("worker/index.js", { exact: true })).toBeVisible()
     await expect(page.getByText(/已应用到工作区/)).toBeVisible()
+    await expect(page.getByRole("button", { name: "委派 / 切换执行者" })).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "继续 / 交接" })).toBeVisible()
     await page.locator("#task-diffs").scrollIntoViewIfNeeded()
     await p12Shot(page, "p12-task-detail-light-top-1000")
-
-    // 委派 / 切换执行者（委派 -> 直接执行，保持同一 taskId）
-    await page.getByRole("button", { name: "委派 / 切换执行者" }).click()
-    const switchDlg = page.getByRole("dialog", { name: "委派或切换执行方式" })
-    await expect(switchDlg).toBeVisible()
-    await switchDlg.getByLabel("切换原因（可选）").fill("改为由当前发起端直接复核线上 302 跳转")
-    await switchDlg.getByRole("button", { name: "确认切换" }).click()
-    await expect(toastText(page, "已切换任务执行方式并记录交接快照")).toBeVisible()
-    await expect(page.getByText("直接执行", { exact: true })).toBeVisible()
 
     // 切换深色主题 + 侧栏导航 + 760x520 窄窗口验证布局无溢出与视觉一致性
     await page.keyboard.press("Control+4")
