@@ -2375,15 +2375,15 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 14,
                 "method": "tools/call",
-                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "args": ["systemctl", "reload", "nginx"] } }
+                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "args": ["systemctl reload nginx"] } }
             })),
         )
         .await;
         let paused_val: Value = serde_json::from_str(&paused_body).unwrap();
         assert_eq!(paused_val["result"]["isError"], json!(true));
-        assert_ne!(
+        assert_eq!(
             paused_val["result"]["structuredContent"]["error"],
-            json!("invalid_params"),
+            json!("confirmation_required"),
             "{paused_val}"
         );
 
@@ -2398,7 +2398,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 15,
                 "method": "tools/call",
-                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "args": ["systemctl", "reload", "nginx"] } }
+                "params": { "name": "infra_exec", "arguments": { "assetId": hk.id(), "args": ["systemctl reload nginx"] } }
             })),
         )
         .await;
