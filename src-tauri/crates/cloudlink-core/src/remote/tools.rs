@@ -799,6 +799,20 @@ pub fn dispatch_tool_call(
         return err_result("remote_unauthorized", "Client connection has been revoked", None);
     }
 
+    // Desktop owns process handles. Never run an offline fallback or wait on the
+    // bridge while holding the database needed by sync and revocation.
+    if let Some(bridge) = &ctx.desktop_bridge
+        && matches!(name, "task_delegate" | "task_cancel" | "task_switch" | "task_status")
+    {
+        if bridge.is_desktop_online() {
+            drop(db_guard);
+            return bridge.forward_tool_call(&client.id, supports_elicitation, name, args)
+                .unwrap_or_else(|e| err_result("desktop_passthrough_failed", &e, None));
+        }
+        if name != "task_status" {
+            return err_result("desktop_offline", "desktop-offline", Some(json!({"requiresDesktop": true})));
+        }
+    }
     let visible_asset_ids = client_asset_ids(&client);
     let memory_scope = client_memory_visibility(&client);
     let handoff_scope = client_handoff_visibility(&client);
@@ -1274,7 +1288,7 @@ fn handle_infra_tool(
     let tool = args.get("tool").and_then(Value::as_str).map(String::from);
 
     // 1. 短暂持锁读取资产、任务只读阶段限制并做护栏预判；随后立刻释放数据库锁
-    let (asset_name, policy_fp, eval_input, decision) = {
+    let (asset_name, policy_fp, eval_input, decision, desktop_only) = {
         let Ok(db) = ctx.db.lock() else {
             return err_result("internal_error", "Database unavailable", None);
         };
@@ -1302,9 +1316,17 @@ fn handle_infra_tool(
             "tool": tool
         });
         let decision = decide(&policy, &eval_input);
-        (asset.name().to_string(), policy_fp, eval_input, decision)
+        let desktop_only = ctx.desktop_bridge.is_some() && match &asset {
+            Asset::Vps(_) => !db.get_offline_server(asset_id).ok().flatten().is_some_and(|s| s.enabled && s.key_installed),
+            Asset::Cli(_) => !db.get_offline_cloud(asset_id).ok().flatten().is_some_and(|c| c.enabled && c.credential_configured),
+        };
+        (asset.name().to_string(), policy_fp, eval_input, decision, desktop_only)
     };
 
+    if desktop_only && let Some(bridge) = &ctx.desktop_bridge {
+        return bridge.forward_tool_call(&client.id, supports_elicitation, tool_name, args)
+            .unwrap_or_else(|e| err_result("desktop_passthrough_failed", &e, Some(json!({"requiresDesktop": true}))));
+    }
     let command_display = sanitize_public_text(&cmd_args.join(" "), 512);
     let now_iso = crate::time::format_rfc3339(now_secs);
     let request_id = crate::new_id("mreq");
@@ -2130,29 +2152,6 @@ fn handle_task_delegate(
     let Some(executor_id) = args.get("executorId").and_then(Value::as_str) else {
         return err_result("invalid_params", "executorId is required", None);
     };
-    // Hub 模式下，非远程（仅在桌面运行）的执行端依赖电脑在线：在线透传，离线按 waitForDevice 或明确返回需要电脑在线
-    if let Some(bridge) = &ctx.desktop_bridge
-        && let Ok(Some(ex)) = db.get_executor(executor_id)
-        && !ex.remote
-    {
-        if bridge.is_desktop_online() {
-            return match bridge.forward_tool_call(&client.id, false, "task_delegate", args) {
-                Ok(val) => val,
-                Err(e) => err_result(
-                    "desktop_passthrough_failed",
-                    &e,
-                    Some(json!({ "requiresDesktop": true, "executorId": ex.id })),
-                ),
-            };
-        }
-        if !args.get("waitForDevice").and_then(Value::as_bool).unwrap_or(false) {
-            return err_result(
-                "desktop_offline",
-                "The selected executor runs on your desktop computer, which is currently offline.",
-                Some(json!({ "requiresDesktop": true, "executorId": ex.id })),
-            );
-        }
-    }
     let asset_ids: Vec<String> = args
         .get("assetIds")
         .and_then(Value::as_array)
@@ -2198,10 +2197,12 @@ fn handle_task_status(
     let Some(task_id) = args.get("taskId").and_then(Value::as_str) else {
         return err_result("invalid_params", "taskId is required", None);
     };
-    let task = match ctx
-        .delegation
-        .refresh_task_run_with_paths(Some(&ctx.paths), db, task_id, now_secs)
-    {
+    let current = if ctx.desktop_bridge.is_some() {
+        db.require_task(task_id)
+    } else {
+        ctx.delegation.refresh_task_run_with_paths(Some(&ctx.paths), db, task_id, now_secs)
+    };
+    let task = match current {
         Ok(t) => t,
         Err(e) => return err_result("not_found", &e.to_string(), None),
     };

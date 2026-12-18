@@ -27,6 +27,7 @@ impl Db {
             [],
         )?;
         for table in [
+            "hub_task_versions",
             "hub_device_links",
             "hub_processed_deliveries",
             "hub_pending_revocations",
@@ -60,6 +61,7 @@ impl Db {
             "tasks",
             "memory_revisions",
             "memory_entries",
+            "hub_deletions",
             "projects",
             "assets",
         ] {

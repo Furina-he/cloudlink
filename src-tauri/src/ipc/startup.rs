@@ -90,6 +90,9 @@ impl Backend {
             log::warn!("CloudLink startup checks did not finish: {error}");
         }
         self.ensure_delegation_watcher();
+        if let Err(error) = self.restore_hub_link() {
+            log::warn!("Hub link restore failed: {error}");
+        }
     }
 
     /// 启动工作，做完（含出错）时放行闸门

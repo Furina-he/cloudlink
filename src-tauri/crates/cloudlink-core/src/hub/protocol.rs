@@ -15,6 +15,14 @@ use crate::model::project::Project;
 use crate::model::remote::RemoteClient;
 use crate::model::task::{HandoffRevision, Task};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubDeletion {
+    pub kind: String,
+    pub id: String,
+    pub revision: u64,
+}
+
 /// 经由桌面端推送到 Hub 的受控增量同步包（绝不含本机密码或未授权资产）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +35,8 @@ pub struct HubSyncBundle {
     pub assets: Vec<Asset>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub deletions: Vec<HubDeletion>,
     #[serde(default)]
     pub memory_entries: Vec<MemoryEntry>,
     #[serde(default)]
@@ -61,6 +71,8 @@ pub struct HubSyncBundle {
 pub struct HubSyncDelta {
     pub sync_seq: u64,
     pub generated_at: String,
+    #[serde(default)]
+    pub deletions: Vec<HubDeletion>,
     #[serde(default)]
     pub memory_entries: Vec<MemoryEntry>,
     #[serde(default)]
@@ -149,6 +161,15 @@ pub enum HubWsFrame {
         supports_elicitation: bool,
         tool_name: String,
         arguments: Value,
+    },
+    ConsentRequest {
+        request_id: String,
+        prompt: crate::remote::consent::RemoteConsentPrompt,
+    },
+    ConsentReply {
+        request_id: String,
+        prompt_id: String,
+        decision: String,
     },
     PassthroughResponse {
         request_id: String,

@@ -155,6 +155,7 @@ const MIGRATIONS: &[&str] = &[
     remote::MIGRATION,
     // v14: P13 self-hosted Hub config, offline SSH/cloud adapters, sync conflicts, pending revocations and idempotent deliveries.
     hub::MIGRATION,
+    hub::SYNC_MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

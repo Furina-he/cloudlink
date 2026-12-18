@@ -112,6 +112,7 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         sent_at: now_iso.to_string(),
         assets,
         projects,
+        deletions: db.hub_deletions()?,
         memory_entries,
         memory_revisions,
         tasks,
@@ -201,6 +202,7 @@ pub fn build_hub_delta(db: &Db, now_iso: &str) -> Result<HubSyncDelta> {
     Ok(HubSyncDelta {
         sync_seq: hub_cfg.last_sync_seq,
         generated_at: now_iso.to_string(),
+        deletions: db.hub_deletions()?,
         memory_entries,
         memory_revisions,
         tasks,
@@ -229,6 +231,7 @@ pub fn apply_sync_bundle_on_hub(
     delivery_id: &str,
     now_iso: &str,
 ) -> Result<HubSyncApplyOutcome> {
+    let tx = db.memory_transaction()?;
     let current_auth_rev = db.get_hub_auth_revision()?;
     let mut cfg = db.get_hub_config()?;
     if !db.claim_hub_delivery(delivery_id, now_iso)? {
@@ -324,13 +327,16 @@ pub fn apply_sync_bundle_on_hub(
 
     // 3. 记忆与任务：增量合并 + 并发编辑冲突保留双方版本
     let mut conflicts = Vec::new();
+    for deletion in &bundle.deletions {
+        db.apply_hub_deletion(deletion)?;
+    }
     for entry in &bundle.memory_entries {
         if let Some(conflict) = merge_memory_entry(db, entry, now_iso)? {
             conflicts.push(conflict);
         }
     }
     for rev in &bundle.memory_revisions {
-        let _ = db.insert_memory_revision_ignore(rev);
+        if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
     }
     for task in &bundle.tasks {
         if let Some(conflict) = merge_task(db, task, now_iso)? {
@@ -338,7 +344,7 @@ pub fn apply_sync_bundle_on_hub(
         }
     }
     for handoff in &bundle.handoffs {
-        let _ = db.insert_handoff_revision_ignore(handoff);
+        if !db.hub_deleted("task", &handoff.task_id)? { db.insert_handoff_revision_ignore(handoff)?; }
     }
     for op in &bundle.operations {
         let _ = db.add_operation(op);
@@ -349,6 +355,7 @@ pub fn apply_sync_bundle_on_hub(
     db.put_hub_config(&cfg)?;
 
     let delta = build_hub_delta(db, now_iso)?;
+    tx.commit()?;
     Ok(HubSyncApplyOutcome {
         duplicate: false,
         applied_seq: cfg.last_sync_seq,
@@ -406,17 +413,21 @@ pub fn apply_hub_delta_on_desktop(
     delivery_id: &str,
     now_iso: &str,
 ) -> Result<Vec<HubSyncConflict>> {
+    let tx = db.memory_transaction()?;
     if !db.claim_hub_delivery(delivery_id, now_iso)? {
         return Ok(Vec::new());
     }
     let mut conflicts = Vec::new();
+    for deletion in &delta.deletions {
+        db.apply_hub_deletion(deletion)?;
+    }
     for entry in &delta.memory_entries {
         if let Some(conflict) = merge_memory_entry(db, entry, now_iso)? {
             conflicts.push(conflict);
         }
     }
     for rev in &delta.memory_revisions {
-        let _ = db.insert_memory_revision_ignore(rev);
+        if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
     }
     for task in &delta.tasks {
         if let Some(conflict) = merge_task(db, task, now_iso)? {
@@ -424,7 +435,7 @@ pub fn apply_hub_delta_on_desktop(
         }
     }
     for handoff in &delta.handoffs {
-        let _ = db.insert_handoff_revision_ignore(handoff);
+        if !db.hub_deleted("task", &handoff.task_id)? { db.insert_handoff_revision_ignore(handoff)?; }
     }
     for op in &delta.operations {
         let _ = db.add_operation(op);
@@ -433,12 +444,14 @@ pub fn apply_hub_delta_on_desktop(
     cfg.last_sync_seq = cfg.last_sync_seq.max(delta.sync_seq);
     cfg.last_synced_at = Some(now_iso.to_string());
     db.put_hub_config(&cfg)?;
+    tx.commit()?;
     Ok(conflicts)
 }
 
 /// 合并单条记忆：同 ID 同修订且内容一致跳过；一方严格领先且内容演进则快进；
 /// 若两端均修改产生分歧（同 revision 内容不同，或内容分叉），保留双方版本并生成 `HubSyncConflict`！
 fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str) -> Result<Option<HubSyncConflict>> {
+    if db.hub_deleted("memory", &incoming.id)? { return Ok(None); }
     let Some(mut local) = db.get_memory_entry(&incoming.id)? else {
         db.upsert_memory_entry_synced(incoming)?;
         return Ok(None);
@@ -497,68 +510,33 @@ fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str) -> Result<
 
 /// 合并单个任务：按执行 ID（`TaskRun.id`）并集去重，冲突时保留双方上下文并标记 `NeedsVerification`
 fn merge_task(db: &Db, incoming: &Task, now_iso: &str) -> Result<Option<HubSyncConflict>> {
-    let Some(mut local) = db.get_task(&incoming.id)? else {
+    if db.hub_deleted("task", &incoming.id)? { return Ok(None); }
+    let Some(local) = db.get_task(&incoming.id)? else {
         db.upsert_task(incoming)?;
         return Ok(None);
     };
-    // 合并所有执行记录（按稳定 run.id 去重，更新更晚的完成态）
-    for run in &incoming.runs {
-        if let Some(existing) = local.runs.iter_mut().find(|r| r.id == run.id) {
-            if existing.finished_at.is_none() && run.finished_at.is_some() {
-                *existing = run.clone();
-            }
-        } else {
-            local.runs.push(run.clone());
-        }
-    }
-    for op_id in &incoming.operation_ids {
-        if !local.operation_ids.contains(op_id) {
-            local.operation_ids.push(op_id.clone());
-        }
-    }
-    for diff in &incoming.workspace_diffs {
-        if !local.workspace_diffs.iter().any(|d| d.id == diff.id) {
-            local.workspace_diffs.push(diff.clone());
-        }
-    }
-
-    let same_content = local.status == incoming.status
-        && local.next_steps == incoming.next_steps
-        && local.goal == incoming.goal;
-    if same_content {
-        local.revision = local.revision.max(incoming.revision);
-        db.upsert_task(&local)?;
+    if local == *incoming || (local.revision > incoming.revision && incoming.updated_at <= local.updated_at) {
         return Ok(None);
     }
-
     if incoming.revision > local.revision && local.updated_at <= incoming.updated_at {
+        // Take the entire newer snapshot, including evidence and updates to existing run IDs.
         let mut merged = incoming.clone();
-        merged.runs = local.runs;
-        merged.operation_ids = local.operation_ids;
-        merged.workspace_diffs = local.workspace_diffs;
+        for run in local.runs.iter().rev() {
+            if !merged.runs.iter().any(|r| r.id == run.id) {
+                merged.runs.insert(0, run.clone());
+            }
+        }
+        for id in &local.operation_ids {
+            if !merged.operation_ids.contains(id) { merged.operation_ids.push(id.clone()); }
+        }
+        for diff in &local.workspace_diffs {
+            if !merged.workspace_diffs.iter().any(|d| d.id == diff.id) { merged.workspace_diffs.push(diff.clone()); }
+        }
         db.upsert_task(&merged)?;
         return Ok(None);
     }
-    if local.revision > incoming.revision && incoming.updated_at <= local.updated_at {
-        db.upsert_task(&local)?;
-        return Ok(None);
-    }
-
-    // 并发状态分歧：标记 `NeedsVerification` 并记录冲突供用户核实
-    local.status = TaskStatus::NeedsVerification;
-    local.result_unknown = true;
-    local.revision = local.revision.max(incoming.revision).saturating_add(1);
-    local.updated_at = now_iso.to_string();
-    let note = format!(
-        "Concurrent Hub update detected (remote r{}, status={})",
-        incoming.revision,
-        incoming.status.as_str()
-    );
-    if !local.open_questions.contains(&note) {
-        local.open_questions.push(note);
-    }
-    db.upsert_task(&local)?;
-
+    // Keep the current version intact while the user decides. The desktop constructs
+    // its own conflict from the delta so local/remote always refer to the right side.
     let conflict = HubSyncConflict {
         id: format!("hcf_task_{}_{}_{}", local.id, local.revision, incoming.revision),
         entity_kind: HubSyncEntityKind::Task,
@@ -581,8 +559,18 @@ fn merge_task(db: &Db, incoming: &Task, now_iso: &str) -> Result<Option<HubSyncC
         detected_at: now_iso.to_string(),
         resolved: false,
     };
+    db.save_task_version(&conflict.id, incoming)?;
     db.upsert_hub_conflict(&conflict)?;
     Ok(Some(conflict))
+}
+
+fn save_resolution(db: &Db, task: &mut Task, now_iso: &str) -> Result<()> {
+    let now = crate::time::parse_rfc3339(now_iso).unwrap_or_else(crate::time::now_secs);
+    task.updated_at = now_iso.into();
+    let rev = crate::memory::tasks::persist_task_snapshot(None, db, task, now)?;
+    if let Some(path) = &task.handoff_path { db.queue_memory_file(path, Some(&rev.markdown))?; }
+    db.queue_memory_file(&rev.snapshot_path, Some(&rev.markdown))?;
+    Ok(())
 }
 
 /// 解决并发冲突（保留本机、采用 Hub 或保留两版）
@@ -592,12 +580,41 @@ pub fn resolve_hub_conflict(
     resolution: HubConflictResolution,
     now_iso: &str,
 ) -> Result<HubSyncConflict> {
+    let tx = db.memory_transaction()?;
     let mut conflict = db
         .get_hub_conflict(conflict_id)?
         .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
-    if conflict.entity_kind == HubSyncEntityKind::Memory
-        && let Some(mut local) = db.get_memory_entry(&conflict.entity_id)?
-    {
+    if conflict.resolved { return Ok(conflict); }
+    if conflict.entity_kind == HubSyncEntityKind::Task {
+        let mut local = db.require_task(&conflict.entity_id)?;
+        let mut remote = db.take_task_version(conflict_id)?.ok_or_else(|| AppError::ipc(IpcErrorId::TaskStale))?;
+        if local.revision != conflict.local_revision || crate::memory::tasks::has_active_delegation(&local) {
+            return Err(AppError::ipc(IpcErrorId::TaskStale));
+        }
+        let revision = local.revision.max(remote.revision).saturating_add(1);
+        let handoff = local.latest_handoff_revision.max(remote.latest_handoff_revision);
+        match resolution {
+            HubConflictResolution::KeepLocal => {}
+            HubConflictResolution::KeepRemote => local = remote,
+            HubConflictResolution::KeepBoth => {
+                remote.id = crate::new_id("tsk");
+                remote.task_key = remote.id.clone();
+                remote.idempotency_key = None;
+                remote.handoff_path = None;
+                remote.handoff_archived = false;
+                remote.latest_handoff_revision = 0;
+                for run in &mut remote.runs {
+                    run.task_id = remote.id.clone();
+                    run.idempotency_key = None;
+                }
+                save_resolution(db, &mut remote, now_iso)?;
+            }
+        }
+        local.revision = revision;
+        local.latest_handoff_revision = handoff;
+        save_resolution(db, &mut local, now_iso)?;
+    } else if conflict.entity_kind == HubSyncEntityKind::Memory {
+        let mut local = db.get_memory_entry(&conflict.entity_id)?.ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
         let remote_copy_id = format!("{}_remote_r{}", conflict.entity_id, conflict.remote_revision);
         match resolution {
             HubConflictResolution::KeepLocal => {
@@ -636,9 +653,10 @@ pub fn resolve_hub_conflict(
                 }
             }
         }
-    }
+    } else { return Err(AppError::ipc(IpcErrorId::SettingsInvalid)); }
     conflict.resolved = true;
     db.upsert_hub_conflict(&conflict)?;
+    tx.commit()?;
     Ok(conflict)
 }
 
@@ -654,6 +672,7 @@ pub fn apply_task_reconciliation(
         let Some(mut task) = db.get_task(&item.task_id)? else {
             continue;
         };
+        if item.last_run_id.as_deref() != task.runs.last().map(|r| r.id.as_str()) { continue; }
         if !item.still_running && matches!(task.status, TaskStatus::InProgress | TaskStatus::Cancelling) {
             task.status = TaskStatus::NeedsVerification;
             task.result_unknown = true;
@@ -900,4 +919,57 @@ fn truncate_summary(raw: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-18T10:00:00Z";
+
+    fn task() -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id":"tsk_test", "taskKey":"test", "title":"Test", "goal":"Verify",
+            "deviceLabel":"Desktop", "status":"in-progress", "revision":1,
+            "latestHandoffRevision":0, "createdAt":NOW, "updatedAt":NOW
+        })).unwrap()
+    }
+
+    #[test]
+    fn task_evidence_and_deletion_survive_replay() {
+        let db = Db::open_in_memory().unwrap();
+        let mut incoming = task();
+        db.upsert_task(&incoming).unwrap();
+        incoming.revision += 1;
+        incoming.verified_results.push("passed".into());
+        merge_task(&db, &incoming, NOW).unwrap();
+        assert_eq!(db.require_task(&incoming.id).unwrap(), incoming);
+        db.delete_task(&incoming.id).unwrap();
+        let hub = Db::open_in_memory().unwrap();
+        hub.upsert_task(&incoming).unwrap();
+        let stale = build_hub_delta(&hub, NOW).unwrap();
+        let bundle = build_desktop_sync_bundle(&db, NOW).unwrap();
+        apply_sync_bundle_on_hub(&hub, &bundle, "first", NOW).unwrap();
+        apply_sync_bundle_on_hub(&hub, &bundle, "repeat", NOW).unwrap();
+        apply_hub_delta_on_desktop(&db, &stale, "late", NOW).unwrap();
+        assert!(db.get_task(&incoming.id).unwrap().is_none());
+        assert!(hub.get_task(&incoming.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn task_conflict_choices_preserve_selected_versions() {
+        for choice in [HubConflictResolution::KeepLocal, HubConflictResolution::KeepRemote, HubConflictResolution::KeepBoth] {
+            let db = Db::open_in_memory().unwrap();
+            let mut incoming = task();
+            db.upsert_task(&incoming).unwrap();
+            incoming.title = "Hub title".into();
+            let conflict = merge_task(&db, &incoming, NOW).unwrap().unwrap();
+            resolve_hub_conflict(&db, &conflict.id, choice, NOW).unwrap();
+            let local = db.require_task(&incoming.id).unwrap();
+            assert_eq!(local.title, if choice == HubConflictResolution::KeepRemote { "Hub title" } else { "Test" });
+            assert_eq!(db.list_tasks().unwrap().len(), if choice == HubConflictResolution::KeepBoth { 2 } else { 1 });
+            assert!(local.revision > incoming.revision);
+            assert!(db.list_hub_conflicts(false).unwrap().is_empty());
+        }
+    }
 }

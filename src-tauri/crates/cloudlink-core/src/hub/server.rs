@@ -35,6 +35,8 @@ use crate::db::Db;
 use crate::db::hub::HubDeviceLink;
 use crate::delegation::{DelegationManager, DelegationDriver, DelegatedRunRequest, DelegatedRunHandle};
 use crate::error::{AppError, Result};
+use crate::execution::Consent;
+use crate::remote::consent::RemoteConsentPrompt;
 use crate::hub::cloud_api::{CloudOfflineSecretMaterial, execute_cloud_api};
 use crate::hub::crypto::{
     EncryptedFileVault, HDR_DEVICE_ID, HDR_HUB_PROOF, HDR_NONCE, HDR_SIGNATURE, HDR_TIMESTAMP,
@@ -123,11 +125,16 @@ struct ActiveDesktopLink {
     tx: mpsc::UnboundedSender<HubWsFrame>,
 }
 
+enum BridgeEvent {
+    Prompt(RemoteConsentPrompt),
+    Done(std::result::Result<Value, String>),
+}
+
 /// Hub 侧维护的在线桌面反向挂载通道
-#[derive(Default)]
 pub struct HubDesktopBridge {
     active: Mutex<Option<ActiveDesktopLink>>,
-    pending: Mutex<HashMap<String, std::sync::mpsc::Sender<std::result::Result<Value, String>>>>,
+    pending: Mutex<HashMap<String, std::sync::mpsc::Sender<BridgeEvent>>>,
+    verifier: SharedConsentVerifier,
 }
 
 impl HubDesktopBridge {
@@ -145,28 +152,19 @@ impl HubDesktopBridge {
         }
         if let Ok(mut pend) = self.pending.lock() {
             for (_, tx) in pend.drain() {
-                let _ = tx.send(Err("desktop-disconnected".into()));
+                let _ = tx.send(BridgeEvent::Done(Err("desktop-disconnected".into())));
             }
         }
     }
 
-    fn resolve_passthrough(&self, request_id: &str, result: Value, is_error: bool) {
+    fn resolve_passthrough(&self, request_id: &str, result: Value, _is_error: bool) {
         let sender = self
             .pending
             .lock()
             .ok()
             .and_then(|mut map| map.remove(request_id));
         if let Some(tx) = sender {
-            if is_error {
-                let msg = result
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("desktop-passthrough-error")
-                    .to_string();
-                let _ = tx.send(Err(msg));
-            } else {
-                let _ = tx.send(Ok(result));
-            }
+            let _ = tx.send(BridgeEvent::Done(Ok(result)));
         }
     }
 
@@ -226,15 +224,28 @@ impl DesktopPassthrough for HubDesktopBridge {
             }
             return Err("desktop-offline".into());
         }
-        match resp_rx.recv_timeout(PASSTHROUGH_TIMEOUT) {
-            Ok(res) => res,
-            Err(_) => {
-                if let Ok(mut pend) = self.pending.lock() {
-                    pend.remove(&request_id);
+        // Stay on the original MCP request thread so the verifier sees its SSE session.
+        let mut prompted = false;
+        let result = loop {
+            match resp_rx.recv_timeout(PASSTHROUGH_TIMEOUT) {
+                Ok(BridgeEvent::Done(result)) => break result,
+                Ok(BridgeEvent::Prompt(prompt)) if !prompted && prompt.client_id == client_id => {
+                    prompted = true;
+                    let decision = match self.verifier.request_once(&prompt, supports_elicitation) {
+                        Consent::Once => "once",
+                        Consent::Rejected => "rejected",
+                        Consent::Cancelled => "cancelled",
+                        Consent::Unverified => "unverified",
+                    };
+                    if tx.send(HubWsFrame::ConsentReply {
+                        request_id: request_id.clone(), prompt_id: prompt.request_id, decision: decision.into(),
+                    }).is_err() { break Err("desktop-offline".into()); }
                 }
-                Err("desktop-passthrough-timeout".into())
+                _ => break Err("desktop-passthrough-timeout".into()),
             }
-        }
+        };
+        if let Ok(mut pending) = self.pending.lock() { pending.remove(&request_id); }
+        result
     }
 }
 
@@ -244,7 +255,6 @@ impl DesktopPassthrough for HubDesktopBridge {
 struct HubInfraExecutor {
     db: Arc<Mutex<Db>>,
     vault: Arc<EncryptedFileVault>,
-    bridge: Arc<HubDesktopBridge>,
     ssh_runner: SharedOfflineSshRunner,
     rt_handle: tokio::runtime::Handle,
 }
@@ -282,7 +292,7 @@ impl InfraCommandExecutor for HubInfraExecutor {
                         .run(&server, &priv_key, &remote_cmd, req.timeout_sec);
                 }
                 // 未开启离机 SSH：仅在桌面在线时透传
-                self.forward_infra_to_desktop(req)
+                Err("offline-capability-changed".into())
             }
             Asset::Cli(cli) => {
                 if let Some(off) = offline_cloud
@@ -301,60 +311,9 @@ impl InfraCommandExecutor for HubInfraExecutor {
                         .block_on(execute_cloud_api(&cli, &off, &secret, &req.args));
                 }
                 // 未配置离机云适配器：仅在桌面在线时透传
-                self.forward_infra_to_desktop(req)
+                Err("offline-capability-changed".into())
             }
         }
-    }
-}
-
-impl HubInfraExecutor {
-    fn forward_infra_to_desktop(
-        &self,
-        req: &InfraExecRequest,
-    ) -> std::result::Result<InfraExecOutput, String> {
-        if !self.bridge.is_desktop_online() {
-            return Err("desktop-offline".into());
-        }
-        let tool_name = match req.entry.as_str() {
-            "query" => "infra_query",
-            "auto" => "infra_auto",
-            "exec" => "infra_exec",
-            "danger" => "infra_exec_dangerous",
-            _ => "infra_query",
-        };
-        let args = json!({
-            "assetId": req.asset_id,
-            "envId": req.env_id,
-            "args": req.args,
-            "tool": req.tool,
-            "timeoutSec": req.timeout_sec
-        });
-        let val = self
-            .bridge
-            .forward_tool_call("__hub_passthrough__", false, tool_name, &args)?;
-        let sc = val.get("structuredContent").unwrap_or(&val);
-        Ok(InfraExecOutput {
-            exit_code: sc
-                .get("exitCode")
-                .and_then(Value::as_i64)
-                .map(|c| c as i32)
-                .or(Some(0)),
-            stdout: sc
-                .get("stdout")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            stderr: sc
-                .get("stderr")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            duration_ms: sc
-                .get("durationMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(1) as u32,
-            timed_out: sc.get("timedOut").and_then(Value::as_bool).unwrap_or(false),
-        })
     }
 }
 
@@ -454,7 +413,7 @@ pub async fn start_hub_server(config: HubServerConfig) -> Result<HubServerHandle
 
     let vault = Arc::new(EncryptedFileVault::open(&config.data_dir)?);
     let (hub_ssh_public_key, hub_ssh_fingerprint) = ensure_hub_keypair(&vault, &config.hub_id)?;
-    let bridge = Arc::new(HubDesktopBridge::default());
+
 
     let ssh_runner: SharedOfflineSshRunner = config.offline_ssh_runner.unwrap_or_else(|| {
         Arc::new(SystemOfflineSshRunner {
@@ -465,13 +424,15 @@ pub async fn start_hub_server(config: HubServerConfig) -> Result<HubServerHandle
     let infra_executor = Arc::new(HubInfraExecutor {
         db: Arc::clone(&db),
         vault: Arc::clone(&vault),
-        bridge: Arc::clone(&bridge),
         ssh_runner,
         rt_handle,
     });
     let consent_verifier: SharedConsentVerifier = config.consent_verifier.unwrap_or_else(|| {
         let broker = Arc::new(ElicitationBroker::with_timeout(Duration::from_secs(90)));
         Arc::new(LiveElicitationVerifier::new(broker))
+    });
+    let bridge = Arc::new(HubDesktopBridge {
+        active: Mutex::new(None), pending: Mutex::new(HashMap::new()), verifier: Arc::clone(&consent_verifier),
     });
     let delegation = Arc::new(DelegationManager::new(Arc::new(HubDelegationDriver)));
     let mcp_ctx = Arc::new(McpToolContext {
@@ -837,6 +798,12 @@ where
                                 revocation_id: rev_id,
                                 auth_revision: auth_rev,
                             });
+                        }
+                    }
+                    HubWsFrame::ConsentRequest { request_id, prompt } => {
+                        if let Ok(pending) = state.bridge.pending.lock()
+                            && let Some(call) = pending.get(&request_id) {
+                            let _ = call.send(BridgeEvent::Prompt(prompt));
                         }
                     }
                     HubWsFrame::PassthroughResponse {

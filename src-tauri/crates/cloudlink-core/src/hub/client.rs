@@ -15,6 +15,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::db::Db;
+use crate::execution::Consent;
+use crate::remote::consent::{RemoteConsentPrompt, RemoteConsentVerifier};
 use crate::error::{AppError, Result};
 use crate::hub::crypto::{
     HDR_DEVICE_ID, HDR_HUB_PROOF, HDR_NONCE, HDR_SIGNATURE, HDR_TIMESTAMP, sign_hub_http,
@@ -380,6 +382,31 @@ pub fn spawn_desktop_hub_link(
     }
 }
 
+// The decision channel belongs to this connection and one exact prompt. Dropping
+// the socket drops its senders, so an old reply cannot authorize a retried call.
+struct ForwardedConsent {
+    request_id: String,
+    tx: mpsc::UnboundedSender<HubWsFrame>,
+    reply: Mutex<std::sync::mpsc::Receiver<(String, String)>>,
+}
+
+impl RemoteConsentVerifier for ForwardedConsent {
+    fn request_once(&self, prompt: &RemoteConsentPrompt, supported: bool) -> Consent {
+        if !supported || self.tx.send(HubWsFrame::ConsentRequest {
+            request_id: self.request_id.clone(), prompt: prompt.clone(),
+        }).is_err() { return Consent::Unverified; }
+        let Ok(rx) = self.reply.lock() else { return Consent::Unverified; };
+        let Ok((id, decision)) = rx.recv_timeout(Duration::from_secs(100)) else { return Consent::Unverified; };
+        if id != prompt.request_id { return Consent::Unverified; }
+        match decision.as_str() {
+            "once" => Consent::Once,
+            "rejected" => Consent::Rejected,
+            "cancelled" => Consent::Cancelled,
+            _ => Consent::Unverified,
+        }
+    }
+}
+
 async fn run_single_ws_connection(
     cfg: &DesktopHubConnectionConfig,
     db: &Arc<Mutex<Db>>,
@@ -467,6 +494,9 @@ async fn run_single_ws_connection(
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HubWsFrame>();
+    let mut replies = std::collections::HashMap::<String, std::sync::mpsc::Sender<(String, String)>>::new();
+    let mut awaiting_ack = true;
 
     loop {
         tokio::select! {
@@ -474,7 +504,16 @@ async fn run_single_ws_connection(
                 let _ = sink.send(WsMessage::Close(None)).await;
                 return Ok(true);
             }
+            Some(frame) = out_rx.recv() => {
+                if let HubWsFrame::PassthroughResponse { request_id, .. } = &frame {
+                    replies.remove(request_id);
+                }
+                send_ws_frame(&mut sink, &frame).await?;
+            }
             _ = heartbeat.tick() => {
+                if awaiting_ack { return Err("sync-ack-timeout".into()); }
+                push_sync_over_ws(&mut sink, db).await?;
+                awaiting_ack = true;
                 if send_ws_frame(&mut sink, &HubWsFrame::Ping { ts: crate::time::now_secs() }).await.is_err() {
                     return Ok(false);
                 }
@@ -531,16 +570,15 @@ async fn run_single_ws_connection(
                             } => {
                                 let now_iso = crate::time::now_rfc3339();
                                 let local_conflicts = {
-                                    let Ok(guard) = db.lock() else { continue };
+                                    let guard = db.lock().map_err(|_| "db-lock".to_string())?;
+                                    let found = apply_hub_delta_on_desktop(&guard, &delta, &format!("delta_{delivery_id}"), &now_iso)
+                                        .map_err(|_| "sync-apply-failed".to_string())?;
                                     for rev_id in &acked_revocation_ids {
-                                        let _ = guard.ack_pending_revocation(rev_id, &now_iso);
+                                        guard.ack_pending_revocation(rev_id, &now_iso).map_err(|_| "sync-ack-failed".to_string())?;
                                     }
-                                    for c in &conflicts {
-                                        let _ = guard.upsert_hub_conflict(c);
-                                    }
-                                    apply_hub_delta_on_desktop(&guard, &delta, &format!("delta_{delivery_id}"), &now_iso)
-                                        .unwrap_or_default()
+                                    found
                                 };
+                                awaiting_ack = false;
                                 if let Ok(mut g) = status.lock() {
                                     g.last_synced_at = Some(now_iso);
                                     g.sync_state = if !conflicts.is_empty() || !local_conflicts.is_empty() {
@@ -566,19 +604,28 @@ async fn run_single_ws_connection(
                                 arguments,
                                 ..
                             } => {
-                                let ctx_c = Arc::clone(mcp_ctx);
-                                let now_s = crate::time::now_secs();
-                                let res = tokio::task::spawn_blocking(move || {
-                                    dispatch_tool_call(&ctx_c, &client_id, &tool_name, &arguments, supports_elicitation, now_s)
-                                })
-                                .await
-                                .unwrap_or_else(|_| json!({ "error": "passthrough_worker_failed", "isError": true }));
-                                let is_err = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                                let _ = send_ws_frame(&mut sink, &HubWsFrame::PassthroughResponse {
-                                    request_id,
-                                    result: res,
-                                    is_error: is_err,
-                                }).await;
+                                let (send, receive) = std::sync::mpsc::channel();
+                                replies.insert(request_id.clone(), send);
+                                let ctx = McpToolContext {
+                                    paths: mcp_ctx.paths.clone(), db: Arc::clone(db),
+                                    infra_executor: Arc::clone(&mcp_ctx.infra_executor),
+                                    delegation: Arc::clone(&mcp_ctx.delegation),
+                                    consent_verifier: Arc::new(ForwardedConsent {
+                                        request_id: request_id.clone(), tx: out_tx.clone(), reply: Mutex::new(receive),
+                                    }),
+                                    overview_cache: Default::default(), desktop_bridge: None,
+                                };
+                                let tx = out_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let result = dispatch_tool_call(&ctx, &client_id, &tool_name, &arguments, supports_elicitation, crate::time::now_secs());
+                                    let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                                    let _ = tx.send(HubWsFrame::PassthroughResponse { request_id, result, is_error });
+                                });
+                            }
+                            HubWsFrame::ConsentReply { request_id, prompt_id, decision } => {
+                                if let Some(tx) = replies.remove(&request_id) {
+                                    let _ = tx.send((prompt_id, decision));
+                                }
                             }
                             HubWsFrame::Ping { ts } => {
                                 let _ = send_ws_frame(&mut sink, &HubWsFrame::Pong { ts }).await;
@@ -632,7 +679,6 @@ fn reconcile_local_tasks(
     task_ids: &[String],
 ) -> Vec<TaskReconcileItem> {
     let now_iso = crate::time::now_rfc3339();
-    let has_active = mcp_ctx.delegation.has_active_runs();
     let Ok(guard) = db.lock() else {
         return Vec::new();
     };
@@ -642,7 +688,8 @@ fn reconcile_local_tasks(
             continue;
         };
         let last_run_id = task.runs.last().map(|r| r.id.clone());
-        let still_running = has_active && matches!(task.status, crate::model::task::TaskStatus::InProgress);
+        if !crate::memory::tasks::has_active_delegation(&task) { continue; }
+        let still_running = last_run_id.as_ref().is_some_and(|id| mcp_ctx.delegation.is_active_run(tid, id));
         items.push(TaskReconcileItem {
             task_id: task.id.clone(),
             last_run_id,

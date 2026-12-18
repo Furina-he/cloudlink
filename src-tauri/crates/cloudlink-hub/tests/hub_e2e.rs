@@ -58,7 +58,7 @@ use cloudlink_core::paths::Paths;
 use cloudlink_core::execution::Consent;
 use cloudlink_core::remote::consent::{RemoteConsentPrompt, RemoteConsentVerifier};
 use cloudlink_core::remote::oauth;
-use cloudlink_core::remote::tools::{McpToolContext, OverviewCache};
+use cloudlink_core::remote::tools::{DesktopPassthrough, McpToolContext, OverviewCache};
 use cloudlink_core::remote::{InfraCommandExecutor, InfraExecOutput, InfraExecRequest};
 
 struct AllowOnceConsent;
@@ -423,7 +423,7 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
             remote_access: WorkspaceRemoteAccess {
                 enabled: true,
                 read_files: true,
-                edit_files: false,
+                edit_files: true,
                 run_commands: false,
                 delegate_only: false,
                 summary_only: false,
@@ -443,7 +443,7 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
                 enabled: true,
                 allow_metadata: true,
                 allow_ws_read: true,
-                allow_ws_edit: false,
+                allow_ws_edit: true,
                 allow_ws_exec: false,
                 allow_delegate: false,
                 delegate_only: false,
@@ -516,7 +516,7 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
             allow_memory: true,
             allow_handoff: true,
             allow_ws_read: true,
-            allow_ws_edit: false,
+            allow_ws_edit: true,
             allow_ws_exec: false,
             allow_delegate: false,
             delegate_only: false,
@@ -575,6 +575,25 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     assert_eq!(st, 200);
     assert_eq!(ws_online["result"]["isError"], json!(false));
     assert!(ws_online.to_string().contains("README.md"));
+
+    let (_, online) = mcp_call(
+        &http, &hub_url, &bearer_token, "infra_query",
+        json!({ "assetId": "ast_sg", "envId": "windows", "args": ["uptime"] }),
+    ).await;
+    assert!(online.to_string().contains("desktop-exec: ast_sg uptime"), "{online}");
+
+    let bridge = Arc::clone(&hub.bridge);
+    let client_id = desk_db.lock().unwrap().list_remote_clients().unwrap()[0].id.clone();
+    let edited = tokio::task::spawn_blocking(move || {
+        let args = json!({ "projectId":"prj_site", "workspaceId":"ws_site", "path":"README.md",
+            "expectedSha256": cloudlink_core::workspace::sha256_hex(b"# CloudLink Website\n"),
+            "newContent":"Confirmed edit" });
+        let paused = bridge.forward_tool_call(&client_id, false, "ws_edit_file", &args).unwrap();
+        assert_eq!(paused["isError"], true);
+        bridge.forward_tool_call(&client_id, true, "ws_edit_file", &args).unwrap()
+    }).await.unwrap();
+    assert_eq!(edited["isError"], false, "{edited}");
+    assert_eq!(fs::read_to_string(ws_dir.path().join("README.md")).unwrap(), "Confirmed edit");
 
     // 6. 校验离机预览：ast_hk=available-offline, ast_sg=requires-desktop, ws_site=requires-desktop
     let previews = {

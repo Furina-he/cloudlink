@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Db, from_json, to_json};
 use crate::error::Result;
+use crate::hub::protocol::HubDeletion;
+use crate::model::task::Task;
 use crate::model::hub::{
     HubConfig, HubSyncConflict, OfflineCloudAdapterConfig, OfflineServerAccess,
 };
@@ -97,7 +99,67 @@ pub struct HubDeviceLink {
     pub desktop_version: Option<String>,
 }
 
+// v15. Record deletions in the same transaction, including writes from the standalone CLI.
+pub const SYNC_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS hub_deletions (
+    kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+CREATE TRIGGER IF NOT EXISTS hub_memory_deleted AFTER DELETE ON memory_entries BEGIN
+    INSERT OR REPLACE INTO hub_deletions VALUES ('memory', OLD.id, json_extract(OLD.json, '$.revision') + 1);
+END;
+CREATE TRIGGER IF NOT EXISTS hub_task_deleted AFTER DELETE ON tasks BEGIN
+    INSERT OR REPLACE INTO hub_deletions VALUES ('task', OLD.id, json_extract(OLD.json, '$.revision') + 1);
+END;
+CREATE TABLE IF NOT EXISTS hub_task_versions (conflict_id TEXT PRIMARY KEY, json TEXT NOT NULL);
+"#;
+
 impl Db {
+    pub(crate) fn hub_deletions(&self) -> Result<Vec<HubDeletion>> {
+        let mut stmt = self.conn.prepare("SELECT kind, id, revision FROM hub_deletions ORDER BY kind, id")?;
+        let rows = stmt.query_map([], |row| Ok(HubDeletion {
+            kind: row.get(0)?, id: row.get(1)?, revision: row.get(2)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn hub_deleted(&self, kind: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM hub_deletions WHERE kind=?1 AND id=?2)", params![kind, id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn apply_hub_deletion(&self, deletion: &HubDeletion) -> Result<()> {
+        let id = &deletion.id;
+        match deletion.kind.as_str() {
+            "memory" => { self.delete_memory_entry(id)?; }
+            "task" => {
+                if let Some(task) = self.get_task(id)? {
+                    if crate::memory::tasks::has_active_delegation(&task) {
+                        return Ok(());
+                    }
+                    if let Some(path) = task.handoff_path {
+                        self.queue_memory_file(&path, None)?;
+                    }
+                    self.delete_task(id)?;
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.conn.execute("INSERT INTO hub_deletions VALUES (?1, ?2, ?3)
+            ON CONFLICT(kind,id) DO UPDATE SET revision=max(revision,excluded.revision)",
+            params![deletion.kind,id,deletion.revision])?;
+        Ok(())
+    }
+
+    pub(crate) fn save_task_version(&self, conflict_id: &str, task: &Task) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO hub_task_versions VALUES (?1, ?2)", params![conflict_id,to_json(task)?])?;
+        Ok(())
+    }
+
+    pub(crate) fn take_task_version(&self, conflict_id: &str) -> Result<Option<Task>> {
+        let json: Option<String> = self.conn.query_row("DELETE FROM hub_task_versions WHERE conflict_id=?1 RETURNING json", [conflict_id], |r| r.get(0)).optional()?;
+        json.map(|j| from_json(&j)).transpose()
+    }
+
     // ---- Hub 配置与单调授权修订 ----
 
     pub fn get_hub_config(&self) -> Result<HubConfig> {

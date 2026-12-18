@@ -848,6 +848,10 @@ impl DelegationManager {
         }
     }
 
+    pub(crate) fn is_active_run(&self, task_id: &str, run_id: &str) -> bool {
+        self.active.lock().is_ok_and(|runs| runs.get(task_id).is_some_and(|(id, _)| id == run_id))
+    }
+
     pub fn has_active_runs(&self) -> bool {
         self.active.lock().is_ok_and(|g| !g.is_empty())
     }

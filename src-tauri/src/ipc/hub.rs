@@ -214,6 +214,24 @@ impl Backend {
         status
     }
 
+    pub(super) fn restore_hub_link(self: &Arc<Self>) -> Result<()> {
+        let _edit = self.edit()?;
+        let cfg = {
+            let db = self.database()?;
+            if db.reset_pending()? {
+                return Ok(());
+            }
+            db.get_hub_config()?
+        };
+        if !cfg.enabled || self.paths.isolated {
+            return Ok(());
+        }
+        if let (Some(url), Some(id), Some(secret)) = (cfg.hub_url, cfg.hub_id, self.read_hub_pairing_secret()?) {
+            self.start_hub_ws_link(validate_hub_url(&url)?, id, secret)?;
+        }
+        Ok(())
+    }
+
     fn start_hub_ws_link(self: &Arc<Self>, hub_url: String, hub_id: String, pairing_secret: String) -> Result<()> {
         self.stop_hub_on_exit();
         let (device_id, device_label) = local_device_identity(self.paths.isolated);
@@ -580,9 +598,6 @@ impl Backend {
             }
             let delta_delivery = crate::new_id("hdelta");
             let _ = apply_hub_delta_on_desktop(&db, &outcome.delta, &delta_delivery, &synced_at)?;
-            for conflict in &outcome.conflicts {
-                db.upsert_hub_conflict(conflict)?;
-            }
             for mut srv in db.list_offline_servers()? {
                 if srv.sync_state == HubSyncState::PendingSync {
                     srv.sync_state = HubSyncState::Synced;
@@ -994,7 +1009,9 @@ impl Backend {
         let now_iso = crate::time::now_rfc3339();
         let resolved = {
             let db = self.database()?;
-            resolve_hub_conflict(&db, &req.conflict_id, req.resolution, &now_iso)?
+            let resolved = resolve_hub_conflict(&db, &req.conflict_id, req.resolution, &now_iso)?;
+            cloudlink_core::memory::retry_pending_sync(&self.paths, &db, crate::time::now_secs());
+            resolved
         };
         self.activity(
             ActivityKind::Hub,
