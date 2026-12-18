@@ -461,3 +461,49 @@ fn migration_v10_starts_with_empty_projects_and_allows_same_name_projects() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "prj_2");
 }
+
+#[test]
+fn migration_v16_creates_memory_links_and_deletion_tombstone_trigger() {
+    use crate::model::memory::{
+        MemoryLink, MemoryLinkRelation, MemoryLinkSource, MemoryLinkVerification, MemoryNodeKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.db");
+    let db = Db::open(&path).unwrap();
+    db.conn.execute("DROP TRIGGER IF EXISTS hub_memory_link_deleted", []).unwrap();
+    db.conn.execute("DROP TABLE IF EXISTS memory_links", []).unwrap();
+    db.conn.execute("UPDATE schema_version SET version = 15", []).unwrap();
+    drop(db);
+
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+    assert!(db.list_memory_links().unwrap().is_empty());
+
+    let link = MemoryLink {
+        id: "mlk_test_1".into(),
+        from_kind: MemoryNodeKind::Memory,
+        from_id: "mem_1".into(),
+        to_kind: MemoryNodeKind::Asset,
+        to_id: "ast_1".into(),
+        relation: MemoryLinkRelation::Documents,
+        meaning: Some("部署说明".into()),
+        source: MemoryLinkSource::Agent,
+        verification: MemoryLinkVerification::Verified,
+        caller: None,
+        evidence: None,
+        revision: 1,
+        created_at: testkit::NOW.into(),
+        updated_at: testkit::NOW.into(),
+    };
+    db.upsert_memory_link(&link).unwrap();
+    assert_eq!(db.list_memory_links().unwrap().len(), 1);
+    assert_eq!(
+        db.list_memory_links_for_node(MemoryNodeKind::Asset, "ast_1").unwrap().len(),
+        1
+    );
+
+    assert!(db.delete_memory_link(&link.id).unwrap());
+    assert!(db.list_memory_links().unwrap().is_empty());
+    assert_eq!(db.hub_deletion_revision("memory_link", &link.id).unwrap(), Some(2));
+}

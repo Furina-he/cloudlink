@@ -1615,4 +1615,373 @@ mod tests {
         drop(get_sse);
         server.stop();
     }
+
+    #[tokio::test]
+    async fn p14b_remote_mcp_memory_search_update_by_id_and_revocation_cache_narrowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::isolated_in(dir.path());
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let db = Arc::new(Mutex::new(Db::open(&paths.db_file()).unwrap()));
+        let overview_cache = crate::remote::tools::OverviewCache::default();
+
+        let hk = Asset::Vps(testkit::hk_edge());
+        let sg = Asset::Vps(testkit::sg_db());
+        let now = crate::time::now_secs();
+        let now_iso = crate::time::format_rfc3339(now);
+
+        let (client_id, bearer) = {
+            let db_g = db.lock().unwrap();
+            db_g.upsert_asset(&hk).unwrap();
+            db_g.upsert_asset(&sg).unwrap();
+            let prj = Project {
+                id: "prj_wiki".into(),
+                name: "CloudLink 官网".into(),
+                summary: "官网与下载直链".into(),
+                revision: 1,
+                workspaces: vec![],
+                links: vec![],
+                remote_access: crate::model::delegation::ProjectRemoteAccess {
+                    enabled: true,
+                    allow_metadata: true,
+                    allow_ws_read: false,
+                    allow_ws_edit: false,
+                    allow_ws_exec: false,
+                    allow_delegate: false,
+                    delegate_only: false,
+                    summary_only: false,
+                },
+                execution_pref: Default::default(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            };
+            db_g.upsert_project(&prj).unwrap();
+
+            let (mut client, tok, _) = oauth::create_remote_client(
+                &db_g,
+                "Remote Wiki Agent",
+                RemoteClientPreset::Claude,
+                RemoteAuthMethod::Bearer,
+                now,
+            )
+            .unwrap();
+            client.asset_grants.push(RemoteAssetGrant {
+                asset_id: hk.id().into(),
+                allow_read: true,
+                allow_query: true,
+                allow_change: false,
+                allow_dangerous: false,
+                include_future_scope: false,
+                return_scope: RemoteReturnScope::Full,
+            });
+            client.project_grants.push(RemoteProjectGrant {
+                project_id: "prj_wiki".into(),
+                allow_metadata: true,
+                allow_memory: true,
+                allow_handoff: true,
+                allow_ws_read: false,
+                allow_ws_edit: false,
+                allow_ws_exec: false,
+                allow_delegate: false,
+                delegate_only: false,
+                return_scope: RemoteReturnScope::Full,
+            });
+            db_g.upsert_remote_client(&client).unwrap();
+            (client.id, tok.unwrap())
+        };
+
+        let ctx = Arc::new(McpToolContext {
+            paths,
+            db: Arc::clone(&db),
+            infra_executor: Arc::new(FakeInfra),
+            consent_verifier: Arc::new(ToggleConsent(Mutex::new(Consent::Once))),
+            delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
+            overview_cache: overview_cache.clone(),
+            desktop_bridge: None,
+        });
+        let mut server = start_public_server(0, Arc::new(Mutex::new(None)), ctx).await.unwrap();
+        let port = server.addr.port();
+        let auth = format!("Bearer {bearer}");
+
+        // 1. tools/list 包含 memory_search 且保留 memory_read / memory_write
+        let (st, _, body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let list_val: Value = serde_json::from_str(&body).unwrap();
+        let names: Vec<&str> = list_val["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"memory_search"));
+        assert!(names.contains(&"memory_read"));
+        assert!(names.contains(&"memory_write"));
+
+        // 2. 远程创建知识页并关联授权项目与 hk
+        let (st, _, body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_write",
+                    "arguments": {
+                        "scope": "project",
+                        "projectId": "prj_wiki",
+                        "assetIds": [hk.id()],
+                        "topic": "download",
+                        "title": "官网下载直链排查",
+                        "content": "初次排查发现下载路由指向旧包名。",
+                        "kind": "verified-fact",
+                        "evidence": "curl -I 404",
+                        "links": [
+                            {
+                                "toKind": "project",
+                                "toId": "prj_wiki",
+                                "relation": "troubleshooting",
+                                "meaning": "官网下载故障",
+                                "verification": "verified"
+                            },
+                            {
+                                "toKind": "asset",
+                                "toId": hk.id(),
+                                "relation": "depends-on",
+                                "meaning": "香港反代入口",
+                                "verification": "unverified"
+                            }
+                        ]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["result"]["isError"], json!(false), "{created}");
+        let entry_id = created["result"]["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(created["result"]["structuredContent"]["revision"], json!(1));
+        assert_eq!(
+            created["result"]["structuredContent"]["links"].as_array().unwrap().len(),
+            2
+        );
+
+        // 3. 远程 memory_search 找到原页与关联；memory_read 返回 linksByEntry 与 revisionsByEntry
+        let (_, _, s_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "memory_search", "arguments": { "query": "旧包名" } }
+            })),
+        )
+        .await;
+        let search_val: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(search_val["result"]["structuredContent"]["totalVisible"], json!(1));
+        assert_eq!(
+            search_val["result"]["structuredContent"]["hits"][0]["entry"]["id"],
+            json!(entry_id)
+        );
+
+        let (_, _, r_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_read",
+                    "arguments": { "id": entry_id, "includeRevisions": true }
+                }
+            })),
+        )
+        .await;
+        let read_val: Value = serde_json::from_str(&r_body).unwrap();
+        assert_eq!(
+            read_val["result"]["structuredContent"]["linksByEntry"][&entry_id]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            read_val["result"]["structuredContent"]["revisionsByEntry"][&entry_id]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 4. 过期 expectedRevision 返回 memory_stale；未授权链接目标返回 remote_scope_restricted
+        let (_, _, stale_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_write",
+                    "arguments": {
+                        "id": entry_id,
+                        "expectedRevision": 99,
+                        "scope": "project",
+                        "projectId": "prj_wiki",
+                        "title": "官网下载直链排查",
+                        "content": "stale update"
+                    }
+                }
+            })),
+        )
+        .await;
+        let stale_val: Value = serde_json::from_str(&stale_body).unwrap();
+        assert_eq!(stale_val["result"]["isError"], json!(true));
+        assert_eq!(
+            stale_val["result"]["structuredContent"]["error"],
+            json!("memory_stale")
+        );
+
+        let (_, _, denied_link_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_write",
+                    "arguments": {
+                        "id": entry_id,
+                        "expectedRevision": 1,
+                        "scope": "project",
+                        "projectId": "prj_wiki",
+                        "title": "官网下载直链排查",
+                        "content": "try unauthorized link",
+                        "links": [{ "toKind": "asset", "toId": sg.id(), "relation": "relates-to" }]
+                    }
+                }
+            })),
+        )
+        .await;
+        let denied_val: Value = serde_json::from_str(&denied_link_body).unwrap();
+        assert_eq!(
+            denied_val["result"]["structuredContent"]["error"],
+            json!("remote_scope_restricted")
+        );
+
+        // 5. 按 id + expectedRevision 修订原页为 v2
+        let (_, _, upd_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_write",
+                    "arguments": {
+                        "id": entry_id,
+                        "expectedRevision": 1,
+                        "scope": "project",
+                        "projectId": "prj_wiki",
+                        "assetIds": [hk.id()],
+                        "topic": "download",
+                        "title": "官网下载直链排查",
+                        "content": "已核实并修正包名规则，/download/windows 返回 302。",
+                        "kind": "verified-fact",
+                        "evidence": "curl -I 302"
+                    }
+                }
+            })),
+        )
+        .await;
+        let upd_val: Value = serde_json::from_str(&upd_body).unwrap();
+        assert_eq!(upd_val["result"]["isError"], json!(false), "{upd_val}");
+        assert_eq!(upd_val["result"]["structuredContent"]["revision"], json!(2));
+
+        // 6. 填充 infra_overview 缓存后收窄客户端项目权限并清缓存，验证概览、索引、检索同步收窄
+        let (_, _, ov1_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "infra_overview", "arguments": {} }
+            })),
+        )
+        .await;
+        let ov1: Value = serde_json::from_str(&ov1_body).unwrap();
+        assert_eq!(ov1["result"]["structuredContent"]["projects"].as_array().unwrap().len(), 1);
+
+        {
+            let db_g = db.lock().unwrap();
+            let mut c = db_g.require_remote_client(&client_id).unwrap();
+            c.project_grants.clear();
+            c.revision += 1;
+            db_g.upsert_remote_client(&c).unwrap();
+        }
+        overview_cache.clear();
+
+        let (_, _, ov2_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "infra_overview", "arguments": {} }
+            })),
+        )
+        .await;
+        let ov2: Value = serde_json::from_str(&ov2_body).unwrap();
+        assert!(ov2["result"]["structuredContent"]["projects"].as_array().unwrap().is_empty());
+
+        let (_, _, s2_body) = http_call(
+            port,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "memory_search", "arguments": { "query": "302" } }
+            })),
+        )
+        .await;
+        let s2: Value = serde_json::from_str(&s2_body).unwrap();
+        assert_eq!(s2["result"]["structuredContent"]["totalVisible"], json!(0));
+
+        server.stop();
+    }
 }

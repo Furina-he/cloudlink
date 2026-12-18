@@ -10,7 +10,7 @@ use crate::model::guard::Operation;
 use crate::model::hub::{
     HubSyncConflict, OfflineCloudAdapterConfig, OfflineServerAccess,
 };
-use crate::model::memory::{MemoryEntry, MemoryRevision};
+use crate::model::memory::{MemoryEntry, MemoryLink, MemoryRevision};
 use crate::model::project::Project;
 use crate::model::remote::RemoteClient;
 use crate::model::task::{HandoffRevision, Task};
@@ -41,6 +41,8 @@ pub struct HubSyncBundle {
     pub memory_entries: Vec<MemoryEntry>,
     #[serde(default)]
     pub memory_revisions: Vec<MemoryRevision>,
+    #[serde(default)]
+    pub memory_links: Vec<MemoryLink>,
     #[serde(default)]
     pub tasks: Vec<Task>,
     #[serde(default)]
@@ -77,6 +79,8 @@ pub struct HubSyncDelta {
     pub memory_entries: Vec<MemoryEntry>,
     #[serde(default)]
     pub memory_revisions: Vec<MemoryRevision>,
+    #[serde(default)]
+    pub memory_links: Vec<MemoryLink>,
     #[serde(default)]
     pub tasks: Vec<Task>,
     #[serde(default)]

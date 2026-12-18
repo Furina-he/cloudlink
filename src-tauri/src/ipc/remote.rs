@@ -17,7 +17,7 @@ use crate::params;
 use crate::remote::consent::{ElicitationBroker, LiveElicitationVerifier, SharedConsentVerifier};
 use crate::remote::oauth;
 use crate::remote::server::{PublicServerHandle, start_public_server};
-use crate::remote::tools::McpToolContext;
+use crate::remote::tools::{McpToolContext, OverviewCache};
 use crate::remote::tunnel::{
     FakeTunnelRuntime, RunningTunnel, SystemTunnelRuntime, TunnelRuntime, TunnelStateMachine, normalize_named_hostname,
 };
@@ -264,6 +264,7 @@ pub(super) struct RemoteService {
     tunnel_runtime: Mutex<Arc<dyn TunnelRuntime>>,
     pub(super) infra_executor: Arc<dyn InfraCommandExecutor>,
     pub(super) consent_verifier: SharedConsentVerifier,
+    pub(super) overview_cache: OverviewCache,
     tokio_rt: Mutex<Option<tokio::runtime::Runtime>>,
     server: Mutex<Option<PublicServerHandle>>,
     tunnel: Mutex<Option<Box<dyn RunningTunnel>>>,
@@ -295,6 +296,7 @@ impl RemoteService {
             tunnel_runtime: Mutex::new(tunnel_runtime),
             infra_executor,
             consent_verifier,
+            overview_cache: OverviewCache::default(),
             tokio_rt: Mutex::new(None),
             server: Mutex::new(None),
             tunnel: Mutex::new(None),
@@ -750,7 +752,7 @@ impl Backend {
                     infra_executor: Arc::clone(&self.remote.infra_executor),
                     consent_verifier: Arc::clone(&self.remote.consent_verifier),
                     delegation: Arc::clone(&self.delegation.manager),
-                    overview_cache: Default::default(),
+                    overview_cache: self.remote.overview_cache.clone(),
                     desktop_bridge: None,
                 });
                 let issuer = Arc::clone(&self.remote.issuer_override);
@@ -934,6 +936,7 @@ impl Backend {
         client.revision += 1;
         client.updated_at = crate::time::now_rfc3339();
         self.database()?.upsert_remote_client(&client)?;
+        self.remote.overview_cache.clear();
         self.activity(
             ActivityKind::Remote,
             ActivityMessageId::RemoteClientUpdated,
@@ -1085,6 +1088,7 @@ impl Backend {
         client.last_test_error_id = result.error_id.clone();
         client.updated_at = crate::time::now_rfc3339();
         self.database()?.upsert_remote_client(&client)?;
+        self.remote.overview_cache.clear();
         self.activity(
             ActivityKind::Remote,
             ActivityMessageId::RemoteClientTested,
@@ -1111,6 +1115,7 @@ impl Backend {
             db.revoke_tokens_for_client(&client.id)?;
             db.upsert_remote_client(&client)?;
         }
+        self.remote.overview_cache.clear();
         self.activity(
             ActivityKind::Remote,
             ActivityMessageId::RemoteClientRevoked,
@@ -1160,6 +1165,7 @@ impl Backend {
             db.put_remote_config(&cfg)?;
             (revoked_clients, revoked_tokens, cfg.revision, revoked_ids, token_hashes)
         };
+        self.remote.overview_cache.clear();
         self.activity(
             ActivityKind::Remote,
             ActivityMessageId::RemoteTokensRotated,

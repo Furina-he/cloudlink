@@ -265,7 +265,7 @@ impl Backend {
             infra_executor: Arc::clone(&self.remote.infra_executor),
             consent_verifier: Arc::clone(&self.remote.consent_verifier),
             delegation: Arc::clone(&self.delegation.manager),
-            overview_cache: Default::default(),
+            overview_cache: self.remote.overview_cache.clone(),
             desktop_bridge: None,
         });
         let weak = Arc::downgrade(self);

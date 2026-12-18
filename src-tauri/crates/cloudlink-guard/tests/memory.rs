@@ -725,3 +725,182 @@ fn ambiguous_handoff_load_returns_candidates_without_guessing() {
     assert_eq!(loaded["selectionRequired"], true);
     assert_eq!(loaded["candidates"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn p14b_runner_memory_search_links_and_two_agent_wiki_update_flow() {
+    let fx = MemoryFixture::new();
+
+    // 1. Agent 1 (claude-code, sees hk + sg) writes a wiki page with verified + unverified links
+    let created = fx.json_ok(
+        &[
+            "memory",
+            "write",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--agent",
+            "claude-code",
+            "--scope",
+            "asset",
+            "--asset",
+            &fx.hk_id,
+            "--topic",
+            "download-proxy",
+            "--title",
+            "下载镜像代理排查",
+            "--content",
+            "hk-edge 上的下载代理依赖 OpenResty 上游超时设置。",
+            "--kind",
+            "verified-fact",
+            "--evidence",
+            "nginx -T verified proxy_read_timeout",
+            "--link",
+            &format!("asset:{}:troubleshooting:代理超时定位", fx.hk_id),
+            "--link-unverified",
+            &format!("asset:{}:depends-on:待核实备库同步", fx.sg_id),
+            "--idempotency-key",
+            "cli-wiki-1",
+        ],
+        b"",
+    );
+    let entry_id = created["entry"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["entry"]["revision"], 1);
+    assert_eq!(created["links"].as_array().unwrap().len(), 2);
+
+    // 2. Agent 2 (codex on claude-code target) searches, inspects links & read, hits stale lock, then updates in place
+    let searched = fx.json_ok(
+        &[
+            "memory",
+            "search",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--agent",
+            "codex",
+            "--query",
+            "OpenResty 超时",
+        ],
+        b"",
+    );
+    assert_eq!(searched["totalVisible"], 1);
+    assert_eq!(searched["hits"][0]["entry"]["id"], entry_id);
+
+    let links_resp = fx.json_ok(
+        &[
+            "memory",
+            "links",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--id",
+            &entry_id,
+        ],
+        b"",
+    );
+    let unverified_link_id = links_resp["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["peerId"] == fx.sg_id && l["verification"] == "unverified")
+        .unwrap()["linkId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let read_resp = fx.json_ok(
+        &[
+            "memory",
+            "read",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--id",
+            &entry_id,
+        ],
+        b"",
+    );
+    assert_eq!(read_resp["links"][&entry_id].as_array().unwrap().len(), 2);
+
+    let stale = fx.json_err(
+        &[
+            "memory",
+            "write",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--id",
+            &entry_id,
+            "--expected-revision",
+            "9",
+            "--scope",
+            "asset",
+            "--asset",
+            &fx.hk_id,
+            "--title",
+            "下载镜像代理排查",
+            "--content",
+            "stale",
+        ],
+        b"",
+    );
+    assert_eq!(stale["reasonId"], "memory-stale");
+
+    // 3. 受限目标（universal 只授权 hk，不含 sg）：在移除 sg 关联前看不到 sg 链接，且即使改用 memory links 也不泄露 sg
+    let restricted_links = fx.json_ok(
+        &[
+            "memory",
+            "links",
+            "--env",
+            "windows",
+            "--target",
+            "universal",
+            "--asset",
+            &fx.hk_id,
+        ],
+        b"",
+    );
+    assert!(!restricted_links.to_string().contains(&fx.sg_id));
+
+    // Agent 2 移除未核实的 sg 链接并提交修订 v2
+    let updated = fx.json_ok(
+        &[
+            "memory",
+            "write",
+            "--env",
+            "windows",
+            "--target",
+            "claude-code",
+            "--agent",
+            "codex",
+            "--id",
+            &entry_id,
+            "--expected-revision",
+            "1",
+            "--scope",
+            "asset",
+            "--asset",
+            &fx.hk_id,
+            "--topic",
+            "download-proxy",
+            "--title",
+            "下载镜像代理排查",
+            "--content",
+            "已核实只需调整 hk-edge 上游 proxy_read_timeout 120s，与备库无关。",
+            "--kind",
+            "verified-fact",
+            "--evidence",
+            "curl download verified 200",
+            "--unlink",
+            &unverified_link_id,
+        ],
+        b"",
+    );
+    assert_eq!(updated["entry"]["revision"], 2);
+    assert_eq!(updated["links"].as_array().unwrap().len(), 1);
+    assert!(!updated["links"].to_string().contains(&fx.sg_id));
+}

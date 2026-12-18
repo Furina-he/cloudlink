@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{Db, from_json, to_json};
 use crate::error::{AppError, Result};
 use crate::model::guard::Operation;
-use crate::model::memory::{MemoryEntry, MemoryMigrationStatus, MemoryRevision};
+use crate::model::memory::{MemoryEntry, MemoryLink, MemoryMigrationStatus, MemoryNodeKind, MemoryRevision};
 use crate::model::misc::IpcErrorId;
 use crate::model::task::{HandoffRevision, Task, TaskStatus};
 use crate::params as p;
@@ -73,6 +73,24 @@ INSERT OR IGNORE INTO task_requests
     SELECT json_extract(run.value, '$.idempotencyKey'), tasks.id FROM tasks, json_each(tasks.json, '$.runs') run
     WHERE json_extract(run.value, '$.idempotencyKey') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS memory_files (path TEXT PRIMARY KEY, markdown TEXT);
+"#;
+
+/// SQLite v16 迁移：P14 Wiki 知识关联持久化与 Hub 同步删除记录触发器（PRD §3.6、§8.8.3）。
+pub const WIKI_LINKS_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS memory_links (
+    id TEXT PRIMARY KEY,
+    from_kind TEXT NOT NULL,
+    from_id TEXT NOT NULL,
+    to_kind TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_links_from ON memory_links (from_kind, from_id);
+CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links (to_kind, to_id);
+CREATE TRIGGER IF NOT EXISTS hub_memory_link_deleted AFTER DELETE ON memory_links BEGIN
+    INSERT OR REPLACE INTO hub_deletions VALUES ('memory_link', OLD.id, json_extract(OLD.json, '$.revision') + 1);
+END;
 "#;
 
 const KEY_MIGRATION: &str = "memory_migration_v1";
@@ -327,6 +345,78 @@ impl Db {
             )
             .optional()?;
         json.map(|j| from_json(&j)).transpose()
+    }
+
+    // ---- P14 Wiki 知识关联 ----
+
+    pub fn list_memory_links(&self) -> Result<Vec<MemoryLink>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM memory_links ORDER BY updated_at DESC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| from_json(&r?)).collect()
+    }
+
+    pub fn list_memory_links_for_node(&self, kind: MemoryNodeKind, id: &str) -> Result<Vec<MemoryLink>> {
+        let k = kind.as_str();
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM memory_links
+             WHERE (from_kind = ?1 AND from_id = ?2) OR (to_kind = ?1 AND to_id = ?2)
+             ORDER BY updated_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![k, id], |r| r.get::<_, String>(0))?;
+        rows.map(|r| from_json(&r?)).collect()
+    }
+
+    pub fn get_memory_link(&self, id: &str) -> Result<Option<MemoryLink>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT json FROM memory_links WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        json.map(|j| from_json(&j)).transpose()
+    }
+
+    pub fn upsert_memory_link(&self, link: &MemoryLink) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM hub_deletions WHERE kind = 'memory_link' AND id = ?1 AND revision <= ?2",
+            params![link.id, link.revision as i64],
+        )?;
+        self.conn.execute(
+            "INSERT INTO memory_links (id, from_kind, from_id, to_kind, to_id, updated_at, json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET
+               from_kind = excluded.from_kind,
+               from_id = excluded.from_id,
+               to_kind = excluded.to_kind,
+               to_id = excluded.to_id,
+               updated_at = excluded.updated_at,
+               json = excluded.json",
+            params![
+                link.id,
+                link.from_kind.as_str(),
+                link.from_id,
+                link.to_kind.as_str(),
+                link.to_id,
+                link.updated_at,
+                to_json(link)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_memory_link(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM memory_links WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    pub fn delete_memory_links_for_node(&self, kind: MemoryNodeKind, id: &str) -> Result<usize> {
+        let k = kind.as_str();
+        Ok(self.conn.execute(
+            "DELETE FROM memory_links WHERE (from_kind = ?1 AND from_id = ?2) OR (to_kind = ?1 AND to_id = ?2)",
+            params![k, id],
+        )?)
     }
 
     // ---- 持久化任务与交接修订 ----

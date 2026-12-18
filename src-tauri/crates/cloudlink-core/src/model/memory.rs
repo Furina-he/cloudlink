@@ -197,6 +197,9 @@ pub struct MemoryRevision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reverted_from_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub links: Option<Vec<MemoryLink>>,
     pub snapshot_path: String,
     pub created_at: String,
 }
@@ -328,6 +331,12 @@ pub struct MemoryEntryInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub resolve_conflicts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub links: Option<Vec<MemoryLinkInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remove_link_ids: Option<Vec<String>>,
 }
 
 /// 回退记忆修订请求
@@ -361,4 +370,319 @@ pub struct PromoteLegacyNoteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub text: Option<String>,
+}
+
+/// 记忆图谱节点类型（P14，PRD §3.6、F-316）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "memory.ts")]
+pub enum MemoryNodeKind {
+    Project,
+    Asset,
+    Memory,
+}
+
+impl MemoryNodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryNodeKind::Project => "project",
+            MemoryNodeKind::Asset => "asset",
+            MemoryNodeKind::Memory => "memory",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "project" => Some(MemoryNodeKind::Project),
+            "asset" | "resource" => Some(MemoryNodeKind::Asset),
+            "memory" | "wiki" | "knowledge" => Some(MemoryNodeKind::Memory),
+            _ => None,
+        }
+    }
+}
+
+/// Wiki 知识关联语义（P14，PRD §3.6、§8.8.3）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "memory.ts")]
+pub enum MemoryLinkRelation {
+    Documents,
+    DependsOn,
+    DeploysTo,
+    RelatesTo,
+    Supersedes,
+    ConflictsWith,
+    DerivedFrom,
+    Troubleshooting,
+}
+
+impl MemoryLinkRelation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryLinkRelation::Documents => "documents",
+            MemoryLinkRelation::DependsOn => "depends-on",
+            MemoryLinkRelation::DeploysTo => "deploys-to",
+            MemoryLinkRelation::RelatesTo => "relates-to",
+            MemoryLinkRelation::Supersedes => "supersedes",
+            MemoryLinkRelation::ConflictsWith => "conflicts-with",
+            MemoryLinkRelation::DerivedFrom => "derived-from",
+            MemoryLinkRelation::Troubleshooting => "troubleshooting",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "documents" | "doc" => Some(MemoryLinkRelation::Documents),
+            "depends-on" | "depends" => Some(MemoryLinkRelation::DependsOn),
+            "deploys-to" | "deploys" => Some(MemoryLinkRelation::DeploysTo),
+            "relates-to" | "relates" => Some(MemoryLinkRelation::RelatesTo),
+            "supersedes" => Some(MemoryLinkRelation::Supersedes),
+            "conflicts-with" | "conflicts" => Some(MemoryLinkRelation::ConflictsWith),
+            "derived-from" | "derived" => Some(MemoryLinkRelation::DerivedFrom),
+            "troubleshooting" | "troubleshoot" => Some(MemoryLinkRelation::Troubleshooting),
+            _ => None,
+        }
+    }
+}
+
+/// 图谱边来源（区分已确认系统投影与显式知识关联）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "memory.ts")]
+pub enum MemoryLinkSource {
+    ConfirmedProjectLink,
+    AssetRelation,
+    MemoryScope,
+    Agent,
+    User,
+}
+
+/// 关联验证状态（实线已验证 / 虚线待核实）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "memory.ts")]
+pub enum MemoryLinkVerification {
+    Verified,
+    Unverified,
+}
+
+/// 一条持久化 Wiki 知识关联记录（P14，SQLite v16）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryLink {
+    pub id: String,
+    pub from_kind: MemoryNodeKind,
+    pub from_id: String,
+    pub to_kind: MemoryNodeKind,
+    pub to_id: String,
+    pub relation: MemoryLinkRelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meaning: Option<String>,
+    pub source: MemoryLinkSource,
+    pub verification: MemoryLinkVerification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub caller: Option<InvocationSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub evidence: Option<String>,
+    pub revision: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 新建或更新知识关联的输入
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryLinkInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from_kind: Option<MemoryNodeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from_id: Option<String>,
+    pub to_kind: MemoryNodeKind,
+    pub to_id: String,
+    pub relation: MemoryLinkRelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meaning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verification: Option<MemoryLinkVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub evidence: Option<String>,
+}
+
+/// 按当前授权过滤后的单条双向引用记录（保留关系方向与实时名称）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryBacklink {
+    pub link_id: String,
+    pub peer_kind: MemoryNodeKind,
+    pub peer_id: String,
+    pub peer_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub peer_subtitle: Option<String>,
+    pub direction: String,
+    pub relation: MemoryLinkRelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meaning: Option<String>,
+    pub source: MemoryLinkSource,
+    pub verification: MemoryLinkVerification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub evidence: Option<String>,
+    pub removable: bool,
+}
+
+/// 按范围检索共享记忆与关联的查询条件
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemorySearchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_kind: Option<MemoryNodeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// 单条按范围过滤后的检索命中（含摘要片段与可见邻接关系）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemorySearchHit {
+    pub entry: MemoryEntry,
+    pub snippet: String,
+    pub score: u32,
+    pub links: Vec<MemoryBacklink>,
+}
+
+/// 记忆检索结果（所有数量严格在权限过滤后计算）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemorySearchResult {
+    pub hits: Vec<MemorySearchHit>,
+    pub total_visible: u32,
+}
+
+/// 记忆图谱节点投影（含同名消歧副标题与最新更新标记）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryGraphNode {
+    pub key: String,
+    pub kind: MemoryNodeKind,
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asset_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub memory_kind: Option<MemoryKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub memory_status: Option<MemoryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub updated_at: Option<String>,
+    pub recent: bool,
+    pub link_count: u32,
+}
+
+/// 记忆图谱边投影
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryGraphEdge {
+    pub id: String,
+    pub from_key: String,
+    pub to_key: String,
+    pub from_kind: MemoryNodeKind,
+    pub from_id: String,
+    pub to_kind: MemoryNodeKind,
+    pub to_id: String,
+    pub relation: MemoryLinkRelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meaning: Option<String>,
+    pub source: MemoryLinkSource,
+    pub verification: MemoryLinkVerification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub evidence: Option<String>,
+    pub removable: bool,
+}
+
+/// 按授权范围计算的全量或局部记忆图谱快照
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryGraphSnapshot {
+    pub nodes: Vec<MemoryGraphNode>,
+    pub edges: Vec<MemoryGraphEdge>,
+    pub project_count: u32,
+    pub asset_count: u32,
+    pub memory_count: u32,
+    pub sync_pending: bool,
+}
+
+/// 独立知识页详情快照（含正文、双向关联与不可变修订历史）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "memory.ts")]
+pub struct MemoryEntryDetail {
+    pub entry: MemoryEntry,
+    pub links: Vec<MemoryBacklink>,
+    pub revisions: Vec<MemoryRevision>,
 }

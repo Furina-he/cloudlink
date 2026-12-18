@@ -1199,6 +1199,301 @@ fn p13c_remote_executors_and_orca_experimental_verification_and_goal_separation(
     assert_eq!(checks.user_goal.status, DeliveryStepStatus::Unknown);
 }
 
+#[tokio::test]
+async fn p14b_hub_wiki_links_sync_disconnect_reconnect_and_revocation_narrowing() {
+    let hub_dir = tempfile::tempdir().unwrap();
+    let desk_dir = tempfile::tempdir().unwrap();
+    let secret = "p14b-hub-wiki-sync-secret-0123456789";
+
+    let mut hub = start_hub_server(HubServerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        data_dir: hub_dir.path().to_path_buf(),
+        hub_id: "hub_p14b".into(),
+        public_url: None,
+        pairing_secret: secret.into(),
+        tls_cert_path: None,
+        tls_key_path: None,
+        acme_webroot: None,
+        allow_unauthenticated_initialize: false,
+        known_hosts_path: None,
+        offline_ssh_runner: Some(Arc::new(FakeHubOfflineSsh)),
+        consent_verifier: Some(Arc::new(AllowOnceConsent)),
+    })
+    .await
+    .unwrap();
+    let hub_url = format!("http://127.0.0.1:{}", hub.addr.port());
+    let http = reqwest::Client::new();
+    let paired = pair_with_hub_http(&hub_url, secret, "dev_desk", "主力电脑", "0.9.1")
+        .await
+        .unwrap();
+
+    let desk_paths = Paths::isolated_in(desk_dir.path());
+    fs::create_dir_all(&desk_paths.data_dir).unwrap();
+    let desk_db = Arc::new(Mutex::new(Db::open(&desk_paths.db_file()).unwrap()));
+    let now_secs = 1_766_200_000;
+    let now_iso = cloudlink_core::time::format_rfc3339(now_secs);
+
+    let (client_full_id, bearer_full, bearer_restricted, entry_id, initial_link_id) = {
+        let db = desk_db.lock().unwrap();
+        db.put_remote_config(&RemoteConfig {
+            enabled: true,
+            running_mode: RemoteRunningMode::SelfHostedHub,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut hk = cloudlink_core::testkit::hk_edge();
+        hk.id = "ast_hk".into();
+        let mut sg = cloudlink_core::testkit::sg_db();
+        sg.id = "ast_sg".into();
+        db.upsert_asset(&Asset::Vps(hk)).unwrap();
+        db.upsert_asset(&Asset::Vps(sg)).unwrap();
+
+        let prj = Project {
+            id: "prj_site".into(),
+            name: "CloudLink 官网".into(),
+            summary: "官网与下载路由".into(),
+            revision: 1,
+            workspaces: vec![],
+            links: vec![],
+            remote_access: ProjectRemoteAccess {
+                enabled: true,
+                allow_metadata: true,
+                allow_ws_read: false,
+                allow_ws_edit: false,
+                allow_ws_exec: false,
+                allow_delegate: false,
+                delegate_only: false,
+                summary_only: false,
+            },
+            execution_pref: Default::default(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        db.upsert_project(&prj).unwrap();
+
+        let (mut full_client, full_tok, _) = oauth::create_remote_client(
+            &db,
+            "Full Agent",
+            RemoteClientPreset::Claude,
+            RemoteAuthMethod::Bearer,
+            now_secs,
+        )
+        .unwrap();
+        full_client.asset_grants = vec![RemoteAssetGrant {
+            asset_id: "ast_hk".into(),
+            allow_read: true,
+            allow_query: true,
+            allow_change: false,
+            allow_dangerous: false,
+            include_future_scope: false,
+            return_scope: RemoteReturnScope::Full,
+        }];
+        full_client.project_grants = vec![RemoteProjectGrant {
+            project_id: "prj_site".into(),
+            allow_metadata: true,
+            allow_memory: true,
+            allow_handoff: true,
+            allow_ws_read: false,
+            allow_ws_edit: false,
+            allow_ws_exec: false,
+            allow_delegate: false,
+            delegate_only: false,
+            return_scope: RemoteReturnScope::Full,
+        }];
+        full_client.revision = 2;
+        db.upsert_remote_client(&full_client).unwrap();
+
+        // 第三个受限客户端：只授权 ast_sg（未授权 ast_hk 和 prj_site）
+        let (mut rest_client, rest_tok, _) = oauth::create_remote_client(
+            &db,
+            "Restricted SG Agent",
+            RemoteClientPreset::Cursor,
+            RemoteAuthMethod::Bearer,
+            now_secs,
+        )
+        .unwrap();
+        rest_client.asset_grants = vec![RemoteAssetGrant {
+            asset_id: "ast_sg".into(),
+            allow_read: true,
+            allow_query: true,
+            allow_change: false,
+            allow_dangerous: false,
+            include_future_scope: false,
+            return_scope: RemoteReturnScope::Full,
+        }];
+        rest_client.revision = 2;
+        db.upsert_remote_client(&rest_client).unwrap();
+
+        let entry = cloudlink_core::memory::save_entry(
+            &desk_paths,
+            &db,
+            MemoryEntryInput {
+                idempotency_key: Some("hub-wiki-1".into()),
+                id: None,
+                expected_revision: None,
+                scope: MemoryScope::Project,
+                topic: Some("download".into()),
+                asset_id: None,
+                asset_ids: vec!["ast_hk".into()],
+                project_id: Some("prj_site".into()),
+                title: "官网下载直链说明".into(),
+                content: "下载请求经香港节点转发至最新版本包。".into(),
+                kind: MemoryKind::VerifiedFact,
+                verification_evidence: Some("curl check".into()),
+                verified: Some(true),
+                task_id: None,
+                operation_id: None,
+                conflicts_with: None,
+                resolve_conflicts: None,
+                links: Some(vec![MemoryLinkInput {
+                    id: None,
+                    from_kind: None,
+                    from_id: None,
+                    to_kind: MemoryNodeKind::Asset,
+                    to_id: "ast_hk".into(),
+                    relation: MemoryLinkRelation::Troubleshooting,
+                    meaning: Some("香港下载反代".into()),
+                    verification: Some(MemoryLinkVerification::Verified),
+                    evidence: None,
+                }]),
+                remove_link_ids: None,
+            },
+            MemorySource::Agent,
+            None,
+            &cloudlink_core::memory::VisibilityScope::desktop(),
+            now_secs,
+        )
+        .unwrap();
+        let link_id = db
+            .list_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)
+            .unwrap()[0]
+            .id
+            .clone();
+        (full_client.id, full_tok.unwrap(), rest_tok.unwrap(), entry.id, link_id)
+    };
+
+    // 1. 首次同步到 Hub：验证知识页与显式 memory_links 均已同步
+    let bundle_1 = build_desktop_sync_bundle(&desk_db.lock().unwrap(), "2026-12-18T10:00:00Z").unwrap();
+    assert_eq!(bundle_1.memory_links.len(), 1);
+    sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", "p14b_sync_1", &bundle_1)
+        .await
+        .unwrap();
+
+    // 2. 桌面未挂载（离机状态）：获授权客户端在 Hub 上检索并按 ID + expectedRevision 修订原页并追加关联
+    let (_, search_ok) = mcp_call(
+        &http,
+        &hub_url,
+        &bearer_full,
+        "memory_search",
+        json!({ "query": "香港节点" }),
+    )
+    .await;
+    assert_eq!(search_ok["result"]["structuredContent"]["totalVisible"], json!(1));
+    assert_eq!(
+        search_ok["result"]["structuredContent"]["hits"][0]["links"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2, // explicit hk link + scope project link
+        "{search_ok}"
+    );
+
+    // 受限客户端只见自己授权子图，搜不到官网下载知识页与任何链接
+    let (_, search_restricted) = mcp_call(
+        &http,
+        &hub_url,
+        &bearer_restricted,
+        "memory_search",
+        json!({ "query": "香港节点" }),
+    )
+    .await;
+    assert_eq!(search_restricted["result"]["structuredContent"]["totalVisible"], json!(0));
+
+    // 获授权客户端在 Hub 离线期间修订知识页为 v2 并新增显式项目关联
+    let (_, hub_upd) = mcp_call(
+        &http,
+        &hub_url,
+        &bearer_full,
+        "memory_write",
+        json!({
+            "id": entry_id,
+            "expectedRevision": 1,
+            "scope": "project",
+            "projectId": "prj_site",
+            "assetIds": ["ast_hk"],
+            "topic": "download",
+            "title": "官网下载直链说明",
+            "content": "离机排查确认：已恢复 302 跳转并验证校验和。",
+            "kind": "verified-fact",
+            "evidence": "hub curl 302",
+            "links": [
+                {
+                    "toKind": "project",
+                    "toId": "prj_site",
+                    "relation": "documents",
+                    "meaning": "官网下载架构文档",
+                    "verification": "verified"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(hub_upd["result"]["isError"], json!(false), "{hub_upd}");
+    assert_eq!(hub_upd["result"]["structuredContent"]["revision"], json!(2));
+
+    // 3. 桌面重连并同步：拉回 Hub 离线期间更新的知识页 v2 与新增显式 memory_link
+    let bundle_2 = build_desktop_sync_bundle(&desk_db.lock().unwrap(), "2026-12-18T10:05:00Z").unwrap();
+    let ack2 = sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", "p14b_sync_2", &bundle_2)
+        .await
+        .unwrap();
+    assert!(ack2.delta.memory_entries.iter().any(|e| e.id == entry_id && e.revision == 2));
+    assert!(ack2.delta.memory_links.len() >= 2);
+    {
+        let ddb = desk_db.lock().unwrap();
+        let conflicts = apply_hub_delta_on_desktop(&ddb, &ack2.delta, "p14b_delta_2", "2026-12-18T10:06:00Z").unwrap();
+        assert!(conflicts.is_empty());
+        let merged = ddb.require_memory_entry(&entry_id).unwrap();
+        assert_eq!(merged.revision, 2);
+        assert!(merged.content.contains("已恢复 302"));
+        assert_eq!(ddb.list_memory_links().unwrap().len(), 2);
+
+        // 桌面删除一条显式链接并收窄客户端项目权限
+        ddb.delete_memory_link(&initial_link_id).unwrap();
+        let mut narrowed = ddb.require_remote_client(&client_full_id).unwrap();
+        narrowed.project_grants.clear();
+        narrowed.revision += 1;
+        ddb.upsert_remote_client(&narrowed).unwrap();
+        ddb.bump_hub_auth_revision().unwrap();
+    }
+
+    // 4. 推送收窄与链接墓碑：Hub 立即删除旧链接、清缓存并收窄检索/索引结果
+    let bundle_3 = build_desktop_sync_bundle(&desk_db.lock().unwrap(), "2026-12-18T10:08:00Z").unwrap();
+    let ack3 = sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", "p14b_sync_3", &bundle_3)
+        .await
+        .unwrap();
+    assert!(!ack3.delta.memory_links.iter().any(|l| l.id == initial_link_id));
+    assert!(hub.db.lock().unwrap().get_memory_link(&initial_link_id).unwrap().is_none());
+
+    let (_, search_after_revoke) = mcp_call(
+        &http,
+        &hub_url,
+        &bearer_full,
+        "memory_search",
+        json!({ "query": "302" }),
+    )
+    .await;
+    assert_eq!(search_after_revoke["result"]["structuredContent"]["totalVisible"], json!(0));
+    let (_, ov_after_revoke) = mcp_call(&http, &hub_url, &bearer_full, "infra_overview", json!({})).await;
+    assert!(
+        ov_after_revoke["result"]["structuredContent"]["projects"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    hub.stop();
+}
+
 
 // Run only on disposable Linux runners. Exercise the release binary via the generated
 // systemd script. The release directory and ACME issuer are local test fixtures.

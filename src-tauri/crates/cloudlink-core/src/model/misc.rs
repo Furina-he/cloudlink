@@ -79,6 +79,8 @@ pub enum ActivityMessageId {
     MemoryDeleted,
     MemoryMaintained,
     MemoryMigrated,
+    MemoryLinkSaved,
+    MemoryLinkDeleted,
     TaskSaved,
     TaskStatusUpdated,
     TaskDeleted,

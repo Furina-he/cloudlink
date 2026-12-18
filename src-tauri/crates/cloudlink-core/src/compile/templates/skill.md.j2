@@ -65,10 +65,11 @@ When the user asks for a health check of all or some servers, follow `references
 
 ## Shared memory and handoff
 Shared memory and task handoffs are read and updated on demand through the CloudLink runner without recompiling this skill; access stays strictly within this target's authorized resources.
-- Before multi-step or follow-up work, check the memory index and any unfinished task handoffs (read only the entries you need):
+- Before multi-step or follow-up work, search existing wiki pages, links, and unfinished task handoffs first (read only the entries you need):
   - `{{ memory_index }}`
+  - `{{ memory_search }}`
   - `{{ memory_read }}`
   - `{{ handoff_list }}`
   - `{{ handoff_load }}`
-- Record durable findings (deployment steps, config paths, pitfalls) with `{{ memory_write }}`. Never write secrets, credentials, IP addresses, or transient state; user conventions take priority and every edit keeps revision history.
+- When a task produces durable findings (deployment steps, config paths, root causes, pitfalls), update an existing matching page with `--id '<id>' --expected-revision <rev>` (create a new topic only if none matches) and attach explicit links via `--link '<kind>:<id>:<relation>[:<meaning>]'` using `{{ memory_write }}`. Keep plain queries in operation logs and short-term progress in handoffs; never write secrets, credentials, IP addresses, or transient state; user conventions take priority and every edit keeps revision history.
 - Simple read-only queries do not need a task. For multi-step, interrupted, or cross-Agent work, save progress and next steps with `{{ handoff_save }}`. For a project, use `--project '<project-id>'` in place of `--asset`. To continue, use `--task '<task-id>' --expected-revision <revision>` from `handoff load` in place of the new task's asset and title. Link each relevant runner result with `--operation '<operationId>'`. Use a new request ID per save and reuse it for retries. If a handoff flags an unknown last outcome, verify live state with `query` first and never auto-replay.

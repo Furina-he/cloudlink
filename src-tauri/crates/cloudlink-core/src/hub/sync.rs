@@ -10,7 +10,7 @@ use crate::model::hub::{
     HubRuntimeStatus, HubSyncConflict, HubSyncEntityKind, HubSyncState, OfflineCapabilityStatus,
     OfflineReasonId, OfflineResourceKind, OfflineResourcePreview,
 };
-use crate::model::memory::{MemoryEntry, MemoryStaleReasonId, MemoryStatus};
+use crate::model::memory::{MemoryEntry, MemoryLink, MemoryNodeKind, MemoryStaleReasonId, MemoryStatus};
 use crate::model::misc::IpcErrorId;
 use crate::model::task::{Task, TaskStatus};
 use crate::model::Detail;
@@ -56,29 +56,71 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
     }
 
     let all_assets = db.list_assets()?;
+    let all_projects = db.list_projects()?;
+    let hub_scope = crate::memory::VisibilityScope::restricted_with_projects(
+        allowed_assets.iter().cloned(),
+        allowed_projects.iter().cloned(),
+    );
+
     let assets: Vec<Asset> = all_assets
-        .into_iter()
+        .iter()
         .filter(|a| allowed_assets.contains(a.id()))
+        .cloned()
         .map(sanitize_asset_for_hub)
         .collect();
 
-    let all_projects = db.list_projects()?;
-    let projects = all_projects
-        .into_iter()
+    let projects: Vec<_> = all_projects
+        .iter()
         .filter(|p| allowed_projects.contains(&p.id))
+        .cloned()
         .collect();
 
     let memory_entries: Vec<MemoryEntry> = db
         .list_memory_entries()?
         .into_iter()
-        .filter(|m| memory_visible_for_hub(m, &allowed_assets, &allowed_projects))
+        .filter(|m| {
+            memory_visible_for_hub(m, &allowed_assets, &allowed_projects)
+                && hub_scope
+                    .check_memory_text(&all_assets, &m.title, &m.content, m.verification_evidence.as_deref())
+                    .is_ok()
+        })
         .collect();
+    let visible_memory_ids: BTreeSet<String> = memory_entries.iter().map(|m| m.id.clone()).collect();
     let mut memory_revisions = Vec::new();
     for entry in &memory_entries {
         if let Ok(revs) = db.list_memory_revisions(&entry.id) {
-            memory_revisions.extend(revs);
+            for rev in revs {
+                if hub_scope.allows_all_assets(&rev.asset_ids)
+                    && hub_scope
+                        .check_memory_text(
+                            &all_assets,
+                            &rev.title,
+                            &rev.content,
+                            rev.verification_evidence.as_deref(),
+                        )
+                        .is_ok()
+                {
+                    memory_revisions.push(rev);
+                }
+            }
         }
     }
+    let memory_links: Vec<MemoryLink> = db
+        .list_memory_links()?
+        .into_iter()
+        .filter(|l| {
+            link_endpoint_allowed(l.from_kind, &l.from_id, &allowed_projects, &allowed_assets, &visible_memory_ids)
+                && link_endpoint_allowed(l.to_kind, &l.to_id, &allowed_projects, &allowed_assets, &visible_memory_ids)
+                && hub_scope
+                    .check_memory_text(
+                        &all_assets,
+                        l.meaning.as_deref().unwrap_or_default(),
+                        "",
+                        l.evidence.as_deref(),
+                    )
+                    .is_ok()
+        })
+        .collect();
 
     let all_tasks = db.list_tasks()?;
     let tasks: Vec<Task> = all_tasks
@@ -115,6 +157,7 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         deletions: db.hub_deletions()?,
         memory_entries,
         memory_revisions,
+        memory_links,
         tasks,
         handoffs,
         operations,
@@ -138,6 +181,20 @@ fn sanitize_asset_for_hub(mut asset: Asset) -> Asset {
         auth.password_saved = false;
     }
     asset
+}
+
+fn link_endpoint_allowed(
+    kind: MemoryNodeKind,
+    id: &str,
+    allowed_projects: &BTreeSet<String>,
+    allowed_assets: &BTreeSet<String>,
+    allowed_memories: &BTreeSet<String>,
+) -> bool {
+    match kind {
+        MemoryNodeKind::Project => allowed_projects.contains(id),
+        MemoryNodeKind::Asset => allowed_assets.contains(id),
+        MemoryNodeKind::Memory => allowed_memories.contains(id),
+    }
 }
 
 fn memory_visible_for_hub(
@@ -187,6 +244,7 @@ pub fn build_hub_delta(db: &Db, now_iso: &str) -> Result<HubSyncDelta> {
             memory_revisions.extend(revs);
         }
     }
+    let memory_links = db.list_memory_links()?;
     let tasks = db.list_tasks()?;
     let mut handoffs = Vec::new();
     for t in &tasks {
@@ -205,6 +263,7 @@ pub fn build_hub_delta(db: &Db, now_iso: &str) -> Result<HubSyncDelta> {
         deletions: db.hub_deletions()?,
         memory_entries,
         memory_revisions,
+        memory_links,
         tasks,
         handoffs,
         operations,
@@ -338,6 +397,24 @@ pub fn apply_sync_bundle_on_hub(
     for rev in &bundle.memory_revisions {
         if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
     }
+    for link in &bundle.memory_links {
+        merge_memory_link(db, link, false)?;
+    }
+    if auth_applied {
+        // 移除已撤权端点残留的离机知识关联，防止撤权后反向引用残留
+        let hub_assets: BTreeSet<String> = db.list_assets()?.into_iter().map(|a| a.id().to_string()).collect();
+        let hub_projects: BTreeSet<String> = db.list_projects()?.into_iter().map(|p| p.id).collect();
+        let hub_memories: BTreeSet<String> = db.list_memory_entries()?.into_iter().map(|m| m.id).collect();
+        for existing in db.list_memory_links()? {
+            if !link_endpoint_allowed(existing.from_kind, &existing.from_id, &hub_projects, &hub_assets, &hub_memories)
+                || !link_endpoint_allowed(existing.to_kind, &existing.to_id, &hub_projects, &hub_assets, &hub_memories)
+            {
+                let _ = db.delete_memory_link(&existing.id);
+                // 仅因 Hub 撤权裁剪移除的离机副本不应作为用户删除墓碑回流删掉桌面本机关联
+                let _ = db.clear_hub_deletion("memory_link", &existing.id);
+            }
+        }
+    }
     for task in &bundle.tasks {
         if let Some(conflict) = merge_task(db, task, now_iso)? {
             conflicts.push(conflict);
@@ -429,6 +506,9 @@ pub fn apply_hub_delta_on_desktop(
     for rev in &delta.memory_revisions {
         if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
     }
+    for link in &delta.memory_links {
+        merge_memory_link(db, link, true)?;
+    }
     let mut updated_tasks = BTreeSet::new();
     for task in &delta.tasks {
         let before = db.get_task(&task.id)?;
@@ -465,6 +545,32 @@ pub fn apply_hub_delta_on_desktop(
     db.put_hub_config(&cfg)?;
     tx.commit()?;
     Ok(conflicts)
+}
+
+fn merge_memory_link(db: &Db, incoming: &MemoryLink, desktop: bool) -> Result<()> {
+    if let Some(deleted_rev) = db.hub_deletion_revision("memory_link", &incoming.id)? {
+        if deleted_rev >= incoming.revision as i64 {
+            return Ok(());
+        }
+        db.clear_hub_deletion("memory_link", &incoming.id)?;
+    }
+    if (incoming.from_kind == MemoryNodeKind::Memory && db.hub_deleted("memory", &incoming.from_id)?)
+        || (incoming.to_kind == MemoryNodeKind::Memory && db.hub_deleted("memory", &incoming.to_id)?)
+    {
+        return Ok(());
+    }
+    if let Some(local) = db.get_memory_link(&incoming.id)?
+        && (local == *incoming
+            || local.revision > incoming.revision
+            || (local.revision == incoming.revision && local.updated_at >= incoming.updated_at))
+    {
+        return Ok(());
+    }
+    db.upsert_memory_link(incoming)?;
+    if desktop {
+        db.set_memory_sync_pending(true)?;
+    }
+    Ok(())
 }
 
 /// 合并单条记忆：同 ID 同修订且内容一致跳过；一方严格领先且内容演进则快进；

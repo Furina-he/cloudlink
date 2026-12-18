@@ -156,6 +156,8 @@ const MIGRATIONS: &[&str] = &[
     // v14: P13 self-hosted Hub config, offline SSH/cloud adapters, sync conflicts, pending revocations and idempotent deliveries.
     hub::MIGRATION,
     hub::SYNC_MIGRATION,
+    // v16: P14 Wiki knowledge links and deletion tombstones for Hub sync.
+    memory::WIKI_LINKS_MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

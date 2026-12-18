@@ -13,7 +13,7 @@ use crate::model::env::EnvId;
 use crate::model::github::GithubScopeMode;
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 
-pub const TEMPLATE_VERSION: u32 = 10;
+pub const TEMPLATE_VERSION: u32 = 11;
 pub const DESCRIPTION_LIMIT: usize = 1024;
 pub const HEALTH_CHECK: &str = include_str!("templates/health-check.md");
 /// 等待审批、超时和结果不明时怎么办；正文只留一句指向它
@@ -690,6 +690,7 @@ pub fn render_skill(input: &RenderInput) -> Rendered {
     };
     let target_arg = format!("--target {}", entry.quote(input.agent_key, false));
     let memory_index = entry.call("memory index", None, &target_arg, false);
+    let memory_search = entry.call("memory search", None, &format!("{target_arg} --query '<keywords>'"), false);
     let memory_read = entry.call("memory read", None, &format!("{target_arg} --id '<id>'"), false);
     let memory_write = entry.call(
         "memory write",
@@ -721,6 +722,7 @@ pub fn render_skill(input: &RenderInput) -> Rendered {
             "inbox": input.inbox,
             "example_name": example_name,
             "memory_index": memory_index,
+            "memory_search": memory_search,
             "memory_read": memory_read,
             "memory_write": memory_write,
             "handoff_list": handoff_list,

@@ -59,6 +59,7 @@ impl Db {
             "task_requests",
             "handoff_revisions",
             "tasks",
+            "memory_links",
             "memory_revisions",
             "memory_entries",
             "hub_deletions",

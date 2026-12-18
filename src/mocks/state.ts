@@ -21,6 +21,7 @@ import type {
   Inclusion,
   IpcError,
   MemoryEntry,
+  MemoryLink,
   MemoryMigrationStatus,
   MemoryRevision,
   OfflineCloudAdapterConfig,
@@ -179,6 +180,7 @@ export const db = {
   operations: structuredClone(fx.operations),
   notes: structuredClone(fx.notes),
   memoryEntries: [] as MemoryEntry[],
+  memoryLinks: [] as MemoryLink[],
   memoryRequests: new Map<string, string>(),
   taskRequests: new Map<string, string>(),
   collectionRevision: 0,
@@ -276,6 +278,7 @@ if (scenario === "empty") {
   db.operations = []
   db.notes = []
   db.memoryEntries = []
+  db.memoryLinks = []
   db.memoryRequests.clear()
   db.taskRequests.clear()
   db.memoryRevisions = {}

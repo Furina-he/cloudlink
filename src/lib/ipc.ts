@@ -45,11 +45,18 @@ import type {
   KeyCheck,
   KeyCheckRequest,
   MemoryEntry,
+  MemoryEntryDetail,
   MemoryEntryInput,
+  MemoryGraphSnapshot,
+  MemoryLink,
+  MemoryLinkInput,
   MemoryMaintenanceRequest,
+  MemoryNodeKind,
   MemoryOverview,
   MemoryRevertRequest,
   MemoryRevision,
+  MemorySearchQuery,
+  MemorySearchResult,
   Mode,
   Operation,
   OperationQuery,
@@ -219,10 +226,20 @@ export const ipc = {
   mergeNotes: (items: { id: string; text?: string }[]) =>
     invoke<SaveResult>("merge_notes", { items }),
   dismissNotes: (ids: string[]) => invoke<void>("dismiss_notes", { ids }),
-  /** P11c：共享记忆与任务交接（全部免重编译 Skill） */
+  /** P11c / P14b：共享记忆、Wiki 图谱与任务交接（全部免重编译 Skill） */
   getMemoryOverview: () => invoke<MemoryOverview>("get_memory_overview"),
   listMemoryRevisions: (entryId: string) =>
     invoke<MemoryRevision[]>("list_memory_revisions", { entryId }),
+  getMemoryGraph: (focusKind?: MemoryNodeKind, focusId?: string) =>
+    invoke<MemoryGraphSnapshot>("get_memory_graph", { focusKind, focusId }),
+  searchMemory: (query: MemorySearchQuery) =>
+    invoke<MemorySearchResult>("search_memory", { query }),
+  getMemoryDetail: (entryId: string) =>
+    invoke<MemoryEntryDetail>("get_memory_detail", { entryId }),
+  saveMemoryLink: (input: MemoryLinkInput) =>
+    invoke<MemoryLink>("save_memory_link", { input }),
+  deleteMemoryLink: (id: string) =>
+    invoke<void>("delete_memory_link", { id }),
   saveMemoryEntry: (input: MemoryEntryInput) =>
     invoke<MemoryEntry>("save_memory_entry", { input }),
   revertMemoryEntry: (req: MemoryRevertRequest) =>

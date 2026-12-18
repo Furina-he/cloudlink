@@ -3,14 +3,25 @@
 import { emit } from "@tauri-apps/api/event"
 
 import type {
+  MemoryBacklink,
   MemoryEntry,
+  MemoryEntryDetail,
   MemoryEntryInput,
+  MemoryGraphEdge,
+  MemoryGraphNode,
+  MemoryGraphSnapshot,
   MemoryIndex,
+  MemoryLink,
+  MemoryLinkInput,
   MemoryMaintenanceRequest,
+  MemoryNodeKind,
   MemoryOrganizeReasonId,
   MemoryOverview,
   MemoryRevertRequest,
   MemoryRevision,
+  MemorySearchHit,
+  MemorySearchQuery,
+  MemorySearchResult,
   PromoteLegacyNoteRequest,
 } from "@/bindings"
 import { disabledExports, INJECTION, secretRule } from "./lint"
@@ -219,6 +230,18 @@ function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
   } else {
     db.memoryEntries.unshift(entry)
   }
+  if (input.removeLinkIds?.length) {
+    const rm = new Set(input.removeLinkIds)
+    db.memoryLinks = db.memoryLinks.filter((l) => !rm.has(l.id))
+  }
+  if (input.links?.length) {
+    for (const li of input.links) {
+      upsertMockLink({ ...li, fromKind: li.fromKind ?? "memory", fromId: li.fromId ?? id }, "user", ts)
+    }
+  }
+  rev.links = db.memoryLinks
+    .filter((l) => (l.fromKind === "memory" && l.fromId === id) || (l.toKind === "memory" && l.toId === id))
+    .map((l) => structuredClone(l))
   db.memoryRevisions[id] = [rev, ...(db.memoryRevisions[id] ?? [])]
   if (key) db.memoryRequests.set(key, id)
   db.memoryOrganizeMeta.writesSinceOrganize += 1
@@ -258,6 +281,14 @@ function revertMemoryEntry(req: MemoryRevertRequest): MemoryEntry {
   entry.caller = undefined
   entry.updatedAt = ts
 
+  if (target.links) {
+    db.memoryLinks = db.memoryLinks.filter(
+      (l) => !((l.fromKind === "memory" && l.fromId === entry.id) || (l.toKind === "memory" && l.toId === entry.id))
+    )
+    for (const saved of target.links) {
+      db.memoryLinks.push({ ...structuredClone(saved), revision: saved.revision + 1, updatedAt: ts })
+    }
+  }
   const rev: MemoryRevision = {
     id: newId("mrev"),
     entryId: entry.id,
@@ -271,6 +302,9 @@ function revertMemoryEntry(req: MemoryRevertRequest): MemoryEntry {
     verificationEvidence: entry.verificationEvidence,
     verifiedAt: entry.verifiedAt,
     revertedFromRevision: req.targetRevision,
+    links: db.memoryLinks
+      .filter((l) => (l.fromKind === "memory" && l.fromId === entry.id) || (l.toKind === "memory" && l.toId === entry.id))
+      .map((l) => structuredClone(l)),
     snapshotPath: `.revisions/${entry.id}/rev_${String(nextRev).padStart(4, "0")}.md`,
     createdAt: ts,
   }
@@ -294,6 +328,9 @@ function deleteMemoryEntry(id: string, expectedRevision?: number) {
   if (expectedRevision !== undefined && entry.revision !== expectedRevision) fail("memory-stale")
   db.memoryEntries.splice(idx, 1)
   delete db.memoryRevisions[id]
+  db.memoryLinks = db.memoryLinks.filter(
+    (l) => !((l.fromKind === "memory" && l.fromId === id) || (l.toKind === "memory" && l.toId === id))
+  )
   logActivity({
     kind: "memory",
     assetId: entry.assetId,
@@ -402,11 +439,407 @@ function promoteLegacyNote(req: PromoteLegacyNoteRequest): MemoryEntry {
   return entry
 }
 
+function nodeKey(kind: MemoryNodeKind, id: string): string {
+  return `${kind}:${id}`
+}
+
+function shortId(id: string): string {
+  return id.length > 12 ? id.slice(-6) : id
+}
+
+function upsertMockLink(input: MemoryLinkInput, source: "user" | "agent", ts: string): MemoryLink {
+  const fromKind = input.fromKind ?? fail("settings-invalid")
+  const fromId = input.fromId?.trim() || fail("settings-invalid")
+  const toKind = input.toKind
+  const toId = input.toId.trim() || fail("settings-invalid")
+  if (fromKind === toKind && fromId === toId) fail("settings-invalid")
+  if (fromKind !== "memory" && toKind !== "memory") fail("settings-invalid")
+  if (input.meaning?.trim()) securityCheck(input.meaning)
+  if (input.evidence?.trim()) securityCheck(input.evidence)
+  const existing = input.id
+    ? db.memoryLinks.find((l) => l.id === input.id)
+    : db.memoryLinks.find(
+        (l) =>
+          l.fromKind === fromKind &&
+          l.fromId === fromId &&
+          l.toKind === toKind &&
+          l.toId === toId &&
+          l.relation === input.relation
+      )
+  const next: MemoryLink = {
+    id: existing?.id ?? newId("mlk"),
+    fromKind,
+    fromId,
+    toKind,
+    toId,
+    relation: input.relation,
+    meaning: input.meaning?.trim() || existing?.meaning,
+    source,
+    verification: input.verification ?? existing?.verification ?? "verified",
+    caller: existing?.caller,
+    evidence: input.evidence?.trim() || existing?.evidence,
+    revision: existing ? existing.revision + 1 : 1,
+    createdAt: existing?.createdAt ?? ts,
+    updatedAt: ts,
+  }
+  if (existing) {
+    Object.assign(existing, next)
+  } else {
+    db.memoryLinks.push(next)
+  }
+  return next
+}
+
+function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGraphSnapshot {
+  const nowMs = Date.now()
+  const prjMap = new Map(db.projects.map((p) => [p.id, p]))
+  const astMap = new Map(db.assets.map((a) => [a.id, a]))
+  const memMap = new Map(db.memoryEntries.filter((e) => e.status !== "archived").map((e) => [e.id, e]))
+
+  const prjCounts = new Map<string, number>()
+  for (const p of prjMap.values()) {
+    const k = p.name.trim().toLowerCase()
+    prjCounts.set(k, (prjCounts.get(k) ?? 0) + 1)
+  }
+  const astCounts = new Map<string, number>()
+  for (const a of astMap.values()) {
+    const k = a.name.trim().toLowerCase()
+    astCounts.set(k, (astCounts.get(k) ?? 0) + 1)
+  }
+  const memCounts = new Map<string, number>()
+  for (const e of memMap.values()) {
+    const k = e.title.trim().toLowerCase()
+    memCounts.set(k, (memCounts.get(k) ?? 0) + 1)
+  }
+
+  const assetOwner = new Map<string, string>()
+  for (const p of prjMap.values()) {
+    for (const l of p.links) {
+      if (l.status === "confirmed" && l.verification === "valid" && astMap.has(l.assetId) && !assetOwner.has(l.assetId)) {
+        assetOwner.set(l.assetId, p.id)
+      }
+    }
+  }
+
+  const edges: MemoryGraphEdge[] = []
+  const seenIds = new Set<string>()
+  const explicitPairs = new Set<string>()
+  const memOwner = new Map<string, string>()
+
+  const hasEndpoint = (kind: MemoryNodeKind, id: string) =>
+    kind === "project" ? prjMap.has(id) : kind === "asset" ? astMap.has(id) : memMap.has(id)
+
+  for (const l of db.memoryLinks) {
+    if (!hasEndpoint(l.fromKind, l.fromId) || !hasEndpoint(l.toKind, l.toId)) continue
+    const fk = nodeKey(l.fromKind, l.fromId)
+    const tk = nodeKey(l.toKind, l.toId)
+    if (fk === tk) continue
+    if (l.fromKind === "memory" && l.toKind === "project" && !memOwner.has(l.fromId)) memOwner.set(l.fromId, l.toId)
+    if (l.toKind === "memory" && l.fromKind === "project" && !memOwner.has(l.toId)) memOwner.set(l.toId, l.fromId)
+    explicitPairs.add(fk < tk ? `${fk}|${tk}` : `${tk}|${fk}`)
+    if (seenIds.add(l.id)) {
+      edges.push({
+        id: l.id,
+        fromKey: fk,
+        toKey: tk,
+        fromKind: l.fromKind,
+        fromId: l.fromId,
+        toKind: l.toKind,
+        toId: l.toId,
+        relation: l.relation,
+        meaning: l.meaning,
+        source: l.source,
+        verification: l.verification,
+        evidence: l.evidence,
+        removable: l.source === "agent" || l.source === "user",
+      })
+    }
+  }
+
+  for (const p of prjMap.values()) {
+    const byAsset = new Map<string, typeof p.links>()
+    for (const l of p.links) {
+      if (l.status === "confirmed" && l.verification === "valid" && astMap.has(l.assetId)) {
+        const list = byAsset.get(l.assetId) ?? []
+        list.push(l)
+        byAsset.set(l.assetId, list)
+      }
+    }
+    for (const [aid, list] of byAsset) {
+      const id = `prj:${p.id}:${aid}`
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+      const relation = list.some((l) => l.role === "deployment")
+        ? "deploys-to"
+        : list.some((l) => l.role === "dependency" || l.role === "release-source")
+          ? "depends-on"
+          : "relates-to"
+      const meaning = [...new Set(list.map((l) => (l.domain || l.scopeItemName ? `${l.role} (${l.domain || l.scopeItemName})` : l.role)))].join(", ")
+      edges.push({
+        id,
+        fromKey: nodeKey("project", p.id),
+        toKey: nodeKey("asset", aid),
+        fromKind: "project",
+        fromId: p.id,
+        toKind: "asset",
+        toId: aid,
+        relation,
+        meaning,
+        source: "confirmed-project-link",
+        verification: "verified",
+        removable: false,
+      })
+    }
+  }
+
+  for (const e of memMap.values()) {
+    const mk = nodeKey("memory", e.id)
+    const verification = e.kind === "inferred" ? "unverified" : "verified"
+    if (e.projectId && prjMap.has(e.projectId)) {
+      const pk = nodeKey("project", e.projectId)
+      const pair = mk < pk ? `${mk}|${pk}` : `${pk}|${mk}`
+      const id = `scope:prj:${e.id}:${e.projectId}`
+      if (!explicitPairs.has(pair) && !seenIds.has(id)) {
+        seenIds.add(id)
+        edges.push({
+          id,
+          fromKey: mk,
+          toKey: pk,
+          fromKind: "memory",
+          fromId: e.id,
+          toKind: "project",
+          toId: e.projectId,
+          relation: "documents",
+          meaning: e.topic,
+          source: "memory-scope",
+          verification,
+          removable: false,
+        })
+      }
+    }
+    const scopeAssets = new Set([...e.assetIds, ...(e.assetId ? [e.assetId] : [])])
+    for (const aid of scopeAssets) {
+      if (!astMap.has(aid)) continue
+      const ak = nodeKey("asset", aid)
+      const pair = mk < ak ? `${mk}|${ak}` : `${ak}|${mk}`
+      const id = `scope:ast:${e.id}:${aid}`
+      if (!explicitPairs.has(pair) && !seenIds.has(id)) {
+        seenIds.add(id)
+        edges.push({
+          id,
+          fromKey: mk,
+          toKey: ak,
+          fromKind: "memory",
+          fromId: e.id,
+          toKind: "asset",
+          toId: aid,
+          relation: "documents",
+          meaning: e.topic,
+          source: "memory-scope",
+          verification,
+          removable: false,
+        })
+      }
+    }
+  }
+
+  const allNodes = new Map<string, MemoryGraphNode>()
+  for (const p of prjMap.values()) {
+    const dup = (prjCounts.get(p.name.trim().toLowerCase()) ?? 0) > 1
+    const base = p.summary.trim() || `${p.links.filter((l) => l.status === "confirmed").length} links`
+    allNodes.set(nodeKey("project", p.id), {
+      key: nodeKey("project", p.id),
+      kind: "project",
+      id: p.id,
+      title: p.name,
+      subtitle: dup ? `${base} · ${p.id}` : base,
+      projectId: p.id,
+      revision: p.revision,
+      updatedAt: p.updatedAt,
+      recent: false,
+      linkCount: 0,
+    })
+  }
+  for (const a of astMap.values()) {
+    const dup = (astCounts.get(a.name.trim().toLowerCase()) ?? 0) > 1
+    const rawSub = a.type === "vps" ? a.connection.sshAlias || "ssh" : a.account || a.cliProvider
+    allNodes.set(nodeKey("asset", a.id), {
+      key: nodeKey("asset", a.id),
+      kind: "asset",
+      id: a.id,
+      title: a.name,
+      subtitle: dup ? `${rawSub} · ${shortId(a.id)}` : rawSub,
+      assetType: a.type,
+      provider: a.type === "cli" ? a.cliProvider : undefined,
+      projectId: assetOwner.get(a.id),
+      updatedAt: a.updatedAt,
+      recent: false,
+      linkCount: 0,
+    })
+  }
+  for (const e of memMap.values()) {
+    const dup = (memCounts.get(e.title.trim().toLowerCase()) ?? 0) > 1
+    const targetName =
+      e.scope === "global"
+        ? `global · ${e.topic}`
+        : e.scope === "project"
+          ? `${prjMap.get(e.projectId ?? "")?.name ?? "project"} · ${e.topic}`
+          : `${astMap.get(e.assetId ?? "")?.name ?? "asset"} · ${e.topic}`
+    const updatedMs = Date.parse(e.updatedAt)
+    allNodes.set(nodeKey("memory", e.id), {
+      key: nodeKey("memory", e.id),
+      kind: "memory",
+      id: e.id,
+      title: e.title,
+      subtitle: dup ? `${targetName} · ${shortId(e.id)}` : targetName,
+      scope: e.scope,
+      memoryKind: e.kind,
+      memoryStatus: e.status,
+      projectId: e.projectId ?? memOwner.get(e.id) ?? (e.assetId ? assetOwner.get(e.assetId) : undefined),
+      revision: e.revision,
+      verifiedAt: e.verifiedAt,
+      updatedAt: e.updatedAt,
+      recent: Number.isFinite(updatedMs) && nowMs - updatedMs <= 24 * 60 * 60 * 1000,
+      linkCount: 0,
+    })
+  }
+
+  let keptEdges = edges
+  let keptKeys: Set<string> | null = null
+  if (focusKind && focusId) {
+    const center = nodeKey(focusKind, focusId)
+    if (!allNodes.has(center)) fail("not-found", { id: focusId })
+    keptKeys = new Set([center])
+    for (const edge of edges) {
+      if (edge.fromKey === center) keptKeys.add(edge.toKey)
+      if (edge.toKey === center) keptKeys.add(edge.fromKey)
+    }
+    keptEdges = edges.filter((e) => keptKeys!.has(e.fromKey) && keptKeys!.has(e.toKey))
+  }
+
+  const deg = new Map<string, number>()
+  for (const e of keptEdges) {
+    deg.set(e.fromKey, (deg.get(e.fromKey) ?? 0) + 1)
+    deg.set(e.toKey, (deg.get(e.toKey) ?? 0) + 1)
+  }
+  const nodes = [...allNodes.values()]
+    .filter((n) => !keptKeys || keptKeys.has(n.key))
+    .map((n) => ({ ...n, linkCount: deg.get(n.key) ?? 0 }))
+
+  return {
+    nodes,
+    edges: keptEdges,
+    projectCount: nodes.filter((n) => n.kind === "project").length,
+    assetCount: nodes.filter((n) => n.kind === "asset").length,
+    memoryCount: nodes.filter((n) => n.kind === "memory").length,
+    syncPending: false,
+  }
+}
+
+function mockBacklinks(kind: MemoryNodeKind, id: string): MemoryBacklink[] {
+  const graph = buildMockGraph()
+  const byKey = new Map(graph.nodes.map((n) => [n.key, n]))
+  const key = nodeKey(kind, id)
+  const out: MemoryBacklink[] = []
+  for (const e of graph.edges) {
+    const outgoing = e.fromKey === key
+    const incoming = e.toKey === key
+    if (!outgoing && !incoming) continue
+    const peer = byKey.get(outgoing ? e.toKey : e.fromKey)
+    if (!peer) continue
+    out.push({
+      linkId: e.id,
+      peerKind: peer.kind,
+      peerId: peer.id,
+      peerTitle: peer.title,
+      peerSubtitle: peer.subtitle,
+      direction: outgoing ? "outgoing" : "incoming",
+      relation: e.relation,
+      meaning: e.meaning,
+      source: e.source,
+      verification: e.verification,
+      evidence: e.evidence,
+      removable: e.removable,
+    })
+  }
+  return out
+}
+
+function searchMemory(query: MemorySearchQuery): MemorySearchResult {
+  const tokens = (query.query ?? "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+  const hits: MemorySearchHit[] = []
+  for (const entry of db.memoryEntries) {
+    if (entry.status === "archived") continue
+    if (query.scope && entry.scope !== query.scope) continue
+    if (query.projectId && entry.projectId !== query.projectId) continue
+    if (query.assetId && entry.assetId !== query.assetId && !entry.assetIds.includes(query.assetId)) continue
+    if (query.topic && entry.topic.toLowerCase() !== query.topic.toLowerCase()) continue
+    const links = mockBacklinks("memory", entry.id)
+    const hay = `${entry.id} ${entry.title} ${entry.topic} ${entry.content} ${entry.verificationEvidence ?? ""} ${links.map((l) => `${l.peerTitle} ${l.meaning ?? ""}`).join(" ")}`.toLowerCase()
+    if (tokens.some((t) => !hay.includes(t))) continue
+    hits.push({
+      entry,
+      snippet: entry.content.slice(0, 160),
+      score: tokens.length ? 30 : 10,
+      links,
+    })
+  }
+  const totalVisible = hits.length
+  return { hits: hits.slice(0, query.limit ?? 20), totalVisible }
+}
+
+function getMemoryDetail(entryId: string): MemoryEntryDetail {
+  const entry = db.memoryEntries.find((e) => e.id === entryId) ?? fail("not-found", { id: entryId })
+  return {
+    entry,
+    links: mockBacklinks("memory", entry.id),
+    revisions: db.memoryRevisions[entry.id] ?? [],
+  }
+}
+
+function saveMemoryLink(input: MemoryLinkInput): MemoryLink {
+  const ts = now()
+  const link = upsertMockLink(input, "user", ts)
+  logActivity({
+    kind: "memory",
+    messageId: "memory-link-saved",
+    params: { relation: link.relation, from: link.fromId, to: link.toId },
+    ok: true,
+  })
+  void emit("memory://changed", { entryId: link.fromKind === "memory" ? link.fromId : link.toId, revision: link.revision })
+  return link
+}
+
+function deleteMemoryLink(id: string) {
+  const idx = db.memoryLinks.findIndex((l) => l.id === id)
+  if (idx < 0) fail("not-found", { id })
+  const [removed] = db.memoryLinks.splice(idx, 1)
+  logActivity({
+    kind: "memory",
+    messageId: "memory-link-deleted",
+    params: { relation: removed.relation, from: removed.fromId, to: removed.toId },
+    ok: true,
+  })
+  void emit("memory://changed", {
+    entryId: removed.fromKind === "memory" ? removed.fromId : removed.toId,
+    revision: removed.revision + 1,
+  })
+}
+
 type Args = Record<string, unknown>
 
 export const memoryHandlers: Record<string, (a: Args) => unknown> = {
   get_memory_overview: () => getMemoryOverview(),
   list_memory_revisions: (a) => db.memoryRevisions[a.entryId as string] ?? [],
+  get_memory_graph: (a) => buildMockGraph(a.focusKind as MemoryNodeKind | undefined, a.focusId as string | undefined),
+  search_memory: (a) => searchMemory((a.query as MemorySearchQuery | undefined) ?? {}),
+  get_memory_detail: (a) => getMemoryDetail(a.entryId as string),
+  save_memory_link: (a) => saveMemoryLink(a.input as MemoryLinkInput),
+  delete_memory_link: (a) => deleteMemoryLink(a.id as string),
   save_memory_entry: (a) => saveMemoryEntry(a.input as MemoryEntryInput),
   revert_memory_entry: (a) => revertMemoryEntry(a.req as MemoryRevertRequest),
   delete_memory_entry: (a) => deleteMemoryEntry(a.id as string, a.expectedRevision as number | undefined),

@@ -1,4 +1,4 @@
-//! P11c 本机受管 CLI：`cloudlink-guard memory <index|read|write>` 与 `cloudlink-guard handoff <list|load|save>`。
+//! P11c / P14b 本机受管 CLI：`cloudlink-guard memory <index|search|links|read|write>` 与 `cloudlink-guard handoff <list|load|save>`。
 //! - 严格以自身二进制上级数据目录作为唯一根，绝不读取 `HOME`/`USERPROFILE`/`APPDATA`/`CLOUDLINK_HOME`。
 //! - 每次读写即时从 SQLite 核验当前运行环境与目标／资源的最新授权范围，撤权立即生效。
 //! - 写前经过密钥扫描与注入拦截，且只写受管 `memory/` 目录与 SQLite，绝不触发 Skill 重编译。
@@ -13,7 +13,10 @@ use cloudlink_core::memory::{self, tasks};
 use cloudlink_core::model::delivery::AgentBrand;
 use cloudlink_core::model::env::EnvId;
 use cloudlink_core::model::guard::{InvocationProvenance, InvocationSource};
-use cloudlink_core::model::memory::{MemoryEntryInput, MemoryKind, MemoryScope, MemorySource};
+use cloudlink_core::model::memory::{
+    MemoryEntryInput, MemoryKind, MemoryLinkInput, MemoryLinkRelation, MemoryLinkVerification, MemoryNodeKind,
+    MemoryScope, MemorySearchQuery, MemorySource,
+};
 use cloudlink_core::model::misc::IpcErrorId;
 use cloudlink_core::model::task::{
     DeliveryStepStatus, TaskChannel, TaskDeliveryChecks, TaskDeliveryStep, TaskInput, TaskQuery, TaskStatus,
@@ -151,6 +154,46 @@ fn parse_memory_kind(raw: &str) -> Result<MemoryKind, AppError> {
     }
 }
 
+fn parse_node_kind(raw: &str) -> Result<MemoryNodeKind, AppError> {
+    MemoryNodeKind::parse(raw).ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))
+}
+
+fn parse_link_relation(raw: &str) -> Result<MemoryLinkRelation, AppError> {
+    MemoryLinkRelation::parse(raw).ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))
+}
+
+/// 解析 `--link '<kind>:<id>:<relation>[:<meaning>]'`（例如 `asset:ast_cf:depends-on:CDN proxy`）。
+fn parse_link_spec(raw: &str, verification: MemoryLinkVerification) -> Result<MemoryLinkInput, AppError> {
+    let mut parts = raw.splitn(4, ':');
+    let kind_raw = parts
+        .next()
+        .ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))?;
+    let id_raw = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))?;
+    let rel_raw = parts
+        .next()
+        .ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))?;
+    let meaning = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Ok(MemoryLinkInput {
+        id: None,
+        from_kind: None,
+        from_id: None,
+        to_kind: parse_node_kind(kind_raw)?,
+        to_id: id_raw.to_string(),
+        relation: parse_link_relation(rel_raw)?,
+        meaning,
+        verification: Some(verification),
+        evidence: None,
+    })
+}
+
 fn parse_task_status(raw: &str) -> Result<TaskStatus, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "pending" => Ok(TaskStatus::Pending),
@@ -225,7 +268,9 @@ fn run_inner(args: &[String], root: &Path) -> Result<Value, AppError> {
     }
     let mut response = match (domain, sub) {
         ("memory", "index") => run_memory_index(&db, rest, now_secs),
-        ("memory", "read") => run_memory_read(&db, rest),
+        ("memory", "search") => run_memory_search(&db, rest, now_secs),
+        ("memory", "links") => run_memory_links(&db, rest, now_secs),
+        ("memory", "read") => run_memory_read(&db, rest, now_secs),
         ("memory", "write") => run_memory_write(&paths, &db, rest, now_secs),
         ("handoff", "list") => run_handoff_list(&db, rest),
         ("handoff", "load") => run_handoff_load(&paths, &db, rest),
@@ -271,7 +316,123 @@ fn run_memory_index(db: &Db, args: &[String], now_secs: i64) -> Result<Value, Ap
     Ok(value)
 }
 
-fn run_memory_read(db: &Db, args: &[String]) -> Result<Value, AppError> {
+fn run_memory_search(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
+    let mut env = None;
+    let mut target = None;
+    let mut asset = None;
+    let mut query_text = None;
+    let mut mem_scope = None;
+    let mut project = None;
+    let mut topic = None;
+    let mut node_kind = None;
+    let mut node_id = None;
+    let mut limit = None;
+    let mut agent = None;
+    let mut session = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" if env.is_none() => env = Some(next_val(args, &mut i)?.to_string()),
+            "--target" if target.is_none() => target = Some(next_val(args, &mut i)?.to_string()),
+            "--asset" if asset.is_none() => asset = Some(next_val(args, &mut i)?.to_string()),
+            "--query" if query_text.is_none() => query_text = Some(next_val(args, &mut i)?.to_string()),
+            "--scope" if mem_scope.is_none() => mem_scope = Some(parse_memory_scope(next_val(args, &mut i)?)?),
+            "--project" if project.is_none() => project = Some(next_val(args, &mut i)?.to_string()),
+            "--topic" if topic.is_none() => topic = Some(next_val(args, &mut i)?.to_string()),
+            "--node-kind" if node_kind.is_none() => node_kind = Some(parse_node_kind(next_val(args, &mut i)?)?),
+            "--node-id" if node_id.is_none() => node_id = Some(next_val(args, &mut i)?.to_string()),
+            "--limit" if limit.is_none() => {
+                limit = Some(
+                    next_val(args, &mut i)?
+                        .parse::<u32>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--agent" if agent.is_none() => agent = Some(next_val(args, &mut i)?.to_string()),
+            "--session" if session.is_none() => session = Some(next_val(args, &mut i)?.to_string()),
+            _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+        }
+        i += 1;
+    }
+
+    if node_kind.is_some() != node_id.is_some() {
+        return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+    }
+    let env_id = parse_env(env)?;
+    let _ = parse_agent_caller(agent.as_deref())?;
+    validate_session(session.as_deref())?;
+
+    let scope = memory::resolve_cli_scope(db, &env_id, target.as_deref(), asset.as_deref())?;
+    let query = MemorySearchQuery {
+        query: query_text,
+        scope: mem_scope,
+        project_id: project,
+        asset_id: asset,
+        topic,
+        node_kind,
+        node_id,
+        limit,
+    };
+    let result = memory::search_entries(db, &scope, &query, now_secs)?;
+    let mut out = serde_json::to_value(result)?;
+    out["source"] = "cloudlink".into();
+    Ok(out)
+}
+
+fn run_memory_links(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
+    let mut env = None;
+    let mut target = None;
+    let mut asset = None;
+    let mut id = None;
+    let mut project = None;
+    let mut node_kind = None;
+    let mut node_id = None;
+    let mut agent = None;
+    let mut session = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" if env.is_none() => env = Some(next_val(args, &mut i)?.to_string()),
+            "--target" if target.is_none() => target = Some(next_val(args, &mut i)?.to_string()),
+            "--asset" if asset.is_none() => asset = Some(next_val(args, &mut i)?.to_string()),
+            "--id" if id.is_none() => id = Some(next_val(args, &mut i)?.to_string()),
+            "--project" if project.is_none() => project = Some(next_val(args, &mut i)?.to_string()),
+            "--node-kind" if node_kind.is_none() => node_kind = Some(parse_node_kind(next_val(args, &mut i)?)?),
+            "--node-id" if node_id.is_none() => node_id = Some(next_val(args, &mut i)?.to_string()),
+            "--agent" if agent.is_none() => agent = Some(next_val(args, &mut i)?.to_string()),
+            "--session" if session.is_none() => session = Some(next_val(args, &mut i)?.to_string()),
+            _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+        }
+        i += 1;
+    }
+
+    if node_kind.is_some() != node_id.is_some() {
+        return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+    }
+    let env_id = parse_env(env)?;
+    let _ = parse_agent_caller(agent.as_deref())?;
+    validate_session(session.as_deref())?;
+
+    let scope = memory::resolve_cli_scope(db, &env_id, target.as_deref(), asset.as_deref())?;
+    let (resolved_kind, resolved_id) = match (node_kind, node_id, id, project, asset) {
+        (Some(k), Some(nid), _, _, _) => (k, nid),
+        (None, None, Some(eid), _, _) => (MemoryNodeKind::Memory, eid),
+        (None, None, None, Some(pid), _) => (MemoryNodeKind::Project, pid),
+        (None, None, None, None, Some(aid)) => (MemoryNodeKind::Asset, aid),
+        _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+    };
+    let links = memory::backlinks_for_node(db, &scope, resolved_kind, &resolved_id, now_secs)?;
+    Ok(json!({
+        "source": "cloudlink",
+        "nodeKind": resolved_kind,
+        "nodeId": resolved_id,
+        "links": links,
+    }))
+}
+
+fn run_memory_read(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
     let mut env = None;
     let mut target = None;
     let mut asset = None;
@@ -318,9 +479,18 @@ fn run_memory_read(db: &Db, args: &[String]) -> Result<Value, AppError> {
         topic.as_deref(),
     )?;
 
+    let mut links_map = BTreeMap::new();
+    for entry in &entries {
+        links_map.insert(
+            entry.id.clone(),
+            memory::backlinks_for_node(db, &scope, MemoryNodeKind::Memory, &entry.id, now_secs)?,
+        );
+    }
+
     let mut out = json!({
         "source": "cloudlink",
         "entries": entries,
+        "links": links_map,
     });
     if include_revisions {
         let mut revisions = BTreeMap::new();
@@ -353,6 +523,9 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     let mut task_id = None;
     let mut operation_id = None;
     let mut conflicts_with = None;
+    let mut resolve_conflicts = None;
+    let mut extra_links: Vec<MemoryLinkInput> = Vec::new();
+    let mut remove_link_ids: Vec<String> = Vec::new();
     let mut agent = None;
     let mut session = None;
 
@@ -397,6 +570,16 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             "--conflicts-with" if conflicts_with.is_none() => {
                 conflicts_with = Some(next_val(args, &mut i)?.to_string())
             }
+            "--resolve-conflicts" => resolve_conflicts = Some(true),
+            "--link" => extra_links.push(parse_link_spec(
+                next_val(args, &mut i)?,
+                MemoryLinkVerification::Verified,
+            )?),
+            "--link-unverified" => extra_links.push(parse_link_spec(
+                next_val(args, &mut i)?,
+                MemoryLinkVerification::Unverified,
+            )?),
+            "--unlink" => remove_link_ids.push(next_val(args, &mut i)?.to_string()),
             "--agent" if agent.is_none() => agent = Some(next_val(args, &mut i)?.to_string()),
             "--session" if session.is_none() => session = Some(next_val(args, &mut i)?.to_string()),
             _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
@@ -468,6 +651,18 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         if let Some(cid) = conflicts_with {
             parsed.conflicts_with = Some(cid);
         }
+        if let Some(rc) = resolve_conflicts {
+            parsed.resolve_conflicts = Some(rc);
+        }
+        if !extra_links.is_empty() {
+            parsed.links.get_or_insert_with(Vec::new).extend(extra_links);
+        }
+        if !remove_link_ids.is_empty() {
+            parsed
+                .remove_link_ids
+                .get_or_insert_with(Vec::new)
+                .extend(remove_link_ids);
+        }
         parsed
     } else {
         let resolved_content = if from_stdin {
@@ -514,15 +709,19 @@ fn run_memory_write(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             task_id,
             operation_id,
             conflicts_with,
-            resolve_conflicts: None,
+            resolve_conflicts,
+            links: (!extra_links.is_empty()).then_some(extra_links),
+            remove_link_ids: (!remove_link_ids.is_empty()).then_some(remove_link_ids),
         }
     };
 
     let saved = memory::save_entry(paths, db, input, MemorySource::Agent, caller, &scope_guard, now_secs)?;
+    let links = memory::backlinks_for_node(db, &scope_guard, MemoryNodeKind::Memory, &saved.id, now_secs)?;
 
     Ok(json!({
         "source": "cloudlink",
         "entry": saved,
+        "links": links,
     }))
 }
 

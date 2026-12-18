@@ -32,8 +32,9 @@ use crate::model::hub::{
     VerifyRemoteExecutorRequest,
 };
 use crate::model::memory::{
-    MemoryEntry, MemoryEntryInput, MemoryMaintenanceRequest, MemoryOverview, MemoryRevertRequest, MemoryRevision,
-    PromoteLegacyNoteRequest,
+    MemoryEntry, MemoryEntryDetail, MemoryEntryInput, MemoryGraphSnapshot, MemoryLink, MemoryLinkInput,
+    MemoryMaintenanceRequest, MemoryNodeKind, MemoryOverview, MemoryRevertRequest, MemoryRevision, MemorySearchQuery,
+    MemorySearchResult, PromoteLegacyNoteRequest,
 };
 use crate::model::misc::{ActivityItem, ActivityQuery, DeleteResult, SaveResult, Settings, UpdateStatus};
 use crate::model::notes::AgentNote;
@@ -496,6 +497,35 @@ pub async fn get_memory_overview(state: State<'_, Arc<Backend>>) -> Result<Memor
 #[tauri::command]
 pub async fn list_memory_revisions(state: State<'_, Arc<Backend>>, entry_id: String) -> Result<Vec<MemoryRevision>> {
     blocking(state, move |backend| backend.list_memory_revisions(&entry_id)).await
+}
+
+#[tauri::command]
+pub async fn get_memory_graph(
+    state: State<'_, Arc<Backend>>,
+    focus_kind: Option<MemoryNodeKind>,
+    focus_id: Option<String>,
+) -> Result<MemoryGraphSnapshot> {
+    blocking(state, move |backend| backend.get_memory_graph(focus_kind, focus_id)).await
+}
+
+#[tauri::command]
+pub async fn search_memory(state: State<'_, Arc<Backend>>, query: MemorySearchQuery) -> Result<MemorySearchResult> {
+    blocking(state, move |backend| backend.search_memory(query)).await
+}
+
+#[tauri::command]
+pub async fn get_memory_detail(state: State<'_, Arc<Backend>>, entry_id: String) -> Result<MemoryEntryDetail> {
+    blocking(state, move |backend| backend.get_memory_detail(&entry_id)).await
+}
+
+#[tauri::command]
+pub async fn save_memory_link(state: State<'_, Arc<Backend>>, input: MemoryLinkInput) -> Result<MemoryLink> {
+    blocking(state, move |backend| backend.save_memory_link(input)).await
+}
+
+#[tauri::command]
+pub async fn delete_memory_link(state: State<'_, Arc<Backend>>, id: String) -> Result<()> {
+    blocking(state, move |backend| backend.delete_memory_link(&id)).await
 }
 
 #[tauri::command]

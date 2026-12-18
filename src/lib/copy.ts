@@ -2194,6 +2194,8 @@ export const copy = {
         ? `完成了共享记忆整理与过期检查（共 ${v(p, "entries")} 条）`
         : `刷新了共享记忆索引与过期状态（共 ${v(p, "entries")} 条）`,
     "memory-migrated": (p) => `迁移了 ${v(p, "count")} 条历史笔记到共享记忆`,
+    "memory-link-saved": (p) => `建立了知识关联（${v(p, "relation")}）`,
+    "memory-link-deleted": (p) => `移除了知识关联（${v(p, "relation")}）`,
     "task-saved": (p) => `更新了任务「${v(p, "title")}」（v${v(p, "revision")}）`,
     "task-status-updated": (p) => `更新了任务「${v(p, "title")}」的状态`,
     "task-deleted": (p) => `删除了任务「${v(p, "title")}」`,

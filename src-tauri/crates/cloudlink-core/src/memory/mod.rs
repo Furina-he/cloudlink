@@ -5,6 +5,9 @@
 
 pub mod fs;
 pub mod tasks;
+pub mod wiki;
+
+pub use wiki::{backlinks_for_node, build_graph, delete_link, entry_detail, save_link, search_entries};
 
 #[cfg(test)]
 mod tests;
@@ -197,7 +200,13 @@ impl VisibilityScope {
         }
     }
 
-    fn check_memory_text(&self, assets: &[Asset], title: &str, content: &str, evidence: Option<&str>) -> Result<()> {
+    pub(crate) fn check_memory_text(
+        &self,
+        assets: &[Asset],
+        title: &str,
+        content: &str,
+        evidence: Option<&str>,
+    ) -> Result<()> {
         let Some(allowed) = &self.allowed_asset_ids else {
             return Ok(());
         };
@@ -472,7 +481,7 @@ fn render_revision_snapshot(entry: &MemoryEntry, rev: &MemoryRevision) -> String
     lines.join("\n")
 }
 
-fn render_topic_markdown(file_path: &str, entries: &[&MemoryEntry]) -> String {
+fn render_topic_markdown(file_path: &str, entries: &[&MemoryEntry], all_links: &[MemoryLink]) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {file_path}\n\n"));
     out.push_str("> Managed by CloudLink shared memory. Edit via CloudLink or `cloudlink-guard memory`.\n\n");
@@ -510,6 +519,34 @@ fn render_topic_markdown(file_path: &str, entries: &[&MemoryEntry]) -> String {
         if let Some(evidence) = &entry.verification_evidence {
             out.push_str(&format!("\n- Verification: {evidence}\n"));
         }
+        let incident: Vec<String> = all_links
+            .iter()
+            .filter(|l| {
+                (l.from_kind == MemoryNodeKind::Memory && l.from_id == entry.id)
+                    || (l.to_kind == MemoryNodeKind::Memory && l.to_id == entry.id)
+            })
+            .map(|l| {
+                let (dir, peer_kind, peer_id) = if l.from_kind == MemoryNodeKind::Memory && l.from_id == entry.id {
+                    ("->", l.to_kind.as_str(), l.to_id.as_str())
+                } else {
+                    ("<-", l.from_kind.as_str(), l.from_id.as_str())
+                };
+                let status = if l.verification == MemoryLinkVerification::Unverified {
+                    " [unverified]"
+                } else {
+                    ""
+                };
+                match l.meaning.as_deref() {
+                    Some(m) if !m.trim().is_empty() => {
+                        format!("{dir} `{peer_kind}:{peer_id}` ({}: {m}{status})", l.relation.as_str())
+                    }
+                    _ => format!("{dir} `{peer_kind}:{peer_id}` ({}{status})", l.relation.as_str()),
+                }
+            })
+            .collect();
+        if !incident.is_empty() {
+            out.push_str(&format!("\n- Links: {}\n", incident.join("; ")));
+        }
         if !entry.conflict_ids.is_empty() {
             out.push_str(&format!("\n- Conflicts with: {}\n", entry.conflict_ids.join(", ")));
         }
@@ -532,6 +569,7 @@ fn sync_materialized_files(paths: &Paths, db: &Db, now_secs: i64) -> Result<()> 
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
     let entries = db.list_memory_entries()?;
+    let all_links = db.list_memory_links()?;
     let active_entries: Vec<&MemoryEntry> = entries.iter().filter(|e| e.status != MemoryStatus::Archived).collect();
 
     let mut by_file: BTreeMap<String, Vec<&MemoryEntry>> = BTreeMap::new();
@@ -544,7 +582,7 @@ fn sync_materialized_files(paths: &Paths, db: &Db, now_secs: i64) -> Result<()> 
     let mut keep_projects = BTreeSet::new();
 
     for (rel, list) in &by_file {
-        let md = render_topic_markdown(rel, list);
+        let md = render_topic_markdown(rel, list, &all_links);
         fs::write_managed(paths, rel, md.as_bytes())?;
         if rel.starts_with("global/") {
             keep_global.insert(rel.clone());
@@ -1104,6 +1142,47 @@ pub fn save_entry_with_activity(
         updated_at: now_iso.clone(),
     };
 
+    // 先落盘主条目，再在同一事务内校验并应用知识关联，随后把关联快照写入不可变修订。
+    db.upsert_memory_entry_synced(&entry)?;
+    if let Some(remove_ids) = &input.remove_link_ids {
+        for link_id in remove_ids {
+            if let Some(link) = db.get_memory_link(link_id)? {
+                let incident = (link.from_kind == MemoryNodeKind::Memory && link.from_id == entry.id)
+                    || (link.to_kind == MemoryNodeKind::Memory && link.to_id == entry.id);
+                if incident {
+                    db.delete_memory_link(link_id)?;
+                }
+            }
+        }
+    }
+    if let Some(link_inputs) = &input.links {
+        let link_source = if source == MemorySource::User {
+            MemoryLinkSource::User
+        } else {
+            MemoryLinkSource::Agent
+        };
+        let default_ver = if effective_kind == MemoryKind::Inferred {
+            MemoryLinkVerification::Unverified
+        } else {
+            MemoryLinkVerification::Verified
+        };
+        for link_input in link_inputs {
+            wiki::upsert_link_in_tx(
+                db,
+                link_input,
+                Some((MemoryNodeKind::Memory, &entry.id)),
+                link_source,
+                caller,
+                default_ver,
+                scope_guard,
+                &assets,
+                &projects,
+                &now_iso,
+            )?;
+        }
+    }
+    let snapshot_links = db.list_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)?;
+
     let rev_id = crate::new_id("mrev");
     let snapshot_path = format!(".revisions/{id}/rev_{next_rev:04}_{rev_id}.md");
     let revision = MemoryRevision {
@@ -1120,6 +1199,7 @@ pub fn save_entry_with_activity(
         verification_evidence: evidence,
         verified_at,
         reverted_from_revision: None,
+        links: Some(snapshot_links),
         snapshot_path: snapshot_path.clone(),
         created_at: now_iso.clone(),
     };
@@ -1213,6 +1293,46 @@ pub fn revert_entry(paths: &Paths, db: &Db, req: MemoryRevertRequest, now_secs: 
     entry.caller = None;
     entry.updated_at = now_iso.clone();
 
+    // 若目标修订记录了关联快照，恢复仍存在的端点关联并记录到新修订（保留不可变历史）
+    if let Some(saved_links) = &target.links {
+        let assets = db.list_assets()?;
+        let projects = db.list_projects()?;
+        let entries = db.list_memory_entries()?;
+        let endpoint_exists = |kind: MemoryNodeKind, eid: &str| match kind {
+            MemoryNodeKind::Project => projects.iter().any(|p| p.id == eid),
+            MemoryNodeKind::Asset => assets.iter().any(|a| a.id() == eid),
+            MemoryNodeKind::Memory => entries.iter().any(|e| e.id == eid && e.status != MemoryStatus::Archived),
+        };
+        let current_links = db.list_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)?;
+        let prev_revs: BTreeMap<String, u64> = current_links.iter().map(|l| (l.id.clone(), l.revision)).collect();
+        db.delete_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)?;
+        for saved in saved_links {
+            if !endpoint_exists(saved.from_kind, &saved.from_id) || !endpoint_exists(saved.to_kind, &saved.to_id) {
+                continue;
+            }
+            if let Some(m) = &saved.meaning
+                && security_check(m).is_err()
+            {
+                continue;
+            }
+            if let Some(ev) = &saved.evidence
+                && security_check(ev).is_err()
+            {
+                continue;
+            }
+            let mut restored = saved.clone();
+            let base_rev = prev_revs
+                .get(&saved.id)
+                .copied()
+                .unwrap_or(saved.revision)
+                .max(saved.revision);
+            restored.revision = base_rev.saturating_add(1);
+            restored.updated_at = now_iso.clone();
+            db.upsert_memory_link(&restored)?;
+        }
+    }
+    let restored_links = db.list_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)?;
+
     let rev_id = crate::new_id("mrev");
     let snapshot_path = format!(".revisions/{}/rev_{next_rev:04}_{rev_id}.md", entry.id);
     let revision = MemoryRevision {
@@ -1229,6 +1349,7 @@ pub fn revert_entry(paths: &Paths, db: &Db, req: MemoryRevertRequest, now_secs: 
         verification_evidence: entry.verification_evidence.clone(),
         verified_at: entry.verified_at.clone(),
         reverted_from_revision: Some(req.target_revision),
+        links: Some(restored_links),
         snapshot_path: snapshot_path.clone(),
         created_at: now_iso,
     };
@@ -1259,6 +1380,7 @@ pub fn delete_entry(paths: &Paths, db: &Db, id: &str, expected_revision: Option<
             db.update_memory_entry_metadata(&other)?;
         }
     }
+    db.delete_memory_links_for_node(MemoryNodeKind::Memory, id)?;
     db.delete_memory_entry(id)?;
     commit_changes(paths, db, tx, now_secs)?;
     Ok(())
@@ -1365,6 +1487,10 @@ pub fn run_l1_maintenance(paths: &Paths, db: &Db, mark_organized: bool, now_secs
             db.update_memory_entry_metadata(&entry)?;
         }
     }
+
+    // 清理已消失端点对应的孤立显式知识关联
+    let refreshed_entries = db.list_memory_entries()?;
+    let _ = wiki::prune_dangling_links_in_tx(db, &assets, &projects, &refreshed_entries)?;
 
     // 仅归档已结束且超过 14 天未更新的交接（绝不归档进行中任务）
     tasks::archive_expired_ended_handoffs(db, now_secs)?;
@@ -1528,6 +1654,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
                 verification_evidence: entry.verification_evidence.clone(),
                 verified_at: entry.verified_at.clone(),
                 reverted_from_revision: None,
+                links: None,
                 snapshot_path: snapshot_path.clone(),
                 created_at: now_iso.clone(),
             };
@@ -1601,6 +1728,7 @@ pub fn migrate_legacy_notes(paths: &Paths, db: &Db, now_secs: i64) -> Result<Mem
             verification_evidence: entry.verification_evidence.clone(),
             verified_at: entry.verified_at.clone(),
             reverted_from_revision: None,
+            links: None,
             snapshot_path: snapshot_path.clone(),
             created_at: now_iso.clone(),
         };
@@ -1718,6 +1846,7 @@ pub fn promote_legacy_note(
         verification_evidence: entry.verification_evidence.clone(),
         verified_at: entry.verified_at.clone(),
         reverted_from_revision: None,
+        links: None,
         snapshot_path: snapshot_path.clone(),
         created_at: now_iso,
     };

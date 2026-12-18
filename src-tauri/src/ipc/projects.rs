@@ -194,6 +194,7 @@ impl Backend {
         };
 
         self.database()?.upsert_project(&project)?;
+        self.remote.overview_cache.clear();
         self.request_hub_sync();
         self.activity(
             ActivityKind::Project,
@@ -258,6 +259,7 @@ impl Backend {
             project.updated_at = now;
         }
         self.database()?.upsert_project(&project)?;
+        self.remote.overview_cache.clear();
         self.request_hub_sync();
         self.activity(
             ActivityKind::Project,
@@ -282,6 +284,7 @@ impl Backend {
         let _edit = self.edit()?;
         let project = self.database()?.require_project(id)?;
         self.database()?.delete_project(id)?;
+        self.remote.overview_cache.clear();
         self.request_hub_sync();
         self.activity(
             ActivityKind::Project,

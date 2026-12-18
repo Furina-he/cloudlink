@@ -73,6 +73,7 @@ function resetData() {
   db.deliveries = []
   db.notes = []
   db.memoryEntries = []
+  db.memoryLinks = []
   db.memoryRequests.clear()
   db.taskRequests.clear()
   db.memoryRevisions = {}

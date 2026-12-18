@@ -3,14 +3,39 @@ import type { InvocationSource } from "./guard";
 import type { Detail } from "./misc";
 
 /**
+ * 按当前授权过滤后的单条双向引用记录（保留关系方向与实时名称）
+ */
+export type MemoryBacklink = { linkId: string, peerKind: MemoryNodeKind, peerId: string, peerTitle: string, peerSubtitle?: string, direction: string, relation: MemoryLinkRelation, meaning?: string, source: MemoryLinkSource, verification: MemoryLinkVerification, evidence?: string, removable: boolean, };
+
+/**
  * 一条分层共享记忆
  */
 export type MemoryEntry = { id: string, scope: MemoryScope, topic: string, filePath: string, assetId?: string, assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, status: MemoryStatus, staleReason?: Detail<MemoryStaleReasonId>, conflictIds: Array<string>, source: MemorySource, caller?: InvocationSource, taskId?: string, operationId?: string, verificationEvidence?: string, verifiedAt?: string, writtenDate: string, revision: number, legacySourceKey?: string, createdAt: string, updatedAt: string, };
 
 /**
+ * 独立知识页详情快照（含正文、双向关联与不可变修订历史）
+ */
+export type MemoryEntryDetail = { entry: MemoryEntry, links: Array<MemoryBacklink>, revisions: Array<MemoryRevision>, };
+
+/**
  * 新建或编辑记忆输入
  */
-export type MemoryEntryInput = { idempotencyKey?: string, id?: string, expectedRevision?: number, scope: MemoryScope, topic?: string, assetId?: string, assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, verificationEvidence?: string, verified?: boolean, taskId?: string, operationId?: string, conflictsWith?: string, resolveConflicts?: boolean, };
+export type MemoryEntryInput = { idempotencyKey?: string, id?: string, expectedRevision?: number, scope: MemoryScope, topic?: string, assetId?: string, assetIds: Array<string>, projectId?: string, title: string, content: string, kind: MemoryKind, verificationEvidence?: string, verified?: boolean, taskId?: string, operationId?: string, conflictsWith?: string, resolveConflicts?: boolean, links?: Array<MemoryLinkInput>, removeLinkIds?: Array<string>, };
+
+/**
+ * 记忆图谱边投影
+ */
+export type MemoryGraphEdge = { id: string, fromKey: string, toKey: string, fromKind: MemoryNodeKind, fromId: string, toKind: MemoryNodeKind, toId: string, relation: MemoryLinkRelation, meaning?: string, source: MemoryLinkSource, verification: MemoryLinkVerification, evidence?: string, removable: boolean, };
+
+/**
+ * 记忆图谱节点投影（含同名消歧副标题与最新更新标记）
+ */
+export type MemoryGraphNode = { key: string, kind: MemoryNodeKind, id: string, title: string, subtitle?: string, assetType?: string, provider?: string, scope?: MemoryScope, memoryKind?: MemoryKind, memoryStatus?: MemoryStatus, projectId?: string, revision?: number, verifiedAt?: string, updatedAt?: string, recent: boolean, linkCount: number, };
+
+/**
+ * 按授权范围计算的全量或局部记忆图谱快照
+ */
+export type MemoryGraphSnapshot = { nodes: Array<MemoryGraphNode>, edges: Array<MemoryGraphEdge>, projectCount: number, assetCount: number, memoryCount: number, syncPending: boolean, };
 
 /**
  * 过滤并控预算后的 `MEMORY.md` 索引快照（≤ 200 行、约 20KB）
@@ -28,6 +53,31 @@ export type MemoryIndexItem = { id: string, scope: MemoryScope, topic: string, f
 export type MemoryKind = "user-convention" | "verified-fact" | "experience" | "inferred";
 
 /**
+ * 一条持久化 Wiki 知识关联记录（P14，SQLite v16）
+ */
+export type MemoryLink = { id: string, fromKind: MemoryNodeKind, fromId: string, toKind: MemoryNodeKind, toId: string, relation: MemoryLinkRelation, meaning?: string, source: MemoryLinkSource, verification: MemoryLinkVerification, caller?: InvocationSource, evidence?: string, revision: number, createdAt: string, updatedAt: string, };
+
+/**
+ * 新建或更新知识关联的输入
+ */
+export type MemoryLinkInput = { id?: string, fromKind?: MemoryNodeKind, fromId?: string, toKind: MemoryNodeKind, toId: string, relation: MemoryLinkRelation, meaning?: string, verification?: MemoryLinkVerification, evidence?: string, };
+
+/**
+ * Wiki 知识关联语义（P14，PRD §3.6、§8.8.3）
+ */
+export type MemoryLinkRelation = "documents" | "depends-on" | "deploys-to" | "relates-to" | "supersedes" | "conflicts-with" | "derived-from" | "troubleshooting";
+
+/**
+ * 图谱边来源（区分已确认系统投影与显式知识关联）
+ */
+export type MemoryLinkSource = "confirmed-project-link" | "asset-relation" | "memory-scope" | "agent" | "user";
+
+/**
+ * 关联验证状态（实线已验证 / 虚线待核实）
+ */
+export type MemoryLinkVerification = "verified" | "unverified";
+
+/**
  * L1 维护 / L2 整理确认请求
  */
 export type MemoryMaintenanceRequest = { markOrganized?: boolean, };
@@ -36,6 +86,11 @@ export type MemoryMaintenanceRequest = { markOrganized?: boolean, };
  * 旧笔记与收件箱迁移状态（支持中断后幂等重试）
  */
 export type MemoryMigrationStatus = { completed: boolean, migratedAssetNotes: number, migratedInboxNotes: number, skippedFlaggedNotes: number, lastRunAt?: string, };
+
+/**
+ * 记忆图谱节点类型（P14，PRD §3.6、F-316）
+ */
+export type MemoryNodeKind = "project" | "asset" | "memory";
 
 /**
  * L2 整理建议（无需另配模型服务，提示当前 Agent 去重压缩）
@@ -60,12 +115,27 @@ export type MemoryRevertRequest = { entryId: string, targetRevision: number, exp
 /**
  * 记忆不可变修订快照（PRD §3.5、§8.8.3：回退也生成新修订，保留历史）
  */
-export type MemoryRevision = { id: string, entryId: string, revision: number, title: string, content: string, kind: MemoryKind, status: MemoryStatus, assetIds: Array<string>, source: MemorySource, caller?: InvocationSource, verificationEvidence?: string, verifiedAt?: string, revertedFromRevision?: number, snapshotPath: string, createdAt: string, };
+export type MemoryRevision = { id: string, entryId: string, revision: number, title: string, content: string, kind: MemoryKind, status: MemoryStatus, assetIds: Array<string>, source: MemorySource, caller?: InvocationSource, verificationEvidence?: string, verifiedAt?: string, revertedFromRevision?: number, links?: Array<MemoryLink>, snapshotPath: string, createdAt: string, };
 
 /**
  * 记忆层级（PRD §3.5、§8.8.3）
  */
 export type MemoryScope = "global" | "asset" | "project";
+
+/**
+ * 单条按范围过滤后的检索命中（含摘要片段与可见邻接关系）
+ */
+export type MemorySearchHit = { entry: MemoryEntry, snippet: string, score: number, links: Array<MemoryBacklink>, };
+
+/**
+ * 按范围检索共享记忆与关联的查询条件
+ */
+export type MemorySearchQuery = { query?: string, scope?: MemoryScope, projectId?: string, assetId?: string, topic?: string, nodeKind?: MemoryNodeKind, nodeId?: string, limit?: number, };
+
+/**
+ * 记忆检索结果（所有数量严格在权限过滤后计算）
+ */
+export type MemorySearchResult = { hits: Array<MemorySearchHit>, totalVisible: number, };
 
 /**
  * 记忆来源

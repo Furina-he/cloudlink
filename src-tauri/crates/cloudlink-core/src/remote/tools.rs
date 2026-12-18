@@ -29,7 +29,10 @@ use crate::model::guard::{
     GuardReasonId, InvocationProvenance, InvocationSource, Operation, OperationDecision,
     OperationQuery, OperationSource,
 };
-use crate::model::memory::{MemoryEntryInput, MemoryKind, MemoryScope};
+use crate::model::memory::{
+    MemoryEntry, MemoryEntryInput, MemoryKind, MemoryLinkInput, MemoryNodeKind, MemoryScope, MemorySearchQuery,
+};
+use crate::model::misc::IpcErrorId;
 use crate::model::project::{Project, ProjectLinkStatus, ProjectWorkspace};
 use crate::model::remote::{RemoteClient, RemoteClientPreset, RemoteProjectGrant, RemoteReturnScope};
 use crate::model::task::{Task, TaskChannel, TaskFileDiff, TaskInput, TaskQuery};
@@ -42,10 +45,10 @@ use crate::workspace::{self, WorkspaceEditRequest, WorkspaceExecClass};
 
 const OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// 30 秒按授权范围隔离的 `infra_overview` 缓存
-#[derive(Default)]
+/// 30 秒按授权范围隔离的 `infra_overview` 缓存（内部共享 Arc，便于桌面端与运行中服务即时失效）
+#[derive(Clone, Default)]
 pub struct OverviewCache {
-    entries: Mutex<HashMap<String, (Instant, Value)>>,
+    entries: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
 }
 
 impl OverviewCache {
@@ -275,7 +278,7 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
         false,
     ));
 
-    // P12a 记忆与任务交接（按授权过滤）
+    // P12a / P14b 共享 Wiki 记忆与任务交接（按授权过滤）
     tools.push(tool_def(
         "memory_index",
         "Read the scope-filtered MEMORY.md index for authorized resources and projects.",
@@ -284,26 +287,82 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
         false,
     ));
     tools.push(tool_def(
+        "memory_search",
+        "Search scope-filtered shared wiki pages and linked neighbors by keywords, project, asset, topic, or node.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "scope": {"type": "string", "enum": ["global", "asset", "project"]},
+                "projectId": {"type": "string"},
+                "assetId": {"type": "string"},
+                "topic": {"type": "string"},
+                "nodeKind": {"type": "string", "enum": ["project", "asset", "memory"]},
+                "nodeId": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            }
+        }),
+        true,
+        false,
+    ));
+    tools.push(tool_def(
         "memory_read",
-        "Read scope-filtered shared memory entries.",
-        json!({"type": "object", "properties": {"id": {"type": "string"}, "projectId": {"type": "string"}, "topic": {"type": "string"}}}),
+        "Read scope-filtered shared memory entries together with their authorized links and optional revision history.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "projectId": {"type": "string"},
+                "assetId": {"type": "string"},
+                "topic": {"type": "string"},
+                "includeRevisions": {"type": "boolean"}
+            }
+        }),
         true,
         false,
     ));
     tools.push(tool_def(
         "memory_write",
-        "Write a verified shared memory entry after automatic secret and injection checks.",
+        "Create or update a shared wiki memory entry (prefer updating existing entries via id + expectedRevision) and explicit links after automatic secret, injection, and scope checks.",
         json!({
             "type": "object",
             "properties": {
+                "id": {"type": "string"},
+                "expectedRevision": {"type": "integer", "minimum": 1},
+                "idempotencyKey": {"type": "string"},
                 "scope": {"type": "string", "enum": ["global", "asset", "project"]},
                 "assetId": {"type": "string"},
+                "assetIds": {"type": "array", "items": {"type": "string"}},
                 "projectId": {"type": "string"},
                 "topic": {"type": "string"},
                 "title": {"type": "string"},
                 "content": {"type": "string"},
                 "kind": {"type": "string", "enum": ["user-convention", "verified-fact", "experience", "inferred"]},
-                "evidence": {"type": "string"}
+                "evidence": {"type": "string"},
+                "verified": {"type": "boolean"},
+                "taskId": {"type": "string"},
+                "operationId": {"type": "string"},
+                "conflictsWith": {"type": "string"},
+                "resolveConflicts": {"type": "boolean"},
+                "links": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "fromKind": {"type": "string", "enum": ["project", "asset", "memory"]},
+                            "fromId": {"type": "string"},
+                            "toKind": {"type": "string", "enum": ["project", "asset", "memory"]},
+                            "toId": {"type": "string"},
+                            "relation": {"type": "string", "enum": ["documents", "depends-on", "deploys-to", "relates-to", "supersedes", "conflicts-with", "derived-from", "troubleshooting"]},
+                            "meaning": {"type": "string"},
+                            "verification": {"type": "string", "enum": ["verified", "unverified"]},
+                            "evidence": {"type": "string"}
+                        },
+                        "required": ["toKind", "toId", "relation"]
+                    }
+                },
+                "removeLinkIds": {"type": "array", "items": {"type": "string"}}
             },
             "required": ["scope", "title", "content"]
         }),
@@ -999,47 +1058,152 @@ pub fn dispatch_tool_call(
             let projects = db_guard.list_projects().unwrap_or_default();
             match memory::build_index(&db_guard, &memory_scope, project_filter, &assets, &projects, now_secs) {
                 Ok(idx) => ok_result(serde_json::to_value(idx).unwrap_or(json!({}))),
-                Err(e) => err_result("memory_error", &e.to_string(), None),
+                Err(e) => map_memory_error(&e),
             }
         }
-        "memory_read" => {
-            let id = args.get("id").and_then(Value::as_str);
+        "memory_search" => {
+            let scope_filter = match args.get("scope").and_then(Value::as_str) {
+                None => None,
+                Some("global") => Some(MemoryScope::Global),
+                Some("asset") => Some(MemoryScope::Asset),
+                Some("project") => Some(MemoryScope::Project),
+                Some(_) => return err_result("invalid_params", "Invalid memory scope", None),
+            };
             let pid = args.get("projectId").and_then(Value::as_str);
-            let topic = args.get("topic").and_then(Value::as_str);
             if let Some(p) = pid
                 && client.project_grant(p).is_none_or(|g| !g.allow_memory)
             {
                 return err_result("remote_scope_restricted", "Project memory is not authorized", None);
             }
+            let aid = args.get("assetId").and_then(Value::as_str);
+            if let Some(a) = aid
+                && client.asset_grant(a).is_none()
+            {
+                return err_result("remote_scope_restricted", "Resource is not authorized", None);
+            }
+            let node_kind = match args.get("nodeKind").and_then(Value::as_str) {
+                None => None,
+                Some(raw) => match parse_node_kind(raw) {
+                    Some(k) => Some(k),
+                    None => return err_result("invalid_params", "Invalid nodeKind", None),
+                },
+            };
+            let node_id = args.get("nodeId").and_then(Value::as_str).map(String::from);
+            if node_kind.is_some() != node_id.is_some() {
+                return err_result("invalid_params", "nodeKind and nodeId must be provided together", None);
+            }
+            if let (Some(nk), Some(nid)) = (node_kind, node_id.as_deref()) {
+                match nk {
+                    MemoryNodeKind::Project if client.project_grant(nid).is_none_or(|g| !g.allow_memory) => {
+                        return err_result("remote_scope_restricted", "Project memory is not authorized", None);
+                    }
+                    MemoryNodeKind::Asset if client.asset_grant(nid).is_none() => {
+                        return err_result("remote_scope_restricted", "Resource is not authorized", None);
+                    }
+                    _ => {}
+                }
+            }
+            let query = MemorySearchQuery {
+                query: args.get("query").and_then(Value::as_str).map(String::from),
+                scope: scope_filter,
+                project_id: pid.map(String::from),
+                asset_id: aid.map(String::from),
+                topic: args.get("topic").and_then(Value::as_str).map(String::from),
+                node_kind,
+                node_id,
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 100) as u32),
+            };
+            let projects = db_guard.list_projects().unwrap_or_default();
+            match memory::search_entries(&db_guard, &memory_scope, &query, now_secs) {
+                Ok(mut res) => {
+                    for hit in &mut res.hits {
+                        if is_entry_summary_only(&client, &projects, &hit.entry) {
+                            hit.entry.content = sanitize_public_text(&hit.entry.content, 240);
+                            hit.snippet = sanitize_public_text(&hit.snippet, 160);
+                        }
+                    }
+                    ok_result(serde_json::to_value(res).unwrap_or(json!({})))
+                }
+                Err(e) => map_memory_error(&e),
+            }
+        }
+        "memory_read" => {
+            let id = args.get("id").and_then(Value::as_str);
+            let pid = args.get("projectId").and_then(Value::as_str);
+            let aid = args.get("assetId").and_then(Value::as_str);
+            let topic = args.get("topic").and_then(Value::as_str);
+            let include_revisions = args
+                .get("includeRevisions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(p) = pid
+                && client.project_grant(p).is_none_or(|g| !g.allow_memory)
+            {
+                return err_result("remote_scope_restricted", "Project memory is not authorized", None);
+            }
+            if let Some(a) = aid
+                && client.asset_grant(a).is_none()
+            {
+                return err_result("remote_scope_restricted", "Resource is not authorized", None);
+            }
             let projects = db_guard.list_projects().unwrap_or_default();
             match memory::read_entries(&db_guard, &memory_scope, id, None, None, pid, topic) {
                 Ok(entries) => {
-                    let filtered: Vec<Value> = entries
-                        .into_iter()
-                        .filter(|e| {
-                            e.project_id.as_deref().is_none_or(|p| {
-                                client.project_grant(p).is_some_and(|g| g.allow_memory)
-                            })
-                        })
-                        .map(|mut e| {
-                            let summary_only = e.project_id.as_deref().is_some_and(|p| {
-                                client
-                                    .project_grant(p)
-                                    .is_some_and(|g| g.return_scope == RemoteReturnScope::SummaryOnly)
-                                    || projects
-                                        .iter()
-                                        .find(|pr| pr.id == p)
-                                        .is_some_and(|pr| pr.remote_access.summary_only)
-                            });
+                    let mut filtered_entries: Vec<Value> = Vec::new();
+                    let mut links_by_entry = serde_json::Map::new();
+                    let mut revisions_by_entry = serde_json::Map::new();
+                    for mut e in entries {
+                        if !e
+                            .project_id
+                            .as_deref()
+                            .is_none_or(|p| client.project_grant(p).is_some_and(|g| g.allow_memory))
+                        {
+                            continue;
+                        }
+                        if let Some(a) = aid
+                            && e.asset_id.as_deref() != Some(a)
+                            && !e.asset_ids.iter().any(|x| x == a)
+                        {
+                            continue;
+                        }
+                        let summary_only = is_entry_summary_only(&client, &projects, &e);
+                        let backlinks = memory::backlinks_for_node(
+                            &db_guard,
+                            &memory_scope,
+                            MemoryNodeKind::Memory,
+                            &e.id,
+                            now_secs,
+                        )
+                        .unwrap_or_default();
+                        links_by_entry.insert(e.id.clone(), serde_json::to_value(backlinks).unwrap_or(json!([])));
+                        if include_revisions {
+                            let mut revs = memory::list_visible_revisions(&db_guard, &memory_scope, &e.id)
+                                .unwrap_or_default();
                             if summary_only {
-                                e.content = sanitize_public_text(&e.content, 240);
+                                for r in &mut revs {
+                                    r.content = sanitize_public_text(&r.content, 240);
+                                }
                             }
-                            serde_json::to_value(e).unwrap_or(Value::Null)
-                        })
-                        .collect();
-                    ok_result(json!({ "entries": filtered }))
+                            revisions_by_entry.insert(e.id.clone(), serde_json::to_value(revs).unwrap_or(json!([])));
+                        }
+                        if summary_only {
+                            e.content = sanitize_public_text(&e.content, 240);
+                        }
+                        filtered_entries.push(serde_json::to_value(e).unwrap_or(Value::Null));
+                    }
+                    let mut payload = json!({
+                        "entries": filtered_entries,
+                        "linksByEntry": links_by_entry,
+                    });
+                    if include_revisions {
+                        payload["revisionsByEntry"] = Value::Object(revisions_by_entry);
+                    }
+                    ok_result(payload)
                 }
-                Err(e) => err_result("remote_scope_restricted", &e.to_string(), None),
+                Err(e) => map_memory_error(&e),
             }
         }
         "memory_write" => {
@@ -1051,41 +1215,103 @@ pub fn dispatch_tool_call(
                 _ => return err_result("invalid_params", "Invalid memory scope", None),
             };
             let asset_id = args.get("assetId").and_then(Value::as_str).map(String::from);
-            let project_id = args.get("projectId").and_then(Value::as_str).map(String::from);
-            if let Some(aid) = &asset_id
-                && client.asset_grant(aid).is_none()
-            {
-                return err_result("remote_scope_restricted", "Asset is not authorized for memory write", None);
+            let mut asset_ids: Vec<String> = args
+                .get("assetIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(aid) = &asset_id {
+                if client.asset_grant(aid).is_none() {
+                    return err_result("remote_scope_restricted", "Asset is not authorized for memory write", None);
+                }
+                if !asset_ids.contains(aid) {
+                    asset_ids.push(aid.clone());
+                }
             }
+            if asset_ids.iter().any(|aid| client.asset_grant(aid).is_none()) {
+                return err_result("remote_scope_restricted", "One or more assets are not authorized for memory write", None);
+            }
+            let project_id = args.get("projectId").and_then(Value::as_str).map(String::from);
             if let Some(pid) = &project_id
                 && client.project_grant(pid).is_none_or(|g| !g.allow_memory)
             {
                 return err_result("remote_scope_restricted", "Project is not authorized for memory write", None);
             }
+            let links: Option<Vec<MemoryLinkInput>> = match args.get("links") {
+                None | Some(Value::Null) => None,
+                Some(raw) => match serde_json::from_value::<Vec<MemoryLinkInput>>(raw.clone()) {
+                    Ok(list) => Some(list),
+                    Err(_) => return err_result("invalid_params", "Invalid links payload", None),
+                },
+            };
+            if let Some(list) = &links {
+                for l in list {
+                    if let (Some(fk), Some(fid)) = (l.from_kind, l.from_id.as_deref()) {
+                        match fk {
+                            MemoryNodeKind::Asset if client.asset_grant(fid).is_none() => {
+                                return err_result("remote_scope_restricted", "Link asset is not authorized", None);
+                            }
+                            MemoryNodeKind::Project if client.project_grant(fid).is_none_or(|g| !g.allow_memory) => {
+                                return err_result("remote_scope_restricted", "Link project is not authorized", None);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match l.to_kind {
+                        MemoryNodeKind::Asset if client.asset_grant(&l.to_id).is_none() => {
+                            return err_result("remote_scope_restricted", "Link target asset is not authorized", None);
+                        }
+                        MemoryNodeKind::Project if client.project_grant(&l.to_id).is_none_or(|g| !g.allow_memory) => {
+                            return err_result("remote_scope_restricted", "Link target project is not authorized", None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let remove_link_ids: Option<Vec<String>> = args
+                .get("removeLinkIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                });
             let kind = match args.get("kind").and_then(Value::as_str) {
                 Some("user-convention") => MemoryKind::UserConvention,
                 Some("verified-fact") => MemoryKind::VerifiedFact,
                 Some("inferred") => MemoryKind::Inferred,
                 _ => MemoryKind::Experience,
             };
+            let verified = args
+                .get("verified")
+                .and_then(Value::as_bool)
+                .or_else(|| (kind == MemoryKind::VerifiedFact).then_some(true));
             let input = MemoryEntryInput {
-                id: None,
-                expected_revision: None,
+                id: args.get("id").and_then(Value::as_str).map(String::from),
+                expected_revision: args.get("expectedRevision").and_then(Value::as_u64),
                 idempotency_key: args.get("idempotencyKey").and_then(Value::as_str).map(String::from),
                 scope: mem_scope,
-                asset_id: asset_id.clone(),
-                asset_ids: asset_id.into_iter().collect(),
+                asset_id,
+                asset_ids,
                 project_id,
                 topic: args.get("topic").and_then(Value::as_str).map(String::from),
                 title: args.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
                 content: args.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
                 kind,
                 verification_evidence: args.get("evidence").and_then(Value::as_str).map(String::from),
-                verified: Some(kind == MemoryKind::VerifiedFact),
+                verified,
                 task_id: args.get("taskId").and_then(Value::as_str).map(String::from),
-                operation_id: None,
-                conflicts_with: None,
-                resolve_conflicts: None,
+                operation_id: args.get("operationId").and_then(Value::as_str).map(String::from),
+                conflicts_with: args.get("conflictsWith").and_then(Value::as_str).map(String::from),
+                resolve_conflicts: args.get("resolveConflicts").and_then(Value::as_bool),
+                links,
+                remove_link_ids,
             };
             match memory::save_entry(
                 &ctx.paths,
@@ -1096,8 +1322,23 @@ pub fn dispatch_tool_call(
                 &memory_scope,
                 now_secs,
             ) {
-                Ok(entry) => ok_result(serde_json::to_value(entry).unwrap_or(json!({}))),
-                Err(e) => err_result("memory_rejected", &e.to_string(), None),
+                Ok(entry) => {
+                    ctx.overview_cache.clear();
+                    let backlinks = memory::backlinks_for_node(
+                        &db_guard,
+                        &memory_scope,
+                        MemoryNodeKind::Memory,
+                        &entry.id,
+                        now_secs,
+                    )
+                    .unwrap_or_default();
+                    let mut val = serde_json::to_value(&entry).unwrap_or(json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("links".into(), serde_json::to_value(backlinks).unwrap_or(json!([])));
+                    }
+                    ok_result(val)
+                }
+                Err(e) => map_memory_error(&e),
             }
         }
         "handoff_list" => {
@@ -1258,6 +1499,85 @@ pub fn dispatch_tool_call(
         "task_cancel" => handle_task_cancel(ctx, &db_guard, &client, args, now_secs),
         _ => err_result("tool_not_found", "Unknown tool", None),
     }
+}
+
+fn parse_node_kind(raw: &str) -> Option<MemoryNodeKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "project" => Some(MemoryNodeKind::Project),
+        "asset" => Some(MemoryNodeKind::Asset),
+        "memory" => Some(MemoryNodeKind::Memory),
+        _ => None,
+    }
+}
+
+fn is_entry_summary_only(client: &RemoteClient, projects: &[Project], entry: &MemoryEntry) -> bool {
+    if let Some(pid) = entry.project_id.as_deref() {
+        if client
+            .project_grant(pid)
+            .is_some_and(|g| g.return_scope == RemoteReturnScope::SummaryOnly)
+        {
+            return true;
+        }
+        if projects
+            .iter()
+            .find(|pr| pr.id == pid)
+            .is_some_and(|pr| pr.remote_access.summary_only)
+        {
+            return true;
+        }
+    }
+    if entry
+        .asset_id
+        .as_deref()
+        .is_some_and(|aid| client.asset_grant(aid).is_some_and(|g| g.return_scope == RemoteReturnScope::SummaryOnly))
+    {
+        return true;
+    }
+    entry
+        .asset_ids
+        .iter()
+        .any(|aid| client.asset_grant(aid).is_some_and(|g| g.return_scope == RemoteReturnScope::SummaryOnly))
+}
+
+fn map_memory_error(err: &crate::error::AppError) -> Value {
+    let ipc = err.to_ipc();
+    let reason_id = serde_json::to_value(ipc.id)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| "internal".into());
+    let (code, msg) = match ipc.id {
+        IpcErrorId::MemoryStale => (
+            "memory_stale",
+            "Memory entry revision is stale; re-read the entry and retry with the latest expectedRevision.",
+        ),
+        IpcErrorId::MemoryConventionProtected => (
+            "memory_convention_protected",
+            "User conventions cannot be overwritten automatically; record a separate entry referencing conflictsWith if needed.",
+        ),
+        IpcErrorId::MemoryHasSecret => (
+            "memory_has_secret",
+            "Blocked: secret or credential detected in memory entry or link.",
+        ),
+        IpcErrorId::MemoryHasInjection => (
+            "memory_has_injection",
+            "Blocked: prompt-injection pattern detected in memory entry or link.",
+        ),
+        IpcErrorId::MemoryExportDisabled => (
+            "memory_export_disabled",
+            "Blocked: entry contains server fields with export disabled.",
+        ),
+        IpcErrorId::ScopeDenied => (
+            "remote_scope_restricted",
+            "Requested memory entry, node, or link is outside the authorized scope.",
+        ),
+        IpcErrorId::NotFound => (
+            "not_found",
+            "Requested memory entry, link, project, or resource was not found.",
+        ),
+        IpcErrorId::SettingsInvalid => ("invalid_params", "Invalid memory request parameters."),
+        _ => ("memory_rejected", "Memory operation could not be completed."),
+    };
+    err_result(code, msg, Some(json!({ "reasonId": reason_id })))
 }
 
 fn effective_task_return_scope(

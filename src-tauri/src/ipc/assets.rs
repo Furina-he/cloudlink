@@ -453,6 +453,8 @@ impl Backend {
             }
             self.write_managed_configs()?;
             let statuses = self.publish_locked()?;
+            self.remote.overview_cache.clear();
+            self.maintain_memory_locked();
             self.save_result(asset, statuses)?
         };
         self.retry_credential_cleanup();
@@ -509,6 +511,7 @@ impl Backend {
             true,
         )?;
         let statuses = self.publish_locked()?;
+        self.remote.overview_cache.clear();
         self.save_result(asset, statuses)
     }
 
@@ -533,6 +536,7 @@ impl Backend {
         }
         if !switched.is_empty() {
             self.publish_locked()?;
+            self.remote.overview_cache.clear();
         }
         Ok(switched)
     }
@@ -824,6 +828,7 @@ impl Backend {
             self.database()?.delete_asset_with_password_cleanup(id)?;
             self.write_managed_configs()?;
             let statuses = self.publish_locked()?;
+            self.remote.overview_cache.clear();
             self.maintain_memory_locked();
             statuses
         };

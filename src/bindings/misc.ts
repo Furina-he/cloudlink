@@ -73,6 +73,8 @@ export type ActivityMessageId =
   | "memory-deleted"
   | "memory-maintained"
   | "memory-migrated"
+  | "memory-link-saved"
+  | "memory-link-deleted"
   | "task-saved"
   | "task-status-updated"
   | "task-deleted"

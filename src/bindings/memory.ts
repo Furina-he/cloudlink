@@ -71,6 +71,7 @@ export interface MemoryRevision {
   verificationEvidence?: string
   verifiedAt?: string
   revertedFromRevision?: number
+  links?: MemoryLink[]
   snapshotPath: string
   createdAt: string
 }
@@ -145,6 +146,8 @@ export interface MemoryEntryInput {
   operationId?: string
   conflictsWith?: string
   resolveConflicts?: boolean
+  links?: MemoryLinkInput[]
+  removeLinkIds?: string[]
 }
 
 export interface MemoryRevertRequest {
@@ -160,4 +163,142 @@ export interface MemoryMaintenanceRequest {
 export interface PromoteLegacyNoteRequest {
   id: string
   text?: string
+}
+
+export type MemoryNodeKind = "project" | "asset" | "memory"
+
+export type MemoryLinkRelation =
+  | "documents"
+  | "depends-on"
+  | "deploys-to"
+  | "relates-to"
+  | "supersedes"
+  | "conflicts-with"
+  | "derived-from"
+  | "troubleshooting"
+
+export type MemoryLinkSource =
+  | "confirmed-project-link"
+  | "asset-relation"
+  | "memory-scope"
+  | "agent"
+  | "user"
+
+export type MemoryLinkVerification = "verified" | "unverified"
+
+export interface MemoryLink {
+  id: string
+  fromKind: MemoryNodeKind
+  fromId: string
+  toKind: MemoryNodeKind
+  toId: string
+  relation: MemoryLinkRelation
+  meaning?: string
+  source: MemoryLinkSource
+  verification: MemoryLinkVerification
+  caller?: InvocationSource
+  evidence?: string
+  revision: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MemoryLinkInput {
+  id?: string
+  fromKind?: MemoryNodeKind
+  fromId?: string
+  toKind: MemoryNodeKind
+  toId: string
+  relation: MemoryLinkRelation
+  meaning?: string
+  verification?: MemoryLinkVerification
+  evidence?: string
+}
+
+export interface MemoryBacklink {
+  linkId: string
+  peerKind: MemoryNodeKind
+  peerId: string
+  peerTitle: string
+  peerSubtitle?: string
+  direction: string
+  relation: MemoryLinkRelation
+  meaning?: string
+  source: MemoryLinkSource
+  verification: MemoryLinkVerification
+  evidence?: string
+  removable: boolean
+}
+
+export interface MemorySearchQuery {
+  query?: string
+  scope?: MemoryScope
+  projectId?: string
+  assetId?: string
+  topic?: string
+  nodeKind?: MemoryNodeKind
+  nodeId?: string
+  limit?: number
+}
+
+export interface MemorySearchHit {
+  entry: MemoryEntry
+  snippet: string
+  score: number
+  links: MemoryBacklink[]
+}
+
+export interface MemorySearchResult {
+  hits: MemorySearchHit[]
+  totalVisible: number
+}
+
+export interface MemoryGraphNode {
+  key: string
+  kind: MemoryNodeKind
+  id: string
+  title: string
+  subtitle?: string
+  assetType?: string
+  provider?: string
+  scope?: MemoryScope
+  memoryKind?: MemoryKind
+  memoryStatus?: MemoryStatus
+  projectId?: string
+  revision?: number
+  verifiedAt?: string
+  updatedAt?: string
+  recent: boolean
+  linkCount: number
+}
+
+export interface MemoryGraphEdge {
+  id: string
+  fromKey: string
+  toKey: string
+  fromKind: MemoryNodeKind
+  fromId: string
+  toKind: MemoryNodeKind
+  toId: string
+  relation: MemoryLinkRelation
+  meaning?: string
+  source: MemoryLinkSource
+  verification: MemoryLinkVerification
+  evidence?: string
+  removable: boolean
+}
+
+export interface MemoryGraphSnapshot {
+  nodes: MemoryGraphNode[]
+  edges: MemoryGraphEdge[]
+  projectCount: number
+  assetCount: number
+  memoryCount: number
+  syncPending: boolean
+}
+
+export interface MemoryEntryDetail {
+  entry: MemoryEntry
+  links: MemoryBacklink[]
+  revisions: MemoryRevision[]
 }

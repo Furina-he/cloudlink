@@ -127,13 +127,43 @@ impl Db {
         Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM hub_deletions WHERE kind=?1 AND id=?2)", params![kind, id], |row| row.get(0))?)
     }
 
+    pub(crate) fn hub_deletion_revision(&self, kind: &str, id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT revision FROM hub_deletions WHERE kind=?1 AND id=?2",
+                params![kind, id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn clear_hub_deletion(&self, kind: &str, id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM hub_deletions WHERE kind=?1 AND id=?2",
+            params![kind, id],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn apply_hub_deletion(&self, deletion: &HubDeletion, desktop: bool) -> Result<()> {
         let id = &deletion.id;
         if self.hub_deleted(&deletion.kind, id)? {
             return Ok(());
         }
         match deletion.kind.as_str() {
-            "memory" => { self.delete_memory_entry(id)?; }
+            "memory" => {
+                self.delete_memory_links_for_node(crate::model::memory::MemoryNodeKind::Memory, id)?;
+                self.delete_memory_entry(id)?;
+            }
+            "memory_link" => {
+                if let Some(existing) = self.get_memory_link(id)?
+                    && (existing.revision as i64) >= deletion.revision
+                {
+                    return Ok(());
+                }
+                self.delete_memory_link(id)?;
+            }
             "task" => {
                 if let Some(task) = self.get_task(id)? {
                     if desktop && crate::memory::tasks::has_active_delegation(&task) {

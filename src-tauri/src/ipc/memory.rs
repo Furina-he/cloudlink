@@ -3,10 +3,10 @@
 //! - 启动时执行幂等旧笔记迁移与 L1 自动维护；资源/项目删除或探测完成后同步刷新过期标记。
 
 use super::backend::Backend;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::memory::{self, VisibilityScope, tasks};
 use crate::model::memory::*;
-use crate::model::misc::{ActivityKind, ActivityMessageId};
+use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::task::*;
 use crate::params;
 
@@ -51,6 +51,122 @@ impl Backend {
         memory::list_visible_revisions(&db, &VisibilityScope::desktop(), entry_id)
     }
 
+    /// P14b/c：构建桌面端全量或单节点 1-hop 局部记忆图谱快照（实时解析最新标题与同名消歧）。
+    pub fn get_memory_graph(
+        &self,
+        focus_kind: Option<MemoryNodeKind>,
+        focus_id: Option<String>,
+    ) -> Result<MemoryGraphSnapshot> {
+        let focus = match (focus_kind, focus_id.as_deref()) {
+            (Some(k), Some(id)) if !id.trim().is_empty() => Some((k, id.trim())),
+            (None, None) => None,
+            _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+        };
+        let now = crate::time::now_secs();
+        let db = self.database()?;
+        memory::build_graph(&db, &VisibilityScope::desktop(), focus, now)
+    }
+
+    /// P14b/c：按关键词、作用域、项目、资源、主题或邻接节点检索共享知识页。
+    pub fn search_memory(&self, query: MemorySearchQuery) -> Result<MemorySearchResult> {
+        let now = crate::time::now_secs();
+        let db = self.database()?;
+        memory::search_entries(&db, &VisibilityScope::desktop(), &query, now)
+    }
+
+    /// P14b/c：读取单篇知识页的完整详情（正文、双向关联与不可变修订历史）。
+    pub fn get_memory_detail(&self, entry_id: &str) -> Result<MemoryEntryDetail> {
+        let now = crate::time::now_secs();
+        let db = self.database()?;
+        memory::entry_detail(&db, &VisibilityScope::desktop(), entry_id, now)
+    }
+
+    /// P14b/c：新建或更新一条显式知识关联（绝不伪造项目绑定或触发 Skill 重编译）。
+    pub fn save_memory_link(&self, input: MemoryLinkInput) -> Result<MemoryLink> {
+        let _edit = self.edit()?;
+        let now = crate::time::now_secs();
+        let link = {
+            let db = self.database()?;
+            memory::save_link(
+                &self.paths,
+                &db,
+                input,
+                MemoryLinkSource::User,
+                None,
+                &VisibilityScope::desktop(),
+                now,
+            )?
+        };
+        self.remote.overview_cache.clear();
+        self.request_hub_sync();
+        let _ = self.activity(
+            ActivityKind::Memory,
+            ActivityMessageId::MemoryLinkSaved,
+            (link.from_kind == MemoryNodeKind::Asset)
+                .then_some(link.from_id.as_str())
+                .or((link.to_kind == MemoryNodeKind::Asset).then_some(link.to_id.as_str())),
+            params! {
+                "relation" => link.relation.as_str(),
+                "from" => link.from_id.clone(),
+                "to" => link.to_id.clone()
+            },
+            true,
+        );
+        let entry_id = if link.from_kind == MemoryNodeKind::Memory {
+            link.from_id.as_str()
+        } else if link.to_kind == MemoryNodeKind::Memory {
+            link.to_id.as_str()
+        } else {
+            "*"
+        };
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({ "entryId": entry_id, "revision": link.revision }),
+        );
+        Ok(link)
+    }
+
+    /// P14b/c：移除一条显式知识关联（只删链接本身，绝不触碰项目绑定、资源或授权）。
+    pub fn delete_memory_link(&self, id: &str) -> Result<()> {
+        let _edit = self.edit()?;
+        let now = crate::time::now_secs();
+        let existing = {
+            let db = self.database()?;
+            let existing = db
+                .get_memory_link(id)?
+                .ok_or_else(|| AppError::ipc_with(IpcErrorId::NotFound, params! { "id" => id }))?;
+            memory::delete_link(&self.paths, &db, id, &VisibilityScope::desktop(), now)?;
+            existing
+        };
+        self.remote.overview_cache.clear();
+        self.request_hub_sync();
+        let _ = self.activity(
+            ActivityKind::Memory,
+            ActivityMessageId::MemoryLinkDeleted,
+            (existing.from_kind == MemoryNodeKind::Asset)
+                .then_some(existing.from_id.as_str())
+                .or((existing.to_kind == MemoryNodeKind::Asset).then_some(existing.to_id.as_str())),
+            params! {
+                "relation" => existing.relation.as_str(),
+                "from" => existing.from_id.clone(),
+                "to" => existing.to_id.clone()
+            },
+            true,
+        );
+        let entry_id = if existing.from_kind == MemoryNodeKind::Memory {
+            existing.from_id.as_str()
+        } else if existing.to_kind == MemoryNodeKind::Memory {
+            existing.to_id.as_str()
+        } else {
+            "*"
+        };
+        self.emit(
+            "memory://changed",
+            &serde_json::json!({ "entryId": entry_id, "revision": existing.revision + 1 }),
+        );
+        Ok(())
+    }
+
     /// 新建或编辑共享记忆（写前密钥/注入检测 + 不可变修订，不触发 Skill 重编译）。
     pub fn save_memory_entry(&self, input: MemoryEntryInput) -> Result<MemoryEntry> {
         let _edit = self.edit()?;
@@ -70,6 +186,8 @@ impl Backend {
         if let Some(item) = activity {
             self.emit("activity://new", &serde_json::json!({ "item": item }));
         }
+        self.remote.overview_cache.clear();
+        self.request_hub_sync();
         self.emit(
             "memory://changed",
             &serde_json::json!({ "entryId": entry.id, "revision":entry.revision }),
@@ -86,6 +204,8 @@ impl Backend {
             let db = self.database()?;
             memory::revert_entry(&self.paths, &db, req, now)?
         };
+        self.remote.overview_cache.clear();
+        self.request_hub_sync();
         let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemoryReverted,
@@ -114,6 +234,8 @@ impl Backend {
             memory::delete_entry(&self.paths, &db, id, expected_revision, now)?;
             (existing.title, existing.asset_id, existing.revision + 1)
         };
+        self.remote.overview_cache.clear();
+        self.request_hub_sync();
         let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemoryDeleted,
@@ -167,6 +289,8 @@ impl Backend {
             let db = self.database()?;
             memory::promote_legacy_note(&self.paths, &db, req, now)?
         };
+        self.remote.overview_cache.clear();
+        self.request_hub_sync();
         let _ = self.activity(
             ActivityKind::Memory,
             ActivityMessageId::MemorySaved,
@@ -307,6 +431,7 @@ impl Backend {
         })();
         match result {
             Ok(()) => {
+                self.remote.overview_cache.clear();
                 self.emit_memory_snapshot(true);
             }
             Err(err) => {
@@ -369,6 +494,8 @@ mod tests {
                 operation_id: None,
                 conflicts_with: None,
                 resolve_conflicts: None,
+                links: None,
+                remove_link_ids: None,
             })
             .unwrap();
         assert_eq!(saved.revision, 1);
@@ -393,6 +520,8 @@ mod tests {
                 operation_id: None,
                 conflicts_with: None,
                 resolve_conflicts: None,
+                links: None,
+                remove_link_ids: None,
             })
             .unwrap();
         assert_eq!(edited.revision, 2);
@@ -519,6 +648,8 @@ mod tests {
                 operation_id: None,
                 conflicts_with: None,
                 resolve_conflicts: None,
+                links: None,
+                remove_link_ids: None,
             })
             .unwrap_err();
         assert!(err.is_ipc(IpcErrorId::MemoryHasSecret));

@@ -46,6 +46,8 @@ fn base_entry_input(scope: MemoryScope, asset_id: Option<&str>, title: &str, con
         operation_id: None,
         conflicts_with: None,
         resolve_conflicts: None,
+        links: None,
+        remove_link_ids: None,
     }
 }
 
@@ -1281,4 +1283,448 @@ fn memory_reset_preflight_blocks_foreign_dir_and_cleans_owned_tree() {
     assert!(fs::preflight_cleanup(&paths).is_err());
     assert!(fs::cleanup(&paths).is_err());
     assert_eq!(stdfs::read(paths.memory_dir().join("personal.md")).unwrap(), b"keep me");
+}
+
+#[test]
+fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
+    let (_dir, paths, db) = setup();
+    let mut cf = Asset::Cli(testkit::cloudflare());
+    let gh = Asset::Cli(testkit::github());
+    let sg = Asset::Vps(testkit::sg_db());
+    db.upsert_asset(&cf).unwrap();
+    db.upsert_asset(&gh).unwrap();
+    db.upsert_asset(&sg).unwrap();
+
+    let now = 1_765_100_000;
+    let now_iso = crate::time::format_rfc3339(now);
+
+    let mut prj_prod = Project {
+        id: "prj_website".into(),
+        name: "CloudLink 官网".into(),
+        summary: "生产官网与下载直链".into(),
+        revision: 1,
+        workspaces: vec![],
+        links: vec![
+            ProjectLink {
+                id: "lnk_cf".into(),
+                asset_id: cf.id().into(),
+                scope_item_id: Some("worker_1".into()),
+                scope_item_name: Some("api-gateway".into()),
+                scope_item_kind: Some(crate::model::asset::CliScopeKind::Worker),
+                domain: Some("cloudlink.blessc.com".into()),
+                subpath: None,
+                role: ProjectLinkRole::Deployment,
+                source: ProjectLinkSource::Manual,
+                evidence: vec![],
+                status: ProjectLinkStatus::Confirmed,
+                verification: ProjectLinkVerification::Valid,
+                note: None,
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            },
+            ProjectLink {
+                id: "lnk_gh".into(),
+                asset_id: gh.id().into(),
+                scope_item_id: None,
+                scope_item_name: None,
+                scope_item_kind: None,
+                domain: None,
+                subpath: None,
+                role: ProjectLinkRole::ReleaseSource,
+                source: ProjectLinkSource::Manual,
+                evidence: vec![],
+                status: ProjectLinkStatus::Confirmed,
+                verification: ProjectLinkVerification::Valid,
+                note: None,
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            },
+        ],
+        remote_access: Default::default(),
+        execution_pref: Default::default(),
+        created_at: now_iso.clone(),
+        updated_at: now_iso.clone(),
+    };
+    let prj_staging = Project {
+        id: "prj_website_staging".into(),
+        name: "CloudLink 官网".into(),
+        summary: "预发布验证环境".into(),
+        revision: 1,
+        workspaces: vec![],
+        links: vec![],
+        remote_access: Default::default(),
+        execution_pref: Default::default(),
+        created_at: now_iso.clone(),
+        updated_at: now_iso.clone(),
+    };
+    db.upsert_project(&prj_prod).unwrap();
+    db.upsert_project(&prj_staging).unwrap();
+
+    // 1. 存量 v0.9.0 风格旧记忆（没有任何 memory_links 记录）可直接检索并按作用域投影进图谱
+    let legacy = save_entry(
+        &paths,
+        &db,
+        base_entry_input(
+            MemoryScope::Asset,
+            Some(cf.id()),
+            "Cloudflare DNS 缓存说明",
+            "下载页静态资源通过 Cloudflare 边缘缓存分发。",
+        ),
+        MemorySource::MigrationAssetNotes,
+        None,
+        &VisibilityScope::desktop(),
+        now - 120,
+    )
+    .unwrap();
+    let legacy_search = search_entries(
+        &db,
+        &VisibilityScope::desktop(),
+        &MemorySearchQuery {
+            query: Some("边缘缓存".into()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(legacy_search.total_visible, 1);
+    assert_eq!(legacy_search.hits[0].entry.id, legacy.id);
+    assert!(
+        legacy_search.hits[0]
+            .links
+            .iter()
+            .any(|l| l.source == MemoryLinkSource::MemoryScope && l.peer_id == cf.id())
+    );
+
+    // 2. Agent 1（Claude Code）排查官网下载问题并写入依据 + 显式关联项目与资源
+    let mut first_input = base_entry_input(
+        MemoryScope::Project,
+        None,
+        "下载直链 404 排查记录",
+        "官网 /download/windows 404 时优先检查 Worker 读取的 GitHub Release 资产后缀。",
+    );
+    first_input.idempotency_key = Some("p14b-dl-1".into());
+    first_input.project_id = Some(prj_prod.id.clone());
+    first_input.asset_ids = vec![cf.id().into(), gh.id().into()];
+    first_input.topic = Some("download".into());
+    first_input.kind = MemoryKind::VerifiedFact;
+    first_input.verification_evidence = Some("curl -I /download/windows -> 404; checked release asset name".into());
+    first_input.links = Some(vec![
+        MemoryLinkInput {
+            id: None,
+            from_kind: None,
+            from_id: None,
+            to_kind: MemoryNodeKind::Project,
+            to_id: prj_prod.id.clone(),
+            relation: MemoryLinkRelation::Troubleshooting,
+            meaning: Some("官网下载故障定位".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: Some("Worker 日志与 404 响应".into()),
+        },
+        MemoryLinkInput {
+            id: None,
+            from_kind: None,
+            from_id: None,
+            to_kind: MemoryNodeKind::Asset,
+            to_id: cf.id().into(),
+            relation: MemoryLinkRelation::DependsOn,
+            meaning: Some("Worker 下载路由转发".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: None,
+        },
+        MemoryLinkInput {
+            id: None,
+            from_kind: None,
+            from_id: None,
+            to_kind: MemoryNodeKind::Asset,
+            to_id: gh.id().into(),
+            relation: MemoryLinkRelation::DependsOn,
+            meaning: Some("GitHub Release 安装包源".into()),
+            verification: Some(MemoryLinkVerification::Unverified),
+            evidence: None,
+        },
+    ]);
+    let page_v1 = save_entry(
+        &paths,
+        &db,
+        first_input.clone(),
+        MemorySource::Agent,
+        Some(caller(AgentBrand::ClaudeCode)),
+        &VisibilityScope::desktop(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(page_v1.revision, 1);
+
+    // 幂等重试：同一 idempotency_key 不重复创建新页面或新修订
+    let retry = save_entry(
+        &paths,
+        &db,
+        first_input,
+        MemorySource::Agent,
+        Some(caller(AgentBrand::ClaudeCode)),
+        &VisibilityScope::desktop(),
+        now + 5,
+    )
+    .unwrap();
+    assert_eq!(retry.id, page_v1.id);
+    assert_eq!(retry.revision, 1);
+
+    // 3. Agent 2（Codex）先检索找到原页，遇并发过期修订被拦，再带最新 expected_revision 核实并修订原页
+    let found = search_entries(
+        &db,
+        &VisibilityScope::desktop(),
+        &MemorySearchQuery {
+            query: Some("download/windows 404".into()),
+            project_id: Some(prj_prod.id.clone()),
+            ..Default::default()
+        },
+        now + 10,
+    )
+    .unwrap();
+    assert_eq!(found.total_visible, 1);
+    assert_eq!(found.hits[0].entry.id, page_v1.id);
+    assert_eq!(found.hits[0].links.len(), 3);
+    let gh_link_id = found.hits[0]
+        .links
+        .iter()
+        .find(|l| l.peer_id == gh.id())
+        .unwrap()
+        .link_id
+        .clone();
+
+    let mut stale_update = base_entry_input(
+        MemoryScope::Project,
+        None,
+        "下载直链 404 排查记录",
+        "stale write",
+    );
+    stale_update.id = Some(page_v1.id.clone());
+    stale_update.expected_revision = Some(99);
+    stale_update.project_id = Some(prj_prod.id.clone());
+    stale_update.asset_ids = vec![cf.id().into(), gh.id().into()];
+    let stale_err = save_entry(
+        &paths,
+        &db,
+        stale_update,
+        MemorySource::Agent,
+        Some(caller(AgentBrand::Codex)),
+        &VisibilityScope::desktop(),
+        now + 20,
+    )
+    .unwrap_err();
+    assert!(stale_err.is_ipc(IpcErrorId::MemoryStale));
+
+    let mut update_v2 = base_entry_input(
+        MemoryScope::Project,
+        None,
+        "下载直链 404 排查记录",
+        "已核实根因：Release 资产改名导致 Worker 匹配失败；已同步匹配规则并验证 /download/windows 返回 302。",
+    );
+    update_v2.id = Some(page_v1.id.clone());
+    update_v2.expected_revision = Some(1);
+    update_v2.project_id = Some(prj_prod.id.clone());
+    update_v2.asset_ids = vec![cf.id().into(), gh.id().into()];
+    update_v2.topic = Some("download".into());
+    update_v2.kind = MemoryKind::VerifiedFact;
+    update_v2.verification_evidence = Some("curl -I /download/windows -> 302 OK".into());
+    update_v2.links = Some(vec![
+        MemoryLinkInput {
+            id: Some(gh_link_id.clone()),
+            from_kind: None,
+            from_id: None,
+            to_kind: MemoryNodeKind::Asset,
+            to_id: gh.id().into(),
+            relation: MemoryLinkRelation::DependsOn,
+            meaning: Some("GitHub Release 安装包源（已核实）".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: Some("gh release view v0.9.0".into()),
+        },
+        MemoryLinkInput {
+            id: None,
+            from_kind: None,
+            from_id: None,
+            to_kind: MemoryNodeKind::Memory,
+            to_id: legacy.id.clone(),
+            relation: MemoryLinkRelation::RelatesTo,
+            meaning: Some("缓存规则关联".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: None,
+        },
+    ]);
+    let page_v2 = save_entry(
+        &paths,
+        &db,
+        update_v2,
+        MemorySource::Agent,
+        Some(caller(AgentBrand::Codex)),
+        &VisibilityScope::desktop(),
+        now + 30,
+    )
+    .unwrap();
+    assert_eq!(page_v2.id, page_v1.id);
+    assert_eq!(page_v2.revision, 2);
+
+    // 4. 同名消歧：两个名为「CloudLink 官网」的项目副标题必须携带稳定 ID 区分
+    let graph_before_rename = build_graph(&db, &VisibilityScope::desktop(), None, now + 40).unwrap();
+    let same_name_projects: Vec<&MemoryGraphNode> = graph_before_rename
+        .nodes
+        .iter()
+        .filter(|n| n.kind == MemoryNodeKind::Project && n.title == "CloudLink 官网")
+        .collect();
+    assert_eq!(same_name_projects.len(), 2);
+    assert!(
+        same_name_projects
+            .iter()
+            .all(|n| n.subtitle.as_deref().is_some_and(|s| s.contains(&n.id)))
+    );
+
+    // 5. 改名一致性：项目与资源改名后，图谱、反向引用、详情与索引实时反映新名称
+    prj_prod.name = "CloudLink 官方站点".into();
+    db.upsert_project(&prj_prod).unwrap();
+    if let Asset::Cli(ref mut c) = cf {
+        c.name = "Cloudflare 生产边缘".into();
+    }
+    db.upsert_asset(&cf).unwrap();
+    let detail_renamed = entry_detail(&db, &VisibilityScope::desktop(), &page_v2.id, now + 45).unwrap();
+    assert!(
+        detail_renamed
+            .links
+            .iter()
+            .any(|l| l.peer_id == prj_prod.id && l.peer_title == "CloudLink 官方站点")
+    );
+    assert!(
+        detail_renamed
+            .links
+            .iter()
+            .any(|l| l.peer_id == cf.id() && l.peer_title == "Cloudflare 生产边缘")
+    );
+    let idx_renamed = build_index(
+        &db,
+        &VisibilityScope::desktop(),
+        None,
+        &db.list_assets().unwrap(),
+        &db.list_projects().unwrap(),
+        now + 45,
+    )
+    .unwrap();
+    assert!(idx_renamed.markdown.contains("Cloudflare 生产边缘"));
+
+    // 6. 校验非法链接拦截：不允许直接伪造项目 ↔ 资源知识关联或自环或含密钥含义
+    let forged_err = save_link(
+        &paths,
+        &db,
+        MemoryLinkInput {
+            id: None,
+            from_kind: Some(MemoryNodeKind::Project),
+            from_id: Some(prj_prod.id.clone()),
+            to_kind: MemoryNodeKind::Asset,
+            to_id: sg.id().into(),
+            relation: MemoryLinkRelation::DeploysTo,
+            meaning: Some("forged binding".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: None,
+        },
+        MemoryLinkSource::Agent,
+        Some(caller(AgentBrand::Codex)),
+        &VisibilityScope::desktop(),
+        now + 50,
+    )
+    .unwrap_err();
+    assert!(forged_err.is_ipc(IpcErrorId::SettingsInvalid));
+
+    let secret_link_err = save_link(
+        &paths,
+        &db,
+        MemoryLinkInput {
+            id: None,
+            from_kind: Some(MemoryNodeKind::Memory),
+            from_id: Some(page_v2.id.clone()),
+            to_kind: MemoryNodeKind::Asset,
+            to_id: cf.id().into(),
+            relation: MemoryLinkRelation::RelatesTo,
+            meaning: Some("password=leak-me-12345".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: None,
+        },
+        MemoryLinkSource::Agent,
+        Some(caller(AgentBrand::Codex)),
+        &VisibilityScope::desktop(),
+        now + 51,
+    )
+    .unwrap_err();
+    assert!(secret_link_err.is_ipc(IpcErrorId::MemoryHasSecret));
+
+    // 7. 回退修订：回退到 v1 产生不可变 v3，同时恢复 v1 的正文与链接快照（不含 v2 新增的 legacy 关联）
+    let reverted = revert_entry(
+        &paths,
+        &db,
+        MemoryRevertRequest {
+            entry_id: page_v2.id.clone(),
+            target_revision: 1,
+            expected_revision: Some(2),
+        },
+        now + 60,
+    )
+    .unwrap();
+    assert_eq!(reverted.revision, 3);
+    assert!(reverted.content.contains("404 时优先检查"));
+    let detail_reverted = entry_detail(&db, &VisibilityScope::desktop(), &page_v2.id, now + 65).unwrap();
+    assert_eq!(detail_reverted.revisions.len(), 3);
+    assert_eq!(detail_reverted.revisions[0].reverted_from_revision, Some(1));
+    assert!(
+        !detail_reverted.links.iter().any(|l| l.peer_id == legacy.id),
+        "revert to v1 must drop explicit link added only in v2"
+    );
+    assert!(
+        detail_reverted
+            .links
+            .iter()
+            .any(|l| l.peer_id == gh.id() && l.verification == MemoryLinkVerification::Unverified),
+        "revert to v1 must restore v1 link verification state"
+    );
+
+    // 8. 仅移除一条知识关联，不得触碰项目已确认绑定或资源
+    let prj_link_id = detail_reverted
+        .links
+        .iter()
+        .find(|l| l.peer_id == prj_prod.id && l.removable)
+        .unwrap()
+        .link_id
+        .clone();
+    delete_link(&paths, &db, &prj_link_id, &VisibilityScope::desktop(), now + 70).unwrap();
+    let prj_after = db.require_project(&prj_prod.id).unwrap();
+    assert_eq!(prj_after.links.len(), 2, "confirmed project links must remain intact");
+
+    // 9. 第三个受限身份：只获授权 cf（不含 gh、sg、prj_website），只能看见授权子图，且撤权后立即收窄归零
+    let restricted_cf_only = VisibilityScope::restricted([cf.id().to_string()]);
+    let sub_graph = build_graph(&db, &restricted_cf_only, None, now + 75).unwrap();
+    assert_eq!(sub_graph.asset_count, 1);
+    assert_eq!(sub_graph.project_count, 0);
+    assert_eq!(sub_graph.memory_count, 1, "page_v2 mentions unauthorized gh/project so must be hidden");
+    assert_eq!(sub_graph.nodes.iter().find(|n| n.kind == MemoryNodeKind::Memory).unwrap().id, legacy.id);
+    assert!(!sub_graph.nodes.iter().any(|n| n.id == gh.id() || n.id == sg.id() || n.id == prj_prod.id));
+    let sub_search = search_entries(
+        &db,
+        &restricted_cf_only,
+        &MemorySearchQuery {
+            query: Some("download".into()),
+            ..Default::default()
+        },
+        now + 75,
+    )
+    .unwrap();
+    assert_eq!(sub_search.total_visible, 0);
+    assert!(entry_detail(&db, &restricted_cf_only, &page_v2.id, now + 75).unwrap_err().is_ipc(IpcErrorId::ScopeDenied));
+
+    // 撤权后受限身份什么也看不到
+    let revoked_scope = VisibilityScope::restricted(Vec::<String>::new());
+    let empty_graph = build_graph(&db, &revoked_scope, None, now + 80).unwrap();
+    assert_eq!(empty_graph.project_count, 0);
+    assert_eq!(empty_graph.asset_count, 0);
+    assert_eq!(empty_graph.memory_count, 0);
+    assert!(empty_graph.edges.is_empty());
+
+    // 10. 删除知识页后自动清理所有显式链接与反向引用
+    delete_entry(&paths, &db, &page_v2.id, Some(3), now + 90).unwrap();
+    assert!(db.list_memory_links_for_node(MemoryNodeKind::Memory, &page_v2.id).unwrap().is_empty());
 }
