@@ -373,6 +373,25 @@ pub fn resolve_execution(
             )
         }
         ExecutionPreference::PreferDelegate => {
+            if paused && direct_allowed {
+                return ExecutionResolution {
+                    kind: ExecutionResolutionKind::Direct,
+                    effective_preference: eff_pref,
+                    source: pref_source,
+                    selected_mode: Some(ExecutionModeChoice::Direct),
+                    selected_executor_id: None,
+                    device_label: None,
+                    read_only_phase: ctx.read_only_phase,
+                    delegate_only,
+                    summary_only,
+                    reason_id: Some("delegation-paused".into()),
+                    options: Vec::new(),
+                    text_prompt: "Coding Agent delegation is currently paused; proceeding directly with current AI."
+                        .into(),
+                    can_remember_for_project: false,
+                    preference_saved: false,
+                };
+            }
             if delegation_permitted
                 && let Some(ex) = find_executor(executors, default_exec, default_dev)
             {
