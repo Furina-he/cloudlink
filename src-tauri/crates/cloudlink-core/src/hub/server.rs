@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::db::Db;
 use crate::db::hub::HubDeviceLink;
-use crate::delegation::{DelegationManager, FakeDelegationDriver};
+use crate::delegation::{DelegationManager, DelegationDriver, DelegatedRunRequest, DelegatedRunHandle};
 use crate::error::{AppError, Result};
 use crate::hub::cloud_api::{CloudOfflineSecretMaterial, execute_cloud_api};
 use crate::hub::crypto::{
@@ -427,6 +427,15 @@ fn ensure_hub_keypair(vault: &EncryptedFileVault, hub_id: &str) -> Result<(Strin
     Ok((kp.public_openssh, kp.fingerprint))
 }
 
+// Desktop jobs travel over the authenticated bridge. The Hub has no local Agent.
+struct HubDelegationDriver;
+
+impl DelegationDriver for HubDelegationDriver {
+    fn start(&self, _: &DelegatedRunRequest) -> Result<Arc<dyn DelegatedRunHandle>> {
+        Err(AppError::ipc(IpcErrorId::ExecutorUnavailable))
+    }
+}
+
 /// 启动自托管 Hub 服务（支持明文 HTTP 或原生 TLS，含 `/mcp`、OAuth 2.1、`/.well-known/acme-challenge/*`、`wss://` 桌面反向挂载）
 pub async fn start_hub_server(config: HubServerConfig) -> Result<HubServerHandle> {
     crate::remote::ensure_tls_provider();
@@ -464,7 +473,7 @@ pub async fn start_hub_server(config: HubServerConfig) -> Result<HubServerHandle
         let broker = Arc::new(ElicitationBroker::with_timeout(Duration::from_secs(90)));
         Arc::new(LiveElicitationVerifier::new(broker))
     });
-    let delegation = Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default())));
+    let delegation = Arc::new(DelegationManager::new(Arc::new(HubDelegationDriver)));
     let mcp_ctx = Arc::new(McpToolContext {
         paths,
         db: Arc::clone(&db),

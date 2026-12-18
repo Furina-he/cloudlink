@@ -71,6 +71,20 @@ test.describe("P11c 自动记忆与任务交接", () => {
     expect(errors).toEqual([])
   })
 
+  test("清空下一步后重新打开交接仍为空", async ({ page }) => {
+    await openActivityP11c(page)
+    await page.getByRole("button", { name: /排查官网 Windows 安装包下载失败/ }).click()
+    const handoff = page.getByRole("button", { name: "继续 / 交接" })
+    await handoff.click()
+    const steps = page.locator("#nextStepsText")
+    await expect(steps).not.toHaveValue("")
+    await steps.fill("")
+    await page.getByRole("button", { name: "保存交接" }).click()
+    await expect(steps).toHaveCount(0)
+    await handoff.click()
+    await expect(steps).toHaveValue("")
+  })
+
   test("交接弹窗保留草稿，合并另一位执行者的最新核实结果", async ({ page }) => {
     await openActivityP11c(page)
     await page.getByRole("button", { name: /排查官网 Windows 安装包下载失败/ }).click()

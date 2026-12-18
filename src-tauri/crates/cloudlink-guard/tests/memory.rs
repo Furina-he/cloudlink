@@ -469,6 +469,10 @@ fn two_local_agents_continue_same_task_with_unknown_result_warning() {
             "passed:Reload completed",
             "--delivery-verify",
             "passed:curl -I returned 200",
+            "--delivery-user-goal",
+            "passed:User confirmed TLS",
+            "--next-step",
+            "",
             "--run-summary",
             "Verified live TLS endpoint and closed task",
         ],
@@ -486,6 +490,8 @@ fn two_local_agents_continue_same_task_with_unknown_result_warning() {
         json!(["Never reload without backing up nginx.conf"])
     );
     assert_eq!(continued["task"]["delivery"]["codeChange"]["status"], "passed");
+    assert_eq!(continued["task"]["nextSteps"], json!([]));
+    assert_eq!(continued["task"]["delivery"]["userGoal"]["status"], "passed");
     assert_eq!(continued["task"]["delivery"]["onlineVerify"]["status"], "passed");
 }
 

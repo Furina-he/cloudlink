@@ -1130,11 +1130,10 @@ pub fn dispatch_tool_call(
             if asset_ids.iter().any(|aid| client.asset_grant(aid).is_none()) {
                 return err_result("remote_scope_restricted", "One or more assets are not authorized", None);
             }
-            let str_vec = |k: &str| -> Vec<String> {
+            let str_vec = |k: &str| -> Option<Vec<String>> {
                 args.get(k)
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-                    .unwrap_or_default()
             };
             let input = TaskInput {
                 id: args.get("taskId").and_then(Value::as_str).map(String::from),

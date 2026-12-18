@@ -153,15 +153,15 @@ export interface TaskInput {
   status?: TaskStatus
   deviceLabel?: string
   envId?: EnvId
-  verifiedResults: string[]
-  excludedItems: string[]
-  decisions: string[]
-  changesSummary: string[]
+  verifiedResults?: string[]
+  excludedItems?: string[]
+  decisions?: string[]
+  changesSummary?: string[]
   lastRealOutcome?: string
   resultUnknown?: boolean
-  openQuestions: string[]
-  userConventions: string[]
-  nextSteps: string[]
+  openQuestions?: string[]
+  userConventions?: string[]
+  nextSteps?: string[]
   operationIds: string[]
   delivery?: TaskDeliveryChecks
   runSummary?: string

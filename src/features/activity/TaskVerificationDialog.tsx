@@ -58,7 +58,7 @@ export function TaskVerificationDialog({ task: latest, onClose }: { task: Task; 
         runSummary: copy.tasks.verifySummary(evidence),
         openQuestions: remaining.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
         verifiedResults: [...task.verifiedResults.slice(-39), outcome],
-        changesSummary: [], decisions: [], excludedItems: [], userConventions: [], nextSteps: [], operationIds: [],
+        operationIds: [],
       })
       toast.add({ title: copy.tasks.verifiedToast, type: "success" })
       onClose()

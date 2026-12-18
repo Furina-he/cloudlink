@@ -664,6 +664,7 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     let mut delivery_commit = None;
     let mut delivery_deploy = None;
     let mut delivery_verify = None;
+    let mut delivery_user_goal = None;
     let mut from_stdin_json = false;
     let mut agent = None;
     let mut session = None;
@@ -728,6 +729,9 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             "--delivery-deploy" if delivery_deploy.is_none() => {
                 delivery_deploy = Some(parse_delivery_step(next_val(args, &mut i)?, &now_iso)?)
             }
+            "--delivery-user-goal" if delivery_user_goal.is_none() => {
+                delivery_user_goal = Some(parse_delivery_step(next_val(args, &mut i)?, &now_iso)?)
+            }
             "--delivery-verify" if delivery_verify.is_none() => {
                 delivery_verify = Some(parse_delivery_step(next_val(args, &mut i)?, &now_iso)?)
             }
@@ -760,15 +764,15 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             status: None,
             device_label: None,
             env_id: None,
-            verified_results: Vec::new(),
-            excluded_items: Vec::new(),
-            decisions: Vec::new(),
-            changes_summary: Vec::new(),
+            verified_results: None,
+            excluded_items: None,
+            decisions: None,
+            changes_summary: None,
             last_real_outcome: None,
             result_unknown: None,
-            open_questions: Vec::new(),
-            user_conventions: Vec::new(),
-            next_steps: Vec::new(),
+            open_questions: None,
+            user_conventions: None,
+            next_steps: None,
             operation_ids: Vec::new(),
             delivery: None,
             run_summary: None,
@@ -813,16 +817,16 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
     }
     input.env_id = Some(env_id);
     if !verified_results.is_empty() {
-        input.verified_results = verified_results;
+        input.verified_results = Some(verified_results);
     }
     if !excluded_items.is_empty() {
-        input.excluded_items = excluded_items;
+        input.excluded_items = Some(excluded_items);
     }
     if !decisions.is_empty() {
-        input.decisions = decisions;
+        input.decisions = Some(decisions);
     }
     if !changes_summary.is_empty() {
-        input.changes_summary = changes_summary;
+        input.changes_summary = Some(changes_summary);
     }
     if let Some(o) = last_real_outcome {
         input.last_real_outcome = Some(o);
@@ -831,13 +835,13 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         input.result_unknown = Some(u);
     }
     if !open_questions.is_empty() {
-        input.open_questions = open_questions;
+        input.open_questions = Some(open_questions);
     }
     if !user_conventions.is_empty() {
-        input.user_conventions = user_conventions;
+        input.user_conventions = Some(user_conventions);
     }
     if !next_steps.is_empty() {
-        input.next_steps = next_steps;
+        input.next_steps = Some(next_steps);
     }
     input.operation_ids.extend(operation_ids);
     if let Some(s) = run_summary {
@@ -863,7 +867,7 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             || delivery_test.is_some()
             || delivery_commit.is_some()
             || delivery_deploy.is_some()
-            || delivery_verify.is_some()
+            || delivery_verify.is_some() || delivery_user_goal.is_some()
         {
             let mut merged = input.delivery.take().unwrap_or_else(|| existing.delivery.clone());
             if let Some(s) = delivery_code {
@@ -881,13 +885,14 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
             if let Some(s) = delivery_verify {
                 merged.online_verify = s;
             }
-            input.delivery = Some(merged);
+            if let Some(s) = delivery_user_goal { merged.user_goal = s; }
+        input.delivery = Some(merged);
         }
     } else if delivery_code.is_some()
         || delivery_test.is_some()
         || delivery_commit.is_some()
         || delivery_deploy.is_some()
-        || delivery_verify.is_some()
+        || delivery_verify.is_some() || delivery_user_goal.is_some()
     {
         let mut merged = input.delivery.take().unwrap_or_else(TaskDeliveryChecks::default);
         if let Some(s) = delivery_code {
@@ -905,6 +910,7 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         if let Some(s) = delivery_verify {
             merged.online_verify = s;
         }
+        if let Some(s) = delivery_user_goal { merged.user_goal = s; }
         input.delivery = Some(merged);
     }
 

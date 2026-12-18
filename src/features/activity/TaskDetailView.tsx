@@ -155,6 +155,9 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
   const tone = taskStatusTone(task)
   const ended = isTaskEnded(task.status)
   const needsVerify = !ended && (task.resultUnknown || task.status === "needs-verification")
+  const run = task.runs.at(-1)
+  const unsettled = run?.channel === "delegated" && !run.finishedAt && !isTaskEnded(run.status)
+  const active = unsettled && run.status !== "needs-verification"
   const initiatorLabel = task.initiator ? invocationName(task.initiator) : copy.tasks.fieldExecutorUnassigned
   const executorLabel = task.currentExecutor ? invocationName(task.currentExecutor) : initiatorLabel
   const latestHandoff = detail?.handoffRevisions[0]
@@ -241,14 +244,14 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
                   <Button variant="outline" size="sm" disabled={busy} onClick={() => setDelegateOpen(true)}>
                     {copy.tasks.actionDelegate}
                   </Button>
-                  <Button variant="outline" size="sm" disabled={busy} onClick={() => setHandoffOpen(true)}>
+                  <Button variant="outline" size="sm" disabled={busy || active} onClick={() => setHandoffOpen(true)}>
                     <RefreshCwIcon data-icon="inline-start" />
                     {copy.tasks.actionHandoff}
                   </Button>
                   <Button
                     variant={needsVerify ? "outline" : "default"}
                     size="sm"
-                    disabled={busy || needsVerify}
+                    disabled={busy || needsVerify || active}
                     onClick={() =>
                       void runUpdate("completed", {
                         runSummary: copy.tasks.completeSummary,
@@ -285,7 +288,7 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
                   )}
                   {(!ended || latestHandoff) && <DropdownMenuSeparator />}
                   <DropdownMenuGroup>
-                    <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)}>
+                    <DropdownMenuItem disabled={unsettled} variant="destructive" onClick={() => setConfirmDelete(true)}>
                       <Trash2Icon />
                       {copy.tasks.actionDelete}
                     </DropdownMenuItem>

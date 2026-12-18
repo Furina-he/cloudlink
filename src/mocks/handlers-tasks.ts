@@ -58,6 +58,9 @@ function renderHandoff(task: Task, rev: number): string {
       ? ["## User conventions (must preserve)", ...task.userConventions.map((c) => `- ${c}`), ""]
       : []),
     ...(task.lastRealOutcome ? ["## Last real outcome", task.lastRealOutcome, ""] : []),
+    "## Delivery",
+    ...Object.entries(task.delivery).map(([key, step]) => `- ${key}: ${step.status} ${step.summary ?? step.evidence ?? ""}`),
+    "",
     ...(task.nextSteps.length ? ["## Next steps", ...task.nextSteps.map((s) => `- ${s}`), ""] : []),
   ].join("\n")
 }
@@ -117,10 +120,12 @@ function saveTask(input: TaskInput, messageId: "task-saved" | "task-status-updat
     input.userConventions,
     input.nextSteps,
   ]) {
-    list.forEach(checkText)
+    list?.forEach(checkText)
   }
 
   const existing = input.id ? db.tasks.find((t) => t.id === input.id) ?? fail("not-found") : undefined
+  const current = existing?.runs.at(-1)
+  if (current?.channel === "delegated" && !current.finishedAt && !ENDED.has(current.status) && current.status !== "needs-verification") fail("task-stale")
   if (existing && input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
     fail("task-stale", { revision: existing.revision })
   }
@@ -169,12 +174,7 @@ function saveTask(input: TaskInput, messageId: "task-saved" | "task-status-updat
   const initiator = existing?.initiator ?? input.executor
   const currentExecutor = input.executor ?? existing?.currentExecutor
 
-  const conventions = [...(existing?.userConventions ?? [])]
-  for (const c of input.userConventions) {
-    if (c.trim() && !conventions.some((x) => x.toLowerCase() === c.trim().toLowerCase())) {
-      conventions.push(c.trim())
-    }
-  }
+  const conventions = input.userConventions ?? existing?.userConventions ?? []
 
   const runs = structuredClone(existing?.runs ?? [])
   const execChanged = !!existing && !!input.executor && existing.currentExecutor?.agent !== input.executor.agent
@@ -210,7 +210,7 @@ function saveTask(input: TaskInput, messageId: "task-saved" | "task-status-updat
     id,
     taskKey,
     title,
-    goal: input.goal?.trim() || existing?.goal || title,
+    goal: input.goal?.trim() ?? existing?.goal ?? title,
     projectId: project?.id,
     assetIds: [...assetIds].sort(),
     status,
@@ -227,15 +227,15 @@ function saveTask(input: TaskInput, messageId: "task-saved" | "task-status-updat
     envId: input.envId ?? existing?.envId,
     revision: nextRev,
     idempotencyKey: existing ? existing.idempotencyKey : key,
-    verifiedResults: input.verifiedResults.length || !existing ? input.verifiedResults : existing.verifiedResults,
-    excludedItems: input.excludedItems.length || !existing ? input.excludedItems : existing.excludedItems,
-    decisions: input.decisions.length || !existing ? input.decisions : existing.decisions,
-    changesSummary: input.changesSummary.length || !existing ? input.changesSummary : existing.changesSummary,
-    lastRealOutcome: input.lastRealOutcome?.trim() || existing?.lastRealOutcome,
+    verifiedResults: input.verifiedResults ?? existing?.verifiedResults ?? [],
+    excludedItems: input.excludedItems ?? existing?.excludedItems ?? [],
+    decisions: input.decisions ?? existing?.decisions ?? [],
+    changesSummary: input.changesSummary ?? existing?.changesSummary ?? [],
+    lastRealOutcome: input.lastRealOutcome === undefined ? existing?.lastRealOutcome : input.lastRealOutcome.trim() || undefined,
     resultUnknown,
-    openQuestions: verifying || input.openQuestions.length || !existing ? input.openQuestions : existing.openQuestions,
+    openQuestions: input.openQuestions ?? existing?.openQuestions ?? [],
     userConventions: conventions,
-    nextSteps: input.nextSteps.length || !existing ? input.nextSteps : existing.nextSteps,
+    nextSteps: input.nextSteps ?? existing?.nextSteps ?? [],
     operationIds: [...(existing?.operationIds ?? []), ...newOperations],
     delivery,
     workspaceDiffs: existing?.workspaceDiffs ?? [],
@@ -313,6 +313,8 @@ function updateTaskStatus(req: TaskStatusUpdateRequest): Task {
 function deleteTask(id: string) {
   const idx = db.tasks.findIndex((t) => t.id === id)
   if (idx < 0) fail("not-found")
+  const current = db.tasks[idx].runs.at(-1)
+  if (current?.channel === "delegated" && !current.finishedAt && !ENDED.has(current.status)) fail("task-stale")
   const [removed] = db.tasks.splice(idx, 1)
   delete db.handoffRevisions[id]
   logActivity({

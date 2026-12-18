@@ -119,6 +119,9 @@ pub struct ProcessDelegationDriver;
 impl ProcessDelegationDriver {
     /// 按目标执行环境（Windows 或 WSL）构造非交互式执行命令，prompt 通过 stdin 传入避免多行/批处理转义问题
     pub fn build_command(req: &DelegatedRunRequest) -> Result<Command> {
+        if req.executor.remote {
+            return Err(AppError::ipc(IpcErrorId::ExecutorUnavailable));
+        }
         let bin = req
             .executor
             .binary_path
@@ -939,6 +942,9 @@ impl DelegationManager {
         };
 
         // 校验设备离线处理：只有用户明确要求 wait_for_device 才进入 waiting-device，绝不自动改派
+        if executor.remote {
+            return Err(AppError::ipc(IpcErrorId::ExecutorUnavailable));
+        }
         let waiting_device = !executor.online;
         if waiting_device && !req.wait_for_device {
             return Err(AppError::ipc_with(
@@ -996,27 +1002,25 @@ impl DelegationManager {
                 status: Some(initial_status),
                 device_label: Some(executor.device_label.clone()),
                 env_id: Some(executor.env_id.clone()),
-                verified_results: Vec::new(),
-                excluded_items: Vec::new(),
-                decisions: Vec::new(),
-                changes_summary: Vec::new(),
+                verified_results: None,
+                excluded_items: None,
+                decisions: None,
+                changes_summary: None,
                 last_real_outcome: Some(if waiting_device {
                     format!("Waiting for {} to come online before starting", executor.device_label)
                 } else {
                     format!("Preparing delegation to {} on {}", executor.label, executor.device_label)
                 }),
                 result_unknown: Some(false),
-                open_questions: Vec::new(),
-                user_conventions: Vec::new(),
-                next_steps: if existing_before.is_some() {
-                    Vec::new()
-                } else {
+                open_questions: None,
+                user_conventions: None,
+                next_steps: existing_before.is_none().then(|| {
                     vec![if waiting_device {
                         "Re-verify target, grants and task status once device comes online".into()
                     } else {
                         "Inspect delegated output, diffs and test results upon completion".into()
                     }]
-                },
+                }),
                 operation_ids: Vec::new(),
                 delivery: None,
                 run_summary: Some(format!("Delegated to {}", executor.label)),
@@ -1186,29 +1190,31 @@ impl DelegationManager {
         let now_iso = crate::time::format_rfc3339(now_secs);
         for (task_id, run_id, status) in polled {
             let ended = !matches!(status, DelegatedRunStatus::Running);
-            let Ok(Some(mut task)) = db.get_task(&task_id) else {
+            let mut active = self.active.lock().unwrap();
+            if active.get(&task_id).is_none_or(|(id, _)| id != &run_id) {
+                continue;
+            }
+            let Some(mut task) = db.get_task(&task_id)? else {
                 if ended {
-                    let mut guard = self.active.lock().unwrap();
-                    if guard.get(&task_id).is_some_and(|(id, _)| id == &run_id) {
-                        guard.remove(&task_id);
-                    }
+                    active.remove(&task_id);
                 }
                 continue;
             };
+            if task.runs.last().is_none_or(|run| run.id != run_id || run.finished_at.is_some()) {
+                if ended {
+                    active.remove(&task_id);
+                }
+                continue;
+            }
             let before = task.clone();
             apply_run_status(&mut task, &run_id, status, &now_iso);
-            if ended {
-                let mut guard = self.active.lock().unwrap();
-                if guard.get(&task_id).is_some_and(|(id, _)| id == &run_id) {
-                    guard.remove(&task_id);
-                }
-            }
             if task != before {
                 task.revision += 1;
                 task.updated_at = now_iso.clone();
                 tasks::persist_task_snapshot(paths, db, &mut task, now_secs)?;
                 changed.push(task);
             }
+            if ended { active.remove(&task_id); }
         }
         Ok(changed)
     }
@@ -1733,18 +1739,18 @@ impl DelegationManager {
                         status: Some(TaskStatus::InProgress),
                         device_label: Some(existing.device_label.clone()),
                         env_id: existing.env_id.clone(),
-                        verified_results: existing.verified_results.clone(),
-                        excluded_items: existing.excluded_items.clone(),
-                        decisions: existing.decisions.clone(),
-                        changes_summary: existing.changes_summary.clone(),
+                        verified_results: None,
+                        excluded_items: None,
+                        decisions: None,
+                        changes_summary: None,
                         last_real_outcome: Some(
                             req.reason
                                 .unwrap_or_else(|| "Switched back to direct execution".into()),
                         ),
                         result_unknown: Some(false),
-                        open_questions: existing.open_questions.clone(),
-                        user_conventions: existing.user_conventions.clone(),
-                        next_steps: existing.next_steps.clone(),
+                        open_questions: None,
+                        user_conventions: None,
+                        next_steps: None,
                         operation_ids: existing.operation_ids.clone(),
                         delivery: Some(existing.delivery.clone()),
                         run_summary: Some("Switched to direct execution".into()),
@@ -1914,6 +1920,7 @@ fn build_delegation_prompt(
         ("commit_push", &task.delivery.commit_push),
         ("deploy", &task.delivery.deploy),
         ("online_verify", &task.delivery.online_verify),
+        ("user_goal", &task.delivery.user_goal),
     ]
     .into_iter()
     .filter(|(_, step)| step.status != DeliveryStepStatus::NotStarted)
@@ -2181,6 +2188,8 @@ mod tests {
         let summary_view = sanitize_task_for_return_scope(&with_diff, RemoteReturnScope::SummaryOnly);
         assert!(!summary_view.workspace_diffs[0].unified_diff.contains("secret_code"));
 
+        assert!(tasks::delete_task(&paths, &db, &t1.id, now + 3).is_err());
+        let late = mgr.poll_active_handles();
         // Switch mid-task from delegate back to direct preserves task_id
         let switched = mgr
             .switch_task_executor(
@@ -2200,6 +2209,8 @@ mod tests {
         assert_eq!(switched.id, t1.id);
         assert_eq!(switched.execution_mode, Some(ExecutionModeChoice::Direct));
         assert!(switched.runs.len() >= 2);
+        assert!(mgr.apply_polled_statuses(Some(&paths), &db, late, now + 6).unwrap().is_empty());
+        assert_eq!(db.require_task(&t1.id).unwrap(), switched);
     }
 
     #[test]
@@ -2340,6 +2351,9 @@ mod tests {
             read_only_phase: true,
             summary_only: false,
         };
+        let mut remote_req = wsl_req.clone();
+        remote_req.executor.remote = true;
+        assert!(ProcessDelegationDriver::build_command(&remote_req).is_err());
         let wsl_cmd = ProcessDelegationDriver::build_command(&wsl_req).unwrap();
         assert_eq!(wsl_cmd.get_program(), "wsl.exe");
         let args: Vec<String> = wsl_cmd

@@ -187,7 +187,7 @@ pub fn apply_remote_executor_verification(
     mut ex: Executor,
     reachable: bool,
     version: Option<String>,
-    help_output: &str,
+    _help_output: &str,
     now_iso: &str,
 ) -> Executor {
     ex.verified_at = Some(now_iso.into());
@@ -201,74 +201,8 @@ pub fn apply_remote_executor_verification(
         return ex;
     }
     ex.online = true;
-    ex.version = version.clone();
-
-    if ex.agent == AgentBrand::Orca || ex.experimental {
-        let evaluated = evaluate_orca_experimental_cli(
-            &ex.device_id,
-            &ex.device_label,
-            ex.env_id.clone(),
-            ex.binary_path.clone().or_else(|| Some("orca".into())),
-            version,
-            help_output,
-            now_iso,
-        );
-        ex.available = evaluated.available;
-        ex.capabilities = evaluated.capabilities;
-        ex.unavailable_reason = evaluated.unavailable_reason;
-        ex.evidence = evaluated.evidence;
-        if !ex.available {
-            ex.enabled = false;
-        }
-        return ex;
-    }
-
-    let lower = help_output.to_ascii_lowercase();
-    let (can_start, enforces_scope) = match ex.agent {
-        AgentBrand::Codex => (
-            version.is_some() && !lower.trim().is_empty(),
-            lower.contains("--cd") || lower.contains("-c") || lower.contains("--sandbox"),
-        ),
-        AgentBrand::ClaudeCode => (
-            version.is_some() && (lower.contains("--print") || lower.contains("-p")),
-            lower.contains("--allowedtools")
-                || lower.contains("--permission-mode")
-                || lower.contains("--add-dir"),
-        ),
-        _ => (
-            version.is_some() && lower.contains("run"),
-            lower.contains("--cwd") || lower.contains("--scope"),
-        ),
-    };
-    let available = can_start && enforces_scope;
-    ex.available = available;
-    ex.capabilities = ExecutorCapabilities {
-        can_start,
-        can_query: can_start,
-        can_cancel: can_start,
-        can_resume: lower.contains("resume"),
-        enforces_scope,
-        returns_diff: can_start,
-        supports_summary_only: can_start,
-    };
-    ex.unavailable_reason = (!available).then_some(if !can_start {
-        ExecutorUnavailableReason::UnsupportedCli
-    } else {
-        ExecutorUnavailableReason::ScopeNotEnforceable
-    });
-    ex.evidence = Some(if available {
-        format!(
-            "Independently verified remote executor on {} ({})",
-            ex.device_label,
-            version.as_deref().unwrap_or("unknown")
-        )
-    } else {
-        "Remote host reachable, but required non-interactive/scope flags were not verified".into()
-    });
-    if !available {
-        ex.enabled = false;
-    }
-    ex
+    ex.version = version;
+    ex.restrict_unverified_remote()
 }
 
 /// 真实系统探测器（仅在非隔离桌面环境检查 Windows/WSL 下的 `codex` 与 `claude` CLI 能力）

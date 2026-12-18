@@ -49,7 +49,7 @@ export type TaskDetail = { task: Task, handoffRevisions: Array<HandoffRevision>,
  */
 export type TaskFileDiff = { id: string, workspaceId: string, filePath: string, unifiedDiff: string, patchState: PatchApplyState, linesAdded: number, linesRemoved: number, verifiedHash?: string, runId?: string, createdAt: string, };
 
-export type TaskInput = { id?: string, expectedRevision?: number, idempotencyKey?: string, title: string, goal?: string, projectId?: string, assetIds: Array<string>, status?: TaskStatus, deviceLabel?: string, envId?: EnvId, verifiedResults: Array<string>, excludedItems: Array<string>, decisions: Array<string>, changesSummary: Array<string>, lastRealOutcome?: string, resultUnknown?: boolean, openQuestions: Array<string>, userConventions: Array<string>, nextSteps: Array<string>, operationIds: Array<string>, delivery?: TaskDeliveryChecks, runSummary?: string, executor?: InvocationSource, channel?: TaskChannel, };
+export type TaskInput = { id?: string, expectedRevision?: number, idempotencyKey?: string, title: string, goal?: string, projectId?: string, assetIds: Array<string>, status?: TaskStatus, deviceLabel?: string, envId?: EnvId, verifiedResults?: Array<string>, excludedItems?: Array<string>, decisions?: Array<string>, changesSummary?: Array<string>, lastRealOutcome?: string, resultUnknown?: boolean, openQuestions?: Array<string>, userConventions?: Array<string>, nextSteps?: Array<string>, operationIds: Array<string>, delivery?: TaskDeliveryChecks, runSummary?: string, executor?: InvocationSource, channel?: TaskChannel, };
 
 export type TaskQuery = { projectId?: string, assetId?: string, includeEnded?: boolean, includeArchived?: boolean, };
 

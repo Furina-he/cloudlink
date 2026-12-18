@@ -190,9 +190,24 @@ pub struct Executor {
 }
 
 impl Executor {
+    // Host reachability and CLI help do not attest to a remote run transport.
+    pub(crate) fn restrict_unverified_remote(mut self) -> Self {
+        if self.remote {
+            self.enabled = false;
+            self.available = false;
+            self.capabilities = ExecutorCapabilities::default();
+            if self.online {
+                self.unavailable_reason = Some(ExecutorUnavailableReason::ExperimentalUnverified);
+                self.evidence = Some("Host reachable; remote run transport unavailable".into());
+            }
+        }
+        self
+    }
+
     /// 是否可实际接收委派任务：必须在线、可用、已启用且至少通过启动/查询/取消/范围核验
     pub fn ready_for_delegation(&self) -> bool {
-        self.online
+        !self.remote
+            && self.online
             && self.available
             && self.enabled
             && self.capabilities.can_start

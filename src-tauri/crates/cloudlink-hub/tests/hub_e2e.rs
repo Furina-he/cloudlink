@@ -1064,11 +1064,11 @@ fn p13c_remote_executors_and_orca_experimental_verification_and_goal_separation(
         "Usage: codex exec --cd <dir> --sandbox read-only resume",
         "2026-12-18T00:01:00Z",
     );
-    assert!(verified_remote.available);
-    assert!(verified_remote.capabilities.can_resume);
-    assert!(verified_remote.capabilities.enforces_scope);
+    assert!(verified_remote.online);
+    assert!(!verified_remote.available);
+    assert!(!verified_remote.ready_for_delegation());
+    assert!(!verified_remote.capabilities.can_start);
 
-    // 2. Orca 实验性调度接口：缺少范围/取消标志时必须保持 ExperimentalUnverified
     let orca_unverified = evaluate_orca_experimental_cli(
         "local",
         "本机",

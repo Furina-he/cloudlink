@@ -178,6 +178,7 @@ fn check_delivery(checks: &TaskDeliveryChecks) -> Result<()> {
     check_delivery_step(&checks.commit_push)?;
     check_delivery_step(&checks.deploy)?;
     check_delivery_step(&checks.online_verify)?;
+    check_delivery_step(&checks.user_goal)?;
     Ok(())
 }
 
@@ -188,6 +189,7 @@ fn delivery_resolved(old: &TaskDeliveryChecks, new: &TaskDeliveryChecks) -> bool
         (&old.commit_push, &new.commit_push),
         (&old.deploy, &new.deploy),
         (&old.online_verify, &new.online_verify),
+        (&old.user_goal, &new.user_goal),
     ]
     .iter()
     .all(|(before, after)| {
@@ -321,6 +323,7 @@ pub fn render_handoff_markdown(
             ("Commit & push", &task.delivery.commit_push),
             ("Deploy", &task.delivery.deploy),
             ("Online verification", &task.delivery.online_verify),
+            ("User goal", &task.delivery.user_goal),
         ] {
             let note = step
                 .summary
@@ -449,6 +452,13 @@ pub fn save_task_with_activity(
     persist_task(paths, db, input, scope_guard, now_secs, ActivityMessageId::TaskSaved)
 }
 
+pub(crate) fn has_active_delegation(task: &Task) -> bool {
+    task.runs.last().is_some_and(|run| {
+        run.channel == TaskChannel::Delegated && run.finished_at.is_none()
+            && !run.status.is_ended() && run.status != TaskStatus::NeedsVerification
+    })
+}
+
 fn persist_task(
     paths: &Paths,
     db: &Db,
@@ -485,6 +495,9 @@ fn persist_task(
         if !task_visible(old, scope_guard, &projects) {
             return Err(AppError::ipc(IpcErrorId::ScopeDenied));
         }
+        if has_active_delegation(old) {
+            return Err(AppError::ipc(IpcErrorId::TaskStale));
+        }
         if let Some(expected) = input.expected_revision
             && old.revision != expected
         {
@@ -503,7 +516,6 @@ fn persist_task(
         .goal
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .or_else(|| existing.as_ref().map(|task| task.goal.as_str()))
         .unwrap_or(title);
     if goal.chars().count() > 2000 || goal.contains('\0') {
@@ -522,13 +534,20 @@ fn persist_task(
         check_delivery(delivery)?;
     }
 
-    let verified_results = clean_list(input.verified_results, 40, 500)?;
-    let excluded_items = clean_list(input.excluded_items, 40, 500)?;
-    let decisions = clean_list(input.decisions, 40, 500)?;
-    let changes_summary = clean_list(input.changes_summary, 40, 500)?;
-    let open_questions = clean_list(input.open_questions, 40, 500)?;
-    let user_conventions = clean_list(input.user_conventions, 40, 500)?;
-    let next_steps = clean_list(input.next_steps, 40, 500)?;
+    // Omitted fields inherit. An explicit empty list clears the previous value.
+    let list = |items: Option<Vec<String>>, previous: fn(&Task) -> &Vec<String>| {
+        match items {
+            Some(items) => clean_list(items, 40, 500),
+            None => Ok(existing.as_ref().map(previous).cloned().unwrap_or_default()),
+        }
+    };
+    let verified_results = list(input.verified_results, |task| &task.verified_results)?;
+    let excluded_items = list(input.excluded_items, |task| &task.excluded_items)?;
+    let decisions = list(input.decisions, |task| &task.decisions)?;
+    let changes_summary = list(input.changes_summary, |task| &task.changes_summary)?;
+    let open_questions = list(input.open_questions, |task| &task.open_questions)?;
+    let user_conventions = list(input.user_conventions, |task| &task.user_conventions)?;
+    let next_steps = list(input.next_steps, |task| &task.next_steps)?;
 
     let old_project = existing.as_ref().and_then(|task| task.project_id.as_deref());
     // Explicit empty selection detaches. A removed project must not strand an earlier task.
@@ -660,17 +679,6 @@ fn persist_task(
         .executor
         .or_else(|| existing.as_ref().and_then(|t| t.current_executor));
 
-    // 保留已有用户约定并与新传入去重合并（用户约定不丢失）
-    let mut merged_conventions = existing
-        .as_ref()
-        .map(|t| t.user_conventions.clone())
-        .unwrap_or_default();
-    for c in user_conventions {
-        if !merged_conventions.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
-            merged_conventions.push(c);
-        }
-    }
-
     let mut merged_ops: Vec<String> = existing.as_ref().map(|t| t.operation_ids.clone()).unwrap_or_default();
     let mut run_ops = Vec::new();
     for op_id in input.operation_ids {
@@ -768,46 +776,18 @@ fn persist_task(
         idempotency_key: existing
             .as_ref()
             .map_or_else(|| key.map(str::to_owned), |task| task.idempotency_key.clone()),
-        verified_results: if verified_results.is_empty() {
-            existing
-                .as_ref()
-                .map(|t| t.verified_results.clone())
-                .unwrap_or_default()
-        } else {
-            verified_results
-        },
-        excluded_items: if excluded_items.is_empty() {
-            existing.as_ref().map(|t| t.excluded_items.clone()).unwrap_or_default()
-        } else {
-            excluded_items
-        },
-        decisions: if decisions.is_empty() {
-            existing.as_ref().map(|t| t.decisions.clone()).unwrap_or_default()
-        } else {
-            decisions
-        },
-        changes_summary: if changes_summary.is_empty() {
-            existing.as_ref().map(|t| t.changes_summary.clone()).unwrap_or_default()
-        } else {
-            changes_summary
-        },
-        last_real_outcome: input
-            .last_real_outcome
+        verified_results,
+        excluded_items,
+        decisions,
+        changes_summary,
+        last_real_outcome: input.last_real_outcome
+            .or_else(|| existing.as_ref().and_then(|t| t.last_real_outcome.clone()))
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| existing.as_ref().and_then(|t| t.last_real_outcome.clone())),
+            .filter(|s| !s.is_empty()),
         result_unknown,
-        open_questions: if open_questions.is_empty() && !verifying {
-            existing.as_ref().map(|t| t.open_questions.clone()).unwrap_or_default()
-        } else {
-            open_questions
-        },
-        user_conventions: merged_conventions,
-        next_steps: if next_steps.is_empty() {
-            existing.as_ref().map(|t| t.next_steps.clone()).unwrap_or_default()
-        } else {
-            next_steps
-        },
+        open_questions,
+        user_conventions,
+        next_steps,
         operation_ids: merged_ops,
         delivery: input
             .delivery
@@ -895,19 +875,15 @@ pub fn update_task_status_with_activity(
         status: Some(req.status),
         device_label: Some(existing.device_label.clone()),
         env_id: existing.env_id.clone(),
-        verified_results: existing.verified_results.clone(),
-        excluded_items: existing.excluded_items.clone(),
-        decisions: existing.decisions.clone(),
-        changes_summary: existing.changes_summary.clone(),
+        verified_results: None,
+        excluded_items: None,
+        decisions: None,
+        changes_summary: None,
         last_real_outcome: req.last_real_outcome.or(existing.last_real_outcome.clone()),
         result_unknown: req.result_unknown,
-        open_questions: if req.result_unknown == Some(false) {
-            Vec::new()
-        } else {
-            existing.open_questions.clone()
-        },
-        user_conventions: existing.user_conventions.clone(),
-        next_steps: req.next_steps.unwrap_or_else(|| existing.next_steps.clone()),
+        open_questions: (req.result_unknown == Some(false)).then(Vec::new),
+        user_conventions: None,
+        next_steps: req.next_steps,
         operation_ids: existing.operation_ids.clone(),
         delivery: req.delivery.or(Some(existing.delivery.clone())),
         run_summary: req.run_summary,
@@ -929,6 +905,9 @@ pub fn update_task_status_with_activity(
 pub fn delete_task(paths: &Paths, db: &Db, id: &str, now_secs: i64) -> Result<()> {
     let tx = db.memory_transaction()?;
     let task = db.require_task(id)?;
+    if has_active_delegation(&task) || task.runs.last().is_some_and(|run| run.channel == TaskChannel::Delegated && run.finished_at.is_none() && task.result_unknown) {
+        return Err(AppError::ipc(IpcErrorId::TaskStale));
+    }
     if let Some(rel) = &task.handoff_path {
         db.queue_memory_file(rel, None)?;
     }

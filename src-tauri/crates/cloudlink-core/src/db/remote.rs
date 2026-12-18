@@ -430,7 +430,7 @@ impl Db {
             .conn
             .prepare("SELECT json FROM executors ORDER BY env_id ASC, agent ASC, id ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|r| from_json(&r?)).collect()
+        rows.map(|r| from_json(&r?).map(Executor::restrict_unverified_remote)).collect()
     }
 
     pub fn get_executor(&self, id: &str) -> Result<Option<Executor>> {
@@ -438,7 +438,7 @@ impl Db {
             .conn
             .query_row("SELECT json FROM executors WHERE id = ?1", [id], |r| r.get(0))
             .optional()?;
-        json.map(|j| from_json(&j)).transpose()
+        json.map(|j| from_json(&j).map(Executor::restrict_unverified_remote)).transpose()
     }
 
     pub fn upsert_executor(&self, executor: &Executor) -> Result<()> {
