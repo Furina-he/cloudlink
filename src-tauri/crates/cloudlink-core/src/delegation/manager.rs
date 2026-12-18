@@ -147,7 +147,7 @@ impl ProcessDelegationDriver {
             ]);
             match req.executor.agent {
                 AgentBrand::Codex => {
-                    wsl.arg("exec");
+                    wsl.args(["exec", "--json"]);
                     if req.read_only_phase {
                         wsl.args(["--sandbox", "read-only"]);
                     }
@@ -178,7 +178,7 @@ impl ProcessDelegationDriver {
             let mut win = Command::new(bin);
             match req.executor.agent {
                 AgentBrand::Codex => {
-                    win.arg("exec");
+                    win.args(["exec", "--json"]);
                     if req.read_only_phase {
                         win.args(["--sandbox", "read-only"]);
                     }
@@ -416,25 +416,25 @@ impl DelegatedRunHandle for ProcessRunHandle {
                 drop(child_guard);
                 self.join_readers();
                 let (stdout, stderr) = self.captured_outputs();
-                let summary = parse_process_summary(
-                    self.agent,
-                    &stdout,
-                    &stderr,
-                    status.code(),
-                    status.success(),
-                );
+                let (summary, tests_passed) = if self.agent == AgentBrand::Codex {
+                    let (message, passed) = codex_results(&stdout);
+                    // Raw JSONL includes command output and must never become the task summary.
+                    let summary = message.unwrap_or_else(|| format!("Codex exited with status {status}"));
+                    (summary, passed)
+                } else {
+                    (parse_process_summary(self.agent, &stdout, &stderr, status.code(), status.success()), None)
+                };
                 let diffs = self.collect_diffs();
-                // 进程退出码绝不冒充已验证的测试结果：tests_passed 保持 None，直到有真实测试证据
                 let resolved = if status.success() {
                     DelegatedRunStatus::Succeeded {
                         summary,
-                        tests_passed: None,
+                        tests_passed,
                         diffs,
                     }
                 } else {
                     DelegatedRunStatus::Failed {
                         summary,
-                        tests_passed: None,
+                        tests_passed,
                         diffs,
                     }
                 };
@@ -535,6 +535,47 @@ fn stop_and_verify_wsl_pid(distro: &str, pid: u32) -> bool {
         cmd.creation_flags(0x0800_0000);
     }
     cmd.status().is_ok_and(|s| s.success())
+}
+
+// Only completed CLI tool events attest to a test/build process exit. Never infer
+// success from the Agent's prose, a compound shell command, or a truncated stream.
+fn codex_results(stdout: &[u8]) -> (Option<String>, Option<bool>) {
+    let mut message = None;
+    let mut passed = None;
+    for line in stdout.split(|c| *c == b'\n') {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else { continue; };
+        if event["type"] != "item.completed" { continue; }
+        let item = &event["item"];
+        if item["type"] == "agent_message" {
+            if let Some(text) = item["text"].as_str() {
+                message = Some(crate::remote::sanitize_public_text(text, 600));
+            }
+            continue;
+        }
+        if item["type"] != "command_execution" { continue; }
+        let (Some(command), Some(code)) = (item["command"].as_str(), item["exit_code"].as_i64()) else { continue; };
+        if !matches!(item["status"].as_str(), Some("completed" | "failed")) { continue; }
+        let command = command.trim();
+        let command = command.split_once(" -lc ").filter(|(shell, _)| {
+            matches!(*shell, "bash" | "/bin/bash" | "sh" | "/bin/sh" | "zsh" | "/bin/zsh")
+        }).map_or(command, |(_, cmd)| cmd.trim_matches(['\'', '"']));
+        let command = command.split_once(" -Command ").filter(|(shell, _)| {
+            let name = shell.trim_matches('"').rsplit(['/', '\\']).next().unwrap_or_default();
+            matches!(name.to_ascii_lowercase().as_str(), "pwsh.exe" | "powershell.exe" | "pwsh" | "powershell")
+        }).map_or(command, |(_, cmd)| cmd.trim_matches(['\'', '"']));
+        if !command.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_./:".contains(&b)) { continue; }
+        let words: Vec<_> = command.split_whitespace().collect();
+        if matches!(words.as_slice(),
+            ["cargo" | "go", "test" | "build", ..] | ["pnpm" | "yarn", "test" | "build", ..]
+            | ["npm", "test", ..] | ["npm" | "pnpm" | "yarn", "run", "test" | "build", ..]
+            | ["pytest", ..] | ["python" | "python3", "-m", "pytest", ..])
+            && !words.iter().any(|word| matches!(*word, "--help" | "-h" | "--version" | "--dry-run" | "--no-run" | "--list" | "--collect-only" | "--collectonly" | "--if-present"))
+        {
+            passed = Some(passed.unwrap_or(true) && code == 0 && item["status"] == "completed");
+        }
+    }
+    if stdout.len() >= MAX_CAPTURE_BYTES && passed == Some(true) { passed = None; }
+    (message, passed)
 }
 
 fn parse_process_summary(
@@ -1137,27 +1178,15 @@ impl DelegationManager {
         task_id: &str,
         now_secs: i64,
     ) -> Result<Task> {
-        let mut task = db.require_task(task_id)?;
+        let task = db.require_task(task_id)?;
         if task.status == TaskStatus::WaitingDevice {
             return self.try_resume_waiting_task(paths, db, task, now_secs);
         }
         let active_entry = self.active.lock().unwrap().get(task_id).cloned();
         if let Some((run_id, handle)) = active_entry {
             let status = handle.poll_status();
-            let now_iso = crate::time::format_rfc3339(now_secs);
-            let before = task.clone();
-            apply_run_status(&mut task, &run_id, status.clone(), &now_iso);
-            if !matches!(status, DelegatedRunStatus::Running) {
-                let mut guard = self.active.lock().unwrap();
-                if guard.get(task_id).is_some_and(|(id, _)| id == &run_id) {
-                    guard.remove(task_id);
-                }
-            }
-            if task != before {
-                task.revision += 1;
-                task.updated_at = now_iso;
-                tasks::persist_task_snapshot(paths, db, &mut task, now_secs)?;
-            }
+            self.apply_polled_statuses(paths, db, vec![(task_id.to_owned(), run_id, status)], now_secs)?;
+            return db.require_task(task_id);
         }
         Ok(task)
     }
@@ -2218,6 +2247,20 @@ mod tests {
     }
 
     #[test]
+    fn codex_test_evidence_requires_a_completed_test_command() {
+        let events = br#"{"type":"item.completed","item":{"type":"command_execution","command":"/bin/bash -lc 'cargo test'","exit_code":101,"status":"failed"}}
+{"type":"item.completed","item":{"type":"command_execution","command":"pnpm build","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}"#;
+        let (message, passed) = codex_results(events);
+        assert_eq!(passed, Some(false));
+        assert_eq!(message.as_deref(), Some("Finished"));
+        let ambiguous = br#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo test || true","exit_code":0,"status":"completed"}}"#;
+        assert_eq!(codex_results(ambiguous).1, None);
+        let passed = br#"{"type":"item.completed","item":{"type":"command_execution","command":"pnpm test","exit_code":0,"status":"completed"}}"#;
+        assert_eq!(codex_results(passed).1, Some(true));
+    }
+
+    #[test]
     fn agent_exit_zero_with_failed_tests_marks_test_build_failed() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::isolated_in(dir.path());
@@ -2367,6 +2410,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-d", "Ubuntu"]));
         assert!(args.windows(2).any(|w| w == ["--cd", "/home/dev/site"]));
         assert!(args.contains(&"/usr/local/bin/codex".to_string()));
+        assert!(args.windows(2).any(|w| w == ["exec", "--json"]));
         assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
 
         // 2. 在临时 git 仓库里用真实受控命令验证 stdout 捕获、真实 Diff 采集、且非零退出不冒充测试失败

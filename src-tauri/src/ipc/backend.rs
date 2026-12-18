@@ -330,6 +330,12 @@ impl Backend {
     }
 
     pub(super) fn emit<T: Serialize>(&self, event: &str, payload: &T) {
+        if matches!(
+            event,
+            "memory://changed" | "tasks://changed" | "projects://changed" | "executors://changed"
+        ) {
+            self.request_hub_sync();
+        }
         if let Ok(value) = serde_json::to_value(payload) {
             self.events.emit(event, value);
         }

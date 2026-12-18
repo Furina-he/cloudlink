@@ -266,22 +266,24 @@ pub struct DesktopHubConnectionConfig {
 
 pub struct DesktopHubLinkHandle {
     pub status: Arc<Mutex<DesktopHubClientStatus>>,
-    command_tx: mpsc::UnboundedSender<HubLinkCommand>,
+    sync_tx: mpsc::Sender<()>,
+    revocation_tx: mpsc::UnboundedSender<HubRevocationPayload>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
-enum HubLinkCommand {
-    SyncNow,
-    PushRevocation(HubRevocationPayload),
+struct LinkRequests {
+    sync: mpsc::Receiver<()>,
+    revocations: mpsc::UnboundedReceiver<HubRevocationPayload>,
 }
 
 impl DesktopHubLinkHandle {
     pub fn trigger_sync(&self) {
-        let _ = self.command_tx.send(HubLinkCommand::SyncNow);
+        // Every snapshot reads current SQLite state, so one queued wakeup covers all edits.
+        let _ = self.sync_tx.try_send(());
     }
 
     pub fn push_revocation(&self, payload: HubRevocationPayload) {
-        let _ = self.command_tx.send(HubLinkCommand::PushRevocation(payload));
+        let _ = self.revocation_tx.send(payload);
     }
 
     pub fn snapshot(&self) -> DesktopHubClientStatus {
@@ -316,7 +318,9 @@ pub fn spawn_desktop_hub_link(
         connection_state: HubConnectionState::Connecting,
         ..Default::default()
     }));
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<HubLinkCommand>();
+    let (sync_tx, sync) = mpsc::channel(1);
+    let (revocation_tx, revocations) = mpsc::unbounded_channel();
+    let mut requests = LinkRequests { sync, revocations };
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
     let st = Arc::clone(&status);
@@ -339,7 +343,7 @@ pub fn spawn_desktop_hub_link(
             }
             on_change();
 
-            let res = run_single_ws_connection(&cfg, &db, &mcp_ctx, &st, &mut cmd_rx, &mut stop_rx, &on_change).await;
+            let res = run_single_ws_connection(&cfg, &db, &mcp_ctx, &st, &mut requests, &mut stop_rx, &on_change).await;
             match res {
                 Ok(true) => {
                     // 收到主动停止信号
@@ -377,7 +381,8 @@ pub fn spawn_desktop_hub_link(
 
     DesktopHubLinkHandle {
         status,
-        command_tx: cmd_tx,
+        sync_tx,
+        revocation_tx,
         shutdown: Some(stop_tx),
     }
 }
@@ -412,7 +417,7 @@ async fn run_single_ws_connection(
     db: &Arc<Mutex<Db>>,
     mcp_ctx: &Arc<McpToolContext>,
     status: &Arc<Mutex<DesktopHubClientStatus>>,
-    cmd_rx: &mut mpsc::UnboundedReceiver<HubLinkCommand>,
+    requests: &mut LinkRequests,
     stop_rx: &mut oneshot::Receiver<()>,
     on_change: &Arc<dyn Fn() + Send + Sync>,
 ) -> std::result::Result<bool, String> {
@@ -490,13 +495,13 @@ async fn run_single_ws_connection(
     on_change();
 
     // 连上后立即推送一份权威同步包（含待确认撤销）
-    push_sync_over_ws(&mut sink, db).await?;
+    let _ = requests.sync.try_recv();
+    let mut pending = Some(push_sync_over_ws(&mut sink, db).await?);
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HubWsFrame>();
     let mut replies = std::collections::HashMap::<String, std::sync::mpsc::Sender<(String, String)>>::new();
-    let mut awaiting_ack = true;
 
     loop {
         tokio::select! {
@@ -511,33 +516,27 @@ async fn run_single_ws_connection(
                 send_ws_frame(&mut sink, &frame).await?;
             }
             _ = heartbeat.tick() => {
-                if awaiting_ack { return Err("sync-ack-timeout".into()); }
-                push_sync_over_ws(&mut sink, db).await?;
-                awaiting_ack = true;
-                if send_ws_frame(&mut sink, &HubWsFrame::Ping { ts: crate::time::now_secs() }).await.is_err() {
-                    return Ok(false);
+                if let Some((_, sent)) = &pending {
+                    if sent.elapsed() >= Duration::from_secs(20) {
+                        return Err("sync-ack-timeout".into());
+                    }
+                } else {
+                    pending = Some(push_sync_over_ws(&mut sink, db).await?);
                 }
+                send_ws_frame(&mut sink, &HubWsFrame::Ping { ts: crate::time::now_secs() }).await?;
             }
-            Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    HubLinkCommand::SyncNow => {
-                        if let Ok(mut g) = status.lock() {
-                            g.sync_state = HubSyncState::Syncing;
-                        }
-                        if push_sync_over_ws(&mut sink, db).await.is_err() {
-                            return Ok(false);
-                        }
-                    }
-                    HubLinkCommand::PushRevocation(payload) => {
-                        let frame = HubWsFrame::RevocationPush {
-                            delivery_id: crate::new_id("hrev"),
-                            payload,
-                        };
-                        if send_ws_frame(&mut sink, &frame).await.is_err() {
-                            return Ok(false);
-                        }
-                    }
+            Some(()) = requests.sync.recv(), if pending.is_none() => {
+                if let Ok(mut g) = status.lock() {
+                    g.sync_state = HubSyncState::Syncing;
                 }
+                pending = Some(push_sync_over_ws(&mut sink, db).await?);
+            }
+            Some(payload) = requests.revocations.recv() => {
+                let frame = HubWsFrame::RevocationPush {
+                    delivery_id: crate::new_id("hrev"),
+                    payload,
+                };
+                send_ws_frame(&mut sink, &frame).await?;
             }
             next = stream.next() => {
                 let Some(Ok(msg)) = next else {
@@ -569,6 +568,9 @@ async fn run_single_ws_connection(
                                 ..
                             } => {
                                 let now_iso = crate::time::now_rfc3339();
+                                if pending.as_ref().is_none_or(|(id, _)| id != &delivery_id) {
+                                    continue;
+                                }
                                 let local_conflicts = {
                                     let guard = db.lock().map_err(|_| "db-lock".to_string())?;
                                     let found = apply_hub_delta_on_desktop(&guard, &delta, &format!("delta_{delivery_id}"), &now_iso)
@@ -576,12 +578,15 @@ async fn run_single_ws_connection(
                                     for rev_id in &acked_revocation_ids {
                                         guard.ack_pending_revocation(rev_id, &now_iso).map_err(|_| "sync-ack-failed".to_string())?;
                                     }
+                                    crate::memory::retry_pending_sync(&mcp_ctx.paths, &guard, crate::time::now_secs());
                                     found
                                 };
-                                awaiting_ack = false;
+                                pending = None;
                                 if let Ok(mut g) = status.lock() {
                                     g.last_synced_at = Some(now_iso);
-                                    g.sync_state = if !conflicts.is_empty() || !local_conflicts.is_empty() {
+                                    g.sync_state = if !requests.sync.is_empty() {
+                                        HubSyncState::PendingSync
+                                    } else if !conflicts.is_empty() || !local_conflicts.is_empty() {
                                         HubSyncState::Conflict
                                     } else {
                                         HubSyncState::Synced
@@ -657,7 +662,7 @@ where
 async fn push_sync_over_ws<S>(
     sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, WsMessage>,
     db: &Arc<Mutex<Db>>,
-) -> std::result::Result<(), String>
+) -> std::result::Result<(String, std::time::Instant), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -666,11 +671,13 @@ where
         let guard = db.lock().map_err(|_| "db-lock".to_string())?;
         build_desktop_sync_bundle(&guard, &now_iso).map_err(|e| e.to_string())?
     };
+    let delivery_id = crate::new_id("hsync");
     let frame = HubWsFrame::SyncPush {
-        delivery_id: crate::new_id("hsync"),
+        delivery_id: delivery_id.clone(),
         bundle,
     };
-    send_ws_frame(sink, &frame).await
+    send_ws_frame(sink, &frame).await?;
+    Ok((delivery_id, std::time::Instant::now()))
 }
 
 fn reconcile_local_tasks(

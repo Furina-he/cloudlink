@@ -562,6 +562,17 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     }
     assert_eq!(hub.bridge.online_device_id().as_deref(), Some("dev_desk"));
     assert_eq!(link.snapshot().connection_state, HubConnectionState::Connected);
+    let first_seq = desk_db.lock().unwrap().get_hub_config().unwrap().last_sync_seq;
+    for _ in 0..12 {
+        link.trigger_sync();
+    }
+    for _ in 0..60 {
+        if desk_db.lock().unwrap().get_hub_config().unwrap().last_sync_seq > first_seq {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(desk_db.lock().unwrap().get_hub_config().unwrap().last_sync_seq > first_seq);
 
     // 5. 电脑在线时：通过 Hub `/mcp` 透传读取桌面工作区 `ws_list_files` 成功！
     let (st, ws_online) = mcp_call(
@@ -738,6 +749,15 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
         assert!(resolved.resolved);
         let all_mem = ddb.list_memory_entries().unwrap();
         assert!(all_mem.len() >= 2, "KeepBoth must retain both concurrent memory versions");
+        assert_eq!(all_mem.iter().filter(|m| m.id.starts_with("mem_1_remote_r")).count(), 1);
+        assert!(ddb.delete_memory_entry("mem_1").unwrap());
+        apply_hub_delta_on_desktop(&ddb, &out1.delta, "late_memory", "2026-12-18T00:16:00Z").unwrap();
+        assert!(ddb.get_memory_entry("mem_1").unwrap().is_none());
+    }
+    let deleted = build_desktop_sync_bundle(&desk_db.lock().unwrap(), "2026-12-18T00:17:00Z").unwrap();
+    for (delivery, snapshot) in [("del_mem", &deleted), ("del_mem_retry", &deleted), ("old_mem", &bundle)] {
+        let ack = sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", delivery, snapshot).await.unwrap();
+        assert!(!ack.delta.memory_entries.iter().any(|m| m.id == "mem_1"));
     }
 
     // 额外验证独立推送撤销接口 + 受保护凭据推送不入 SQLite

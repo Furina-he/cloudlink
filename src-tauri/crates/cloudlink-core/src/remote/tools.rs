@@ -336,6 +336,22 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
                 "projectId": {"type": "string"},
                 "assetIds": {"type": "array", "items": {"type": "string"}},
                 "verifiedResults": {"type": "array", "items": {"type": "string"}},
+                "expectedRevision": {"type": "integer", "minimum": 1},
+                "excludedItems": {"type": "array", "items": {"type": "string"}},
+                "decisions": {"type": "array", "items": {"type": "string"}},
+                "changesSummary": {"type": "array", "items": {"type": "string"}},
+                "userConventions": {"type": "array", "items": {"type": "string"}},
+                "lastRealOutcome": {"type": "string"},
+                "resultUnknown": {"type": "boolean"},
+                "userGoal": {
+                    "type": "object",
+                    "properties": {
+                        "status": {"enum": ["not-started", "in-progress", "passed", "failed", "unknown", "skipped"]},
+                        "summary": {"type": "string"},
+                        "evidence": {"type": "string"}
+                    },
+                    "required": ["status"]
+                },
                 "openQuestions": {"type": "array", "items": {"type": "string"}},
                 "nextSteps": {"type": "array", "items": {"type": "string"}}
             },
@@ -1149,9 +1165,29 @@ pub fn dispatch_tool_call(
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
             };
+            let task_id = args.get("taskId").and_then(Value::as_str);
+            let mut expected_revision = args.get("expectedRevision").and_then(Value::as_u64);
+            let mut delivery = None;
+            if let Some(goal) = args.get("userGoal") {
+                let Ok(step) = serde_json::from_value(goal.clone()) else {
+                    return err_result("handoff_error", "Invalid userGoal", None);
+                };
+                let mut checks = match task_id {
+                    Some(id) => {
+                        let Ok(existing) = db_guard.require_task(id) else {
+                            return err_result("handoff_error", "Task unavailable", None);
+                        };
+                        expected_revision.get_or_insert(existing.revision);
+                        existing.delivery
+                    }
+                    None => Default::default(),
+                };
+                checks.user_goal = step;
+                delivery = Some(checks);
+            }
             let input = TaskInput {
-                id: args.get("taskId").and_then(Value::as_str).map(String::from),
-                expected_revision: args.get("expectedRevision").and_then(Value::as_u64),
+                id: task_id.map(String::from),
+                expected_revision,
                 idempotency_key: args.get("idempotencyKey").and_then(Value::as_str).map(String::from),
                 title: args.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
                 goal: args.get("goal").and_then(Value::as_str).map(String::from),
@@ -1170,7 +1206,7 @@ pub fn dispatch_tool_call(
                 user_conventions: str_vec("userConventions"),
                 next_steps: str_vec("nextSteps"),
                 operation_ids: Vec::new(),
-                delivery: None,
+                delivery,
                 run_summary: Some(format!("Handoff updated by {}", client.name)),
                 executor: Some(client_caller(&client)),
                 channel: Some(TaskChannel::RemoteMcp),

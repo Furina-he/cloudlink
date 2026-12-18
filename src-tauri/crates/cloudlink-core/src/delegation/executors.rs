@@ -264,7 +264,7 @@ impl SystemExecutorProbe {
             .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
             .filter(|s| !s.is_empty());
         let help = Self::run_capture(&bin_str, &["exec", "--help"]).unwrap_or_default();
-        let can_start = version.is_some() && !help.is_empty();
+        let can_start = version.is_some() && help.contains("--json");
         let can_resume = help.contains("resume")
             || Self::run_capture(&bin_str, &["--help"]).is_some_and(|h| h.contains("resume"));
         let enforces_scope = help.contains("--cd") || help.contains("-C") || help.contains("--sandbox");
@@ -446,7 +446,7 @@ impl SystemExecutorProbe {
             .map(|(_, rest)| rest)
             .unwrap_or(&output);
         let can_start = match agent {
-            AgentBrand::Codex => bin_path.is_some() && version.is_some() && !help.trim().is_empty(),
+            AgentBrand::Codex => bin_path.is_some() && version.is_some() && help.contains("--json"),
             _ => bin_path.is_some() && version.is_some() && (help.contains("--print") || help.contains("-p")),
         };
         let enforces_scope = match agent {

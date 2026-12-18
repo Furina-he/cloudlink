@@ -214,22 +214,45 @@ impl Backend {
         status
     }
 
+    pub(super) fn request_hub_sync(&self) {
+        if let Ok(guard) = self.hub.link.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.trigger_sync();
+        }
+    }
+
     pub(super) fn restore_hub_link(self: &Arc<Self>) -> Result<()> {
-        let _edit = self.edit()?;
         let cfg = {
             let db = self.database()?;
-            if db.reset_pending()? {
+            if self.paths.isolated
+                || db.reset_pending()?
+                || db.get_remote_config()?.running_mode != RemoteRunningMode::SelfHostedHub
+            {
                 return Ok(());
             }
             db.get_hub_config()?
         };
-        if !cfg.enabled || self.paths.isolated {
+        if !cfg.enabled {
             return Ok(());
         }
-        if let (Some(url), Some(id), Some(secret)) = (cfg.hub_url, cfg.hub_id, self.read_hub_pairing_secret()?) {
-            self.start_hub_ws_link(validate_hub_url(&url)?, id, secret)?;
+        let (Some(url), Some(id), Some(secret)) = (cfg.hub_url, cfg.hub_id, self.read_hub_pairing_secret()?) else {
+            return Ok(());
+        };
+        let _edit = self.edit()?;
+        {
+            let db = self.database()?;
+            let current = db.get_hub_config()?;
+            if db.reset_pending()?
+                || !current.enabled
+                || current.revision != cfg.revision
+                || current.hub_id.as_ref() != Some(&id)
+                || db.get_remote_config()?.running_mode != RemoteRunningMode::SelfHostedHub
+            {
+                return Ok(());
+            }
         }
-        Ok(())
+        self.start_hub_ws_link(validate_hub_url(&url)?, id, secret)
     }
 
     fn start_hub_ws_link(self: &Arc<Self>, hub_url: String, hub_id: String, pairing_secret: String) -> Result<()> {
@@ -615,6 +638,7 @@ impl Backend {
             }
             let delta_delivery = crate::new_id("hdelta");
             let _ = apply_hub_delta_on_desktop(&db, &outcome.delta, &delta_delivery, &synced_at)?;
+            cloudlink_core::memory::retry_pending_sync(&self.paths, &db, crate::time::now_secs());
             for mut srv in db.list_offline_servers()? {
                 if srv.sync_state == HubSyncState::PendingSync {
                     srv.sync_state = HubSyncState::Synced;

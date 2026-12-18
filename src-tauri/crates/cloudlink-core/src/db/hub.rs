@@ -127,22 +127,28 @@ impl Db {
         Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM hub_deletions WHERE kind=?1 AND id=?2)", params![kind, id], |row| row.get(0))?)
     }
 
-    pub(crate) fn apply_hub_deletion(&self, deletion: &HubDeletion) -> Result<()> {
+    pub(crate) fn apply_hub_deletion(&self, deletion: &HubDeletion, desktop: bool) -> Result<()> {
         let id = &deletion.id;
+        if self.hub_deleted(&deletion.kind, id)? {
+            return Ok(());
+        }
         match deletion.kind.as_str() {
             "memory" => { self.delete_memory_entry(id)?; }
             "task" => {
                 if let Some(task) = self.get_task(id)? {
-                    if crate::memory::tasks::has_active_delegation(&task) {
+                    if desktop && crate::memory::tasks::has_active_delegation(&task) {
                         return Ok(());
                     }
-                    if let Some(path) = task.handoff_path {
+                    if desktop && let Some(path) = task.handoff_path {
                         self.queue_memory_file(&path, None)?;
                     }
                     self.delete_task(id)?;
                 }
             }
             _ => return Ok(()),
+        }
+        if desktop {
+            self.set_memory_sync_pending(true)?;
         }
         self.conn.execute("INSERT INTO hub_deletions VALUES (?1, ?2, ?3)
             ON CONFLICT(kind,id) DO UPDATE SET revision=max(revision,excluded.revision)",

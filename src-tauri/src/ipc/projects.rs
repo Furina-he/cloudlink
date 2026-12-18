@@ -194,6 +194,7 @@ impl Backend {
         };
 
         self.database()?.upsert_project(&project)?;
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Project,
             ActivityMessageId::ProjectSaved,
@@ -257,6 +258,7 @@ impl Backend {
             project.updated_at = now;
         }
         self.database()?.upsert_project(&project)?;
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Project,
             ActivityMessageId::ProjectVerified,
@@ -280,6 +282,7 @@ impl Backend {
         let _edit = self.edit()?;
         let project = self.database()?.require_project(id)?;
         self.database()?.delete_project(id)?;
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Project,
             ActivityMessageId::ProjectDeleted,

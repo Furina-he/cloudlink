@@ -328,10 +328,10 @@ pub fn apply_sync_bundle_on_hub(
     // 3. 记忆与任务：增量合并 + 并发编辑冲突保留双方版本
     let mut conflicts = Vec::new();
     for deletion in &bundle.deletions {
-        db.apply_hub_deletion(deletion)?;
+        db.apply_hub_deletion(deletion, false)?;
     }
     for entry in &bundle.memory_entries {
-        if let Some(conflict) = merge_memory_entry(db, entry, now_iso)? {
+        if let Some(conflict) = merge_memory_entry(db, entry, now_iso, false)? {
             conflicts.push(conflict);
         }
     }
@@ -419,23 +419,42 @@ pub fn apply_hub_delta_on_desktop(
     }
     let mut conflicts = Vec::new();
     for deletion in &delta.deletions {
-        db.apply_hub_deletion(deletion)?;
+        db.apply_hub_deletion(deletion, true)?;
     }
     for entry in &delta.memory_entries {
-        if let Some(conflict) = merge_memory_entry(db, entry, now_iso)? {
+        if let Some(conflict) = merge_memory_entry(db, entry, now_iso, true)? {
             conflicts.push(conflict);
         }
     }
     for rev in &delta.memory_revisions {
         if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
     }
+    let mut updated_tasks = BTreeSet::new();
     for task in &delta.tasks {
+        let before = db.get_task(&task.id)?;
         if let Some(conflict) = merge_task(db, task, now_iso)? {
             conflicts.push(conflict);
+        } else if before.as_ref().is_none_or(|old| old.revision < task.revision)
+            && !db.hub_deleted("task", &task.id)?
+        {
+            updated_tasks.insert(task.id.as_str());
+            db.set_memory_sync_pending(true)?;
         }
     }
     for handoff in &delta.handoffs {
-        if !db.hub_deleted("task", &handoff.task_id)? { db.insert_handoff_revision_ignore(handoff)?; }
+        if db.hub_deleted("task", &handoff.task_id)? {
+            continue;
+        }
+        db.insert_handoff_revision_ignore(handoff)?;
+        if updated_tasks.contains(handoff.task_id.as_str()) {
+            let task = db.require_task(&handoff.task_id)?;
+            if !task.handoff_archived && handoff.revision == task.latest_handoff_revision
+                && let Some(path) = task.handoff_path
+            {
+                db.queue_memory_file(&path, Some(&handoff.markdown))?;
+                db.queue_memory_file(&handoff.snapshot_path, Some(&handoff.markdown))?;
+            }
+        }
     }
     for op in &delta.operations {
         let _ = db.add_operation(op);
@@ -450,21 +469,24 @@ pub fn apply_hub_delta_on_desktop(
 
 /// 合并单条记忆：同 ID 同修订且内容一致跳过；一方严格领先且内容演进则快进；
 /// 若两端均修改产生分歧（同 revision 内容不同，或内容分叉），保留双方版本并生成 `HubSyncConflict`！
-fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str) -> Result<Option<HubSyncConflict>> {
+fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str, desktop: bool) -> Result<Option<HubSyncConflict>> {
     if db.hub_deleted("memory", &incoming.id)? { return Ok(None); }
     let Some(mut local) = db.get_memory_entry(&incoming.id)? else {
         db.upsert_memory_entry_synced(incoming)?;
+        if desktop { db.set_memory_sync_pending(true)?; }
         return Ok(None);
     };
     if local.title == incoming.title && local.content == incoming.content {
         if incoming.revision > local.revision {
             db.upsert_memory_entry_synced(incoming)?;
+            if desktop { db.set_memory_sync_pending(true)?; }
         }
         return Ok(None);
     }
     // 严格顺序演进且旧版本未在本地被额外改写
     if incoming.revision > local.revision && local.updated_at <= incoming.updated_at {
         db.upsert_memory_entry_synced(incoming)?;
+        if desktop { db.set_memory_sync_pending(true)?; }
         return Ok(None);
     }
     if local.revision > incoming.revision && incoming.updated_at <= local.updated_at {
@@ -473,6 +495,28 @@ fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str) -> Result<
 
     // 检测到并发编辑分歧：保留本地主条目并把远端版本以冲突副本保存，绝不静默丢弃任一端修改
     let conflict_id = format!("hcf_mem_{}_{}_{}", local.id, local.revision, incoming.revision);
+    let conflict = HubSyncConflict {
+        id: conflict_id,
+        entity_kind: HubSyncEntityKind::Memory,
+        entity_id: local.id.clone(),
+        title: local.title.clone(),
+        local_revision: local.revision,
+        remote_revision: incoming.revision,
+        local_summary: truncate_summary(&local.content, 160),
+        remote_summary: truncate_summary(&incoming.content, 160),
+        local_updated_at: local.updated_at.clone(),
+        remote_updated_at: incoming.updated_at.clone(),
+        detected_at: now_iso.to_string(),
+        resolved: false,
+    };
+    // The Hub returns its original in the delta. Only the desktop owns the
+    // conflict copy, otherwise each round can fork the previous copy again.
+    if !desktop {
+        return Ok(Some(conflict));
+    }
+    if let Some(existing) = db.get_hub_conflict(&conflict.id)? {
+        return Ok((!existing.resolved).then_some(existing));
+    }
     let copy_id = format!("{}_remote_r{}", incoming.id, incoming.revision);
     let mut remote_copy = incoming.clone();
     remote_copy.id = copy_id.clone();
@@ -490,25 +534,12 @@ fn merge_memory_entry(db: &Db, incoming: &MemoryEntry, now_iso: &str) -> Result<
     }
     db.upsert_memory_entry_synced(&local)?;
 
-    let conflict = HubSyncConflict {
-        id: conflict_id,
-        entity_kind: HubSyncEntityKind::Memory,
-        entity_id: local.id.clone(),
-        title: local.title.clone(),
-        local_revision: local.revision,
-        remote_revision: incoming.revision,
-        local_summary: truncate_summary(&local.content, 160),
-        remote_summary: truncate_summary(&incoming.content, 160),
-        local_updated_at: local.updated_at.clone(),
-        remote_updated_at: incoming.updated_at.clone(),
-        detected_at: now_iso.to_string(),
-        resolved: false,
-    };
+    db.set_memory_sync_pending(true)?;
     db.upsert_hub_conflict(&conflict)?;
     Ok(Some(conflict))
 }
 
-/// 合并单个任务：按执行 ID（`TaskRun.id`）并集去重，冲突时保留双方上下文并标记 `NeedsVerification`
+/// Fast-forward complete task snapshots and preserve both versions on divergence.
 fn merge_task(db: &Db, incoming: &Task, now_iso: &str) -> Result<Option<HubSyncConflict>> {
     if db.hub_deleted("task", &incoming.id)? { return Ok(None); }
     let Some(local) = db.get_task(&incoming.id)? else {
