@@ -817,25 +817,42 @@ impl Backend {
     }
 
     pub fn update_docker_events_config(&self, req: UpdateDockerEventsConfigRequest) -> Result<ServerMonitorStatus> {
-        let server = self.require_server(&req.asset_id)?;
-        if req.enabled {
-            let source = req.source.as_deref().unwrap_or("journald");
-            if !is_allowed_docker_events_source(source) {
-                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
-            }
+        let source = req.source.as_deref().unwrap_or("journald");
+        if req.enabled && (!is_allowed_docker_events_source(source) || source != "journald") {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
         }
-        let db = self.database()?;
-        let mut status = db
-            .get_server_monitor(&server.id)?
-            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        let _guard = self.monitor.acquire(&req.asset_id)?;
+        let server = self.require_verified_server(&req.asset_id)?;
+        let mut status = self.get_server_monitor(&server.id)?;
+        let script = crate::monitor::lifecycle::build_docker_events_script(status.service_scope, req.enabled)
+            .map_err(|_| AppError::ipc(IpcErrorId::MonitorFailed))?;
+        let target = self.remote_target_for_server(&server)?;
+        let output = crate::monitor::lifecycle::run_pinned_script(
+            self.monitor_transport()?.as_ref(),
+            &target,
+            &status,
+            &script,
+            std::time::Duration::from_secs(25),
+        )
+        .map_err(|_| AppError::ipc(IpcErrorId::MonitorFailed))?;
+        if output.exit_code != 0
+            || String::from_utf8_lossy(&output.stdout).trim()
+                != format!("CLOUDLINK_DOCKER_EVENTS={}", u8::from(req.enabled))
+        {
+            return Err(AppError::ipc(IpcErrorId::MonitorFailed));
+        }
         status.docker_events_enabled = req.enabled;
-        status.docker_events_source = if req.enabled {
-            Some(req.source.unwrap_or_else(|| "journald".into()))
-        } else {
-            None
-        };
+        status.docker_events_source = req.enabled.then(|| source.to_owned());
+        if let Some(caps) = &mut status.capabilities {
+            use crate::model::monitor::ProbeCapabilityAvailability;
+            caps.docker_events = if req.enabled {
+                ProbeCapabilityAvailability::Available
+            } else {
+                ProbeCapabilityAvailability::Unavailable
+            };
+        }
         status.updated_at = crate::time::now_rfc3339();
-        db.put_server_monitor(&status)?;
+        self.database()?.put_server_monitor(&status)?;
         self.emit_monitor_changed(&status);
         Ok(status)
     }

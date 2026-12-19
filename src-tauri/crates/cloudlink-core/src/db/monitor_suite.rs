@@ -266,18 +266,20 @@ impl Db {
     }
 
     pub fn insert_container_lifecycle_events(&self, asset_id: &str, events: &[ContainerLifecycleEvent]) -> Result<usize> {
-        if events.is_empty() {
-            return Ok(0);
-        }
         let tx = self.conn.unchecked_transaction()?;
+        let inserted = self.write_container_lifecycle_events(asset_id, events)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub(super) fn write_container_lifecycle_events(&self, asset_id: &str, events: &[ContainerLifecycleEvent]) -> Result<usize> {
         let mut inserted = 0usize;
         for ev in events {
-            inserted += tx.execute(
+            inserted += self.conn.execute(
                 "INSERT OR IGNORE INTO monitor_service_lifecycle(asset_id, observed_at_ms, event_id, container_id, json) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![asset_id, ev.observed_at_ms, ev.event_id, ev.container_id, to_json(ev)?],
             )?;
         }
-        tx.commit()?;
         Ok(inserted)
     }
 

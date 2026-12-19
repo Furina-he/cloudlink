@@ -78,6 +78,29 @@ jobs:
             --out test-probe-dist/probe-manifest.json \
             --sign-ephemeral-out test-probe-dist
           echo "PROBE_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Exercise the installed probe against a restricted journal feed
+        run: |
+          set -eu
+          PROBE="$PWD/dist-probe/cloudlink-probe-linux-${{ matrix.arch }}"
+          DB_DIR=$(mktemp -d)
+          "$PROBE" run --db "$DB_DIR/probe.db" &
+          daemon=$!
+          trap 'kill "$daemon" 2>/dev/null || true' EXIT
+          sleep 2
+          event() {
+            printf '{"Type":"container","Action":"%s","Actor":{"ID":"%064d","Attributes":{"name":"fixture"}},"timeNano":%s}\n' "$1" 1 "$(date +%s%N)" | systemd-cat -t cloudlink-docker-events
+          }
+          event create
+          sleep 1
+          "$PROBE" docker-events --db "$DB_DIR/probe.db" --enable
+          event die
+          event start
+          event 'health_status: unhealthy'
+          event 'health_status: healthy'
+          sleep 2
+          echo '{"streams":[{"stream":"events"}]}' | "$PROBE" sync --db "$DB_DIR/probe.db" --request-stdin > "$DB_DIR/readback"
+          node -e 'const rows = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").flatMap(line => JSON.parse(line).items || []); require("node:assert/strict").deepEqual(rows.filter(r => r.lifecycle).map(r => r.lifecycle.kind), ["die","start","health-unhealthy","health-healthy"])' "$DB_DIR/readback"
+          "$PROBE" docker-events --db "$DB_DIR/probe.db" --disable
       - name: Compile real unhealthy ELF fixture for upgrade rollback E2E
         run: |
           cat > /tmp/broken_probe.rs <<'EOF'

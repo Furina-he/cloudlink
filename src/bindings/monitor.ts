@@ -25,6 +25,7 @@ export type MonitorEventKind =
   | "collection-gap"
   | "systemd-watch-gap"
   | "docker-events-gap"
+  | "container-lifecycle"
   | "budget-trimmed"
 
 export type ContainerLifecycleEventKind =

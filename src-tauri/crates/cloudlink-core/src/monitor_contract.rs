@@ -454,6 +454,7 @@ pub enum MonitorEventKind {
     CollectionGap,
     SystemdWatchGap,
     DockerEventsGap,
+    ContainerLifecycle,
     BudgetTrimmed,
 }
 
@@ -481,6 +482,7 @@ impl MonitorEventKind {
             MonitorEventKind::CollectionGap => "collection-gap",
             MonitorEventKind::SystemdWatchGap => "systemd-watch-gap",
             MonitorEventKind::DockerEventsGap => "docker-events-gap",
+            MonitorEventKind::ContainerLifecycle => "container-lifecycle",
             MonitorEventKind::BudgetTrimmed => "budget-trimmed",
         }
     }
@@ -501,6 +503,7 @@ impl MonitorEventKind {
             "collection-gap" => Some(MonitorEventKind::CollectionGap),
             "systemd-watch-gap" => Some(MonitorEventKind::SystemdWatchGap),
             "docker-events-gap" => Some(MonitorEventKind::DockerEventsGap),
+            "container-lifecycle" => Some(MonitorEventKind::ContainerLifecycle),
             "budget-trimmed" => Some(MonitorEventKind::BudgetTrimmed),
             _ => None,
         }

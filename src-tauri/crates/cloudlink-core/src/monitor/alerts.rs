@@ -41,7 +41,8 @@ fn is_alertable_event(ev: &MonitorEvent, prefs: &MonitorAlertPrefs) -> bool {
     match ev.kind {
         MonitorEventKind::CollectionGap
         | MonitorEventKind::SystemdWatchGap
-        | MonitorEventKind::DockerEventsGap => false,
+        | MonitorEventKind::DockerEventsGap
+        | MonitorEventKind::ContainerLifecycle => false,
         MonitorEventKind::ServiceRecovered | MonitorEventKind::HostPressureRecovered => prefs.notify_recovery,
         MonitorEventKind::BudgetTrimmed => ev.severity != MonitorEventSeverity::Info,
         _ => true,
@@ -64,6 +65,7 @@ pub fn event_kind_label_zh(kind: MonitorEventKind) -> &'static str {
         MonitorEventKind::CollectionGap => "采集断档",
         MonitorEventKind::SystemdWatchGap => "systemd 订阅中断",
         MonitorEventKind::DockerEventsGap => "容器事件流中断",
+        MonitorEventKind::ContainerLifecycle => "容器状态变化",
         MonitorEventKind::BudgetTrimmed => "历史空间预算已裁剪",
     }
 }

@@ -300,6 +300,7 @@ impl Db {
             "DELETE FROM monitor_container_raw WHERE asset_id = ?1",
             "DELETE FROM monitor_container_rollups WHERE asset_id = ?1",
             "DELETE FROM monitor_service_states WHERE asset_id = ?1",
+            "DELETE FROM monitor_service_lifecycle WHERE asset_id = ?1",
             "DELETE FROM monitor_events WHERE asset_id = ?1",
             "DELETE FROM monitor_gaps WHERE asset_id = ?1",
             "DELETE FROM monitor_sync_state WHERE asset_id = ?1",
@@ -363,6 +364,7 @@ impl Db {
                     )?;
                 }
                 SyncStreamKind::Events => {
+                    tx.execute("DELETE FROM monitor_service_lifecycle WHERE asset_id = ?1", [asset_id])?;
                     tx.execute("DELETE FROM monitor_events WHERE asset_id = ?1", params![asset_id])?;
                 }
                 SyncStreamKind::Gaps => {
@@ -420,6 +422,7 @@ impl Db {
             )?;
         }
         if let Some(ev_start) = coverage.events_start_ms {
+            tx.execute("DELETE FROM monitor_service_lifecycle WHERE asset_id=?1 AND observed_at_ms < ?2", params![asset_id,ev_start])?;
             removed += tx.execute(
                 "DELETE FROM monitor_events WHERE asset_id = ?1 AND observed_at_ms < ?2",
                 params![asset_id, ev_start],
@@ -597,6 +600,13 @@ impl Db {
                 )?;
                 for val in items {
                     let item: MonitorEvent = serde_json::from_value(val.clone())?;
+                    if let Some(raw) = val.get("lifecycle") {
+                        let event: crate::model::monitor::ContainerLifecycleEvent = serde_json::from_value(raw.clone())?;
+                        if item.event_id != format!("ev:{}", event.event_id) || item.observed_at_ms != event.observed_at_ms || event.container_id.len() != 64 {
+                            return Err(crate::error::AppError::internal("invalid container event"));
+                        }
+                        self.write_container_lifecycle_events(asset_id, &[event])?;
+                    }
                     stmt.execute(params![
                         asset_id,
                         item.observed_at_ms,

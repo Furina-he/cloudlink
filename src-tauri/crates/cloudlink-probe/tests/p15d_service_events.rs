@@ -5,9 +5,7 @@
 //! - Records explicit event stream interruption gap (`DockerEventsGap` + `CollectionGap`)
 //! - Preserves base cgroup v2 + systemd collection when Docker enhanced events are unavailable/denied
 
-use cloudlink_core::monitor_contract::{
-    ContainerLifecycleEventKind, MonitorEventKind, ProbeCapabilityAvailability,
-};
+use cloudlink_core::monitor_contract::{ContainerLifecycleEventKind, MonitorEventKind, ProbeCapabilityAvailability};
 use cloudlink_probe::docker_events::DockerEventTracker;
 use cloudlink_probe::storage::ProbeStorage;
 
@@ -84,6 +82,40 @@ fn reconstructs_between_sample_restarts_health_flaps_destroy_and_same_name_recre
     }
 
     assert_eq!(lifecycle.len(), 8);
+    assert!(
+        tracker
+            .ingest_json_line(r#"{"Type":"container","Action":"die","Actor":{"ID":"0123456789ab"},"time":100}"#)
+            .is_none()
+    );
+    for item in &lifecycle {
+        storage.record_docker_event(item, None).unwrap();
+    }
+    let req = cloudlink_core::monitor_contract::SyncRequest {
+        include_snapshot: false,
+        streams: vec![cloudlink_core::monitor_contract::SyncStreamRequest {
+            stream: cloudlink_core::monitor_contract::SyncStreamKind::Events,
+            after: None,
+            from_ms: None,
+            to_ms: None,
+            limit: None,
+        }],
+        ..Default::default()
+    };
+    let caps = cloudlink_core::monitor_contract::ProbeCapabilities {
+        host_metrics: ProbeCapabilityAvailability::Available,
+        cgroup_v2: ProbeCapabilityAvailability::Available,
+        systemd_dbus: ProbeCapabilityAvailability::Available,
+        docker_events: ProbeCapabilityAvailability::Available,
+        listening_sockets: 0,
+        running_user: "test".into(),
+        running_uid: 1000,
+        has_docker_socket_access: false,
+    };
+    let mut buffer = Vec::new();
+    storage.write_sync_ndjson(&req, caps, &mut buffer).unwrap();
+    let wire = String::from_utf8(buffer).unwrap();
+    assert_eq!(wire.matches("\"lifecycle\"").count(), 8);
+    assert!(wire.contains(cid_old) && wire.contains(cid_new));
     // Strict instance attribution by full 64-char container ID
     assert_eq!(lifecycle.iter().filter(|e| e.container_id == cid_old).count(), 6);
     assert_eq!(lifecycle.iter().filter(|e| e.container_id == cid_new).count(), 2);

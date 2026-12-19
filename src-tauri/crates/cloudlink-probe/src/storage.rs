@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cloudlink_core::monitor_contract::{
-    CollectionGap, ContainerRollupSample, ContainerSample, HostRollupSample, HostSample, MetricLayer,
-    MonitorCoverageInfo, MonitorEvent, MonitorEventKind, MonitorEventSeverity, PROBE_1M_BUCKET_MS,
+    CollectionGap, ContainerLifecycleEvent, ContainerRollupSample, ContainerSample, HostRollupSample, HostSample,
+    MetricLayer, MonitorCoverageInfo, MonitorEvent, MonitorEventKind, MonitorEventSeverity, PROBE_1M_BUCKET_MS,
     PROBE_1M_RETENTION_MS, PROBE_5M_BUCKET_MS, PROBE_BUDGET_SOFT_PCT, PROBE_BUDGET_TARGET_PCT,
     PROBE_DEFAULT_BUDGET_BYTES, PROBE_DEFAULT_RETENTION_DAYS, PROBE_MAX_SYNC_CHUNK_SIZE, PROBE_PROTOCOL_VERSION,
     PROBE_RAW_RETENTION_MS, ProbeCapabilities, ProbeHealthReport, ServiceStateRecord, SyncCursor, SyncNdjsonFrame,
@@ -195,6 +195,11 @@ CREATE TABLE IF NOT EXISTS probe_events (
     resolved_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_probe_events_ts_seq ON probe_events (observed_at_ms, seq);
+
+CREATE TABLE IF NOT EXISTS docker_lifecycle (
+    event_id TEXT PRIMARY KEY REFERENCES probe_events(event_id) ON DELETE CASCADE,
+    json TEXT NOT NULL
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS collection_gaps (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -411,6 +416,55 @@ impl ProbeStorage {
 
     pub fn insert_samples(&mut self, samples: &[HostSample]) -> Result<usize, String> {
         self.commit_telemetry(samples, &[], &[], &[], &[])
+    }
+
+    pub fn record_docker_event(
+        &mut self,
+        item: &ContainerLifecycleEvent,
+        anomaly: Option<MonitorEvent>,
+    ) -> Result<(), String> {
+        let event = anomaly.unwrap_or_else(|| MonitorEvent {
+            event_id: format!("ev:{}", item.event_id),
+            seq: 0,
+            kind: MonitorEventKind::ContainerLifecycle,
+            severity: MonitorEventSeverity::Info,
+            subject_type: "container".into(),
+            subject_id: item.container_name.clone().unwrap_or_else(|| item.container_id.clone()),
+            source: item.source.clone(),
+            observed_at: item.observed_at.clone(),
+            observed_at_ms: item.observed_at_ms,
+            summary: item.kind.as_str().into(),
+            detail: Some(format!("containerId={}", item.container_id)),
+            value: None,
+            threshold: None,
+            resolved_at_ms: None,
+        });
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO probe_events(event_id, observed_at_ms, kind, severity, subject_type, subject_id,
+            source, summary, detail, value, threshold, resolved_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                event.event_id,
+                event.observed_at_ms,
+                event.kind.as_str(),
+                event.severity.as_str(),
+                event.subject_type,
+                event.subject_id,
+                event.source,
+                event.summary,
+                event.detail,
+                event.value,
+                event.threshold,
+                event.resolved_at_ms
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO docker_lifecycle(event_id,json) VALUES (?1,?2)",
+            params![event.event_id, serde_json::to_string(item).map_err(|e| e.to_string())?],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Atomically commits host samples, container samples, service states, critical events, and collection gaps
@@ -1706,25 +1760,31 @@ impl ProbeStorage {
                     .prepare(
                         r#"
                         SELECT seq, event_id, observed_at_ms, kind, severity, subject_type, subject_id,
-                               source, summary, detail, value, threshold, resolved_at_ms
+                               source, summary, detail, value, threshold, resolved_at_ms,
+                               (SELECT json FROM docker_lifecycle d WHERE d.event_id=probe_events.event_id)
                         FROM probe_events
                         WHERE observed_at_ms >= ?1 AND observed_at_ms <= ?2
-                          AND (observed_at_ms > ?3 OR (observed_at_ms = ?3 AND seq > ?4))
-                        ORDER BY observed_at_ms ASC, seq ASC
-                        LIMIT ?5
+                          AND seq > ?3
+                        ORDER BY seq
+                        LIMIT ?4
                         "#,
                     )
                     .map_err(|e| format!("prepare sync events failed: {e}"))?;
                 let iter = stmt
-                    .query_map(params![min_ts, max_ts, after_ts, after_seq, fetch], map_event_row)
+                    .query_map(params![min_ts, max_ts, after_seq, fetch], |r| {
+                        Ok((map_event_row(r)?, r.get::<_, Option<String>>(13)?))
+                    })
                     .map_err(|e| format!("query sync events failed: {e}"))?;
                 for item in iter {
-                    let rec = item.map_err(|e| format!("read sync event failed: {e}"))?;
+                    let (rec, lifecycle) = item.map_err(|e| format!("read sync event failed: {e}"))?;
                     let cursor = SyncCursor {
                         ts_ms: rec.observed_at_ms,
                         tie_key: format!("{:020}", rec.seq),
                     };
-                    let val = serde_json::to_value(&rec).map_err(|e| format!("encode event failed: {e}"))?;
+                    let mut val = serde_json::to_value(&rec).map_err(|e| format!("encode event failed: {e}"))?;
+                    if let Some(raw) = lifecycle {
+                        val["lifecycle"] = serde_json::from_str(&raw).map_err(|e| format!("decode lifecycle: {e}"))?;
+                    }
                     rows_out.push((cursor, val));
                 }
             }
@@ -1737,14 +1797,14 @@ impl ProbeStorage {
                         SELECT seq, gap_id, start_ms, end_ms, duration_secs, reason, source
                         FROM collection_gaps
                         WHERE start_ms >= ?1 AND start_ms <= ?2
-                          AND (start_ms > ?3 OR (start_ms = ?3 AND seq > ?4))
-                        ORDER BY start_ms ASC, seq ASC
-                        LIMIT ?5
+                          AND seq > ?3
+                        ORDER BY seq
+                        LIMIT ?4
                         "#,
                     )
                     .map_err(|e| format!("prepare sync gaps failed: {e}"))?;
                 let iter = stmt
-                    .query_map(params![min_ts, max_ts, after_ts, after_seq, fetch], map_gap_row)
+                    .query_map(params![min_ts, max_ts, after_seq, fetch], map_gap_row)
                     .map_err(|e| format!("query sync gaps failed: {e}"))?;
                 for item in iter {
                     let rec = item.map_err(|e| format!("read sync gap failed: {e}"))?;

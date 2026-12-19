@@ -56,6 +56,10 @@ enum Command {
         request_stdin: bool,
         request_json: Option<String>,
     },
+    DockerEvents {
+        db: PathBuf,
+        enabled: bool,
+    },
     SetPolicy {
         db: PathBuf,
         retention_days: u32,
@@ -70,6 +74,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "--version" | "-V" | "version" => {
             let json = args.iter().skip(1).any(|a| a == "--json");
             Ok(Command::Version { json })
+        }
+        "docker-events" if args.len() == 4 && args[1] == "--db" => {
+            let enabled = match args[3].as_str() {
+                "--enable" => true,
+                "--disable" => false,
+                _ => return Err("invalid docker-events action".into()),
+            };
+            Ok(Command::DockerEvents {
+                db: PathBuf::from(&args[2]),
+                enabled,
+            })
         }
         "collect-once" => {
             let mut db = None;
@@ -332,12 +347,15 @@ async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<Pro
     let source_db_id = storage.db_id().ok();
     let host_identity = storage.host_identity().ok();
     let rollup_revision = storage.rollup_revision().ok();
-    let capabilities = collect_capabilities().await;
+    let mut capabilities = collect_capabilities().await;
+    if cloudlink_probe::docker_events::source_available(&storage) {
+        capabilities.docker_events = cloudlink_core::monitor_contract::ProbeCapabilityAvailability::Available;
+    }
     let now_secs = cloudlink_core::time::now_secs();
     let fresh = match (&latest_sample, max_age_secs) {
         (Some(sample), Some(limit)) => {
             let age = now_secs.saturating_sub(sample.collected_at_ms / 1000);
-            age <= limit as i64
+            (0..=limit as i64).contains(&age)
         }
         (Some(_), None) => true,
         (None, _) => false,
@@ -444,6 +462,29 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
             }
             Ok(true)
         }
+        Command::DockerEvents { db, enabled } => {
+            let storage = ProbeStorage::open_rw(&db)?;
+            if enabled && !cloudlink_probe::docker_events::source_available(&storage) {
+                let cursor = cloudlink_probe::docker_events::verify_journal().await?;
+                storage.set_meta("docker_cursor", &cursor)?;
+                storage.set_meta("docker_events", "journald")?;
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if cloudlink_probe::docker_events::source_available(&storage) {
+                        break;
+                    }
+                }
+                if !cloudlink_probe::docker_events::source_available(&storage) {
+                    storage.set_meta("docker_events", "off")?;
+                    return Err("docker-source-unavailable".into());
+                }
+            } else if !enabled {
+                storage.set_meta("docker_events", "off")?;
+                storage.set_meta("docker_connected", "0")?;
+            }
+            println!("CLOUDLINK_DOCKER_EVENTS={}", u8::from(enabled));
+            Ok(true)
+        }
         Command::CollectOnce { db, json } => {
             let mut storage = ProbeStorage::open_rw(&db)?;
             let (last_ms, last_boot) = storage.last_collected_state()?;
@@ -494,6 +535,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
 
             let (sd_tx, mut sd_rx) = mpsc::channel::<SystemdWatchBatch>(128);
             let watcher_handles = start_systemd_watchers(sd_tx, 60);
+            let docker_watcher = tokio::spawn(cloudlink_probe::docker_events::watch_journal(db.clone()));
 
             // Establish baseline and persist one verified initial sample immediately on startup.
             let _ = collect_host_sample(&mut state, storage.db_bytes())?;
@@ -533,6 +575,8 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
             loop {
                 tokio::select! {
                     _ = &mut shutdown => {
+                        docker_watcher.abort();
+                        let _ = storage.set_meta("docker_connected", "0");
                         for handle in &watcher_handles {
                             handle.abort();
                         }
@@ -665,7 +709,10 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                 serde_json::from_str(raw_req.trim()).map_err(|e| format!("parse sync request failed: {e}"))?
             };
             let storage = ProbeStorage::open_ro(&db)?;
-            let capabilities = collect_capabilities().await;
+            let mut capabilities = collect_capabilities().await;
+            if cloudlink_probe::docker_events::source_available(&storage) {
+                capabilities.docker_events = cloudlink_core::monitor_contract::ProbeCapabilityAvailability::Available;
+            }
             let stdout = io::stdout();
             let mut lock = stdout.lock();
             storage.write_sync_ndjson(&req, capabilities, &mut lock)?;

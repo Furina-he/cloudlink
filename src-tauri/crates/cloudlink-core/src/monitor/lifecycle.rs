@@ -824,6 +824,20 @@ exec "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --jso
     }
 }
 
+pub fn build_docker_events_script(scope: ProbeServiceScope, enabled: bool) -> Result<String, ProbeErrorCode> {
+    let action = if enabled { "--enable" } else { "--disable" };
+    managed_script(
+        scope,
+        &format!(
+            r#"
+[ -f "$MARKER" ] && [ -f "$UNIT" ] && [ -f "$DB_PATH" ] || conflict
+if [ "{action}" = --enable ]; then ctl is-active --quiet "$NAME"; fi
+probe docker-events --db "$DB_PATH" {action}
+"#
+        ),
+    )
+}
+
 pub fn build_stop_script(scope: ProbeServiceScope) -> Result<String, ProbeErrorCode> {
     managed_script(
         scope,

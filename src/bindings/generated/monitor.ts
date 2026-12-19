@@ -48,7 +48,7 @@ export type MonitorEndpoint = { id: string, name: string, url: string, assetId?:
 
 export type MonitorEvent = { eventId: string, seq: number, kind: MonitorEventKind, severity: MonitorEventSeverity, subjectType: string, subjectId: string, source: string, observedAt: string, observedAtMs: number, summary: string, detail?: string, value?: number, threshold?: number, resolvedAtMs?: number, };
 
-export type MonitorEventKind = "host-reboot" | "host-oom" | "container-oom" | "service-failed" | "service-restarted" | "service-stopped" | "service-recovered" | "host-cpu-high" | "host-memory-high" | "host-disk-high" | "host-pressure-recovered" | "collection-gap" | "systemd-watch-gap" | "docker-events-gap" | "budget-trimmed";
+export type MonitorEventKind = "host-reboot" | "host-oom" | "container-oom" | "service-failed" | "service-restarted" | "service-stopped" | "service-recovered" | "host-cpu-high" | "host-memory-high" | "host-disk-high" | "host-pressure-recovered" | "collection-gap" | "systemd-watch-gap" | "docker-events-gap" | "container-lifecycle" | "budget-trimmed";
 
 export type MonitorEventRelatedContext = { assetId: string, eventId: string, windowFromMs: number, windowToMs: number, operationsCount: number, relatedMemories: Array<MonitorEventRelatedMemory>, };
 

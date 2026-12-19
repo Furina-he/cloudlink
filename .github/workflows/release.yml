@@ -40,6 +40,10 @@ jobs:
         id: version
         run: |
           VERSION=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          test "$(node -p 'require("./package.json").version')" = "$VERSION"
+          for file in src-tauri/Cargo.toml src-tauri/crates/cloudlink-{hub,probe}/Cargo.toml; do
+            grep -Fxq "version = \"$VERSION\"" "$file" || { echo "::error::$file 版本应为 $VERSION"; exit 1; }
+          done
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
               echo "::error::标签 $GITHUB_REF_NAME 和 tauri.conf.json 的版本 $VERSION 对不上"

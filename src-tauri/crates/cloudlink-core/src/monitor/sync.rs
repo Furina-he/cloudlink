@@ -285,6 +285,10 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
                         status.last_verified_at = Some(now.clone());
                         status.last_sample_at = report.latest_sample.as_ref().map(|s| s.collected_at.clone());
                         status.last_sample = report.latest_sample.clone();
+                        status.docker_events_enabled = report.capabilities.docker_events
+                            == crate::monitor_contract::ProbeCapabilityAvailability::Available
+                            && service_active == Some(true);
+                        status.docker_events_source = status.docker_events_enabled.then(|| "journald".into());
                         status.capabilities = Some(report.capabilities);
                         status.storage_bytes = Some(report.db_bytes);
                         if let Some(db_id) = report.source_db_id.or_else(|| latest_source_db_id.clone()) {

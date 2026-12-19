@@ -425,6 +425,37 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
         .unwrap_err();
     assert_eq!(ipc_err_id(err), IpcErrorId::SettingsInvalid);
 
+    // Saving a request alone cannot turn a missing probe into an available event source.
+    let enable = UpdateDockerEventsConfigRequest {
+        asset_id: asset_id.clone(),
+        enabled: true,
+        source: Some("journald".into()),
+    };
+    assert!(f.backend.update_docker_events_config(enable.clone()).is_err());
+    let mut status = ServerMonitorStatus::disabled(&asset_id, crate::time::now_rfc3339());
+    status.enabled = true;
+    status.service_scope = ProbeServiceScope::System;
+    status.state = ProbeLifecycleState::Running;
+    status.host_fingerprint = Some("fixture-host".into());
+    f.backend.database().unwrap().put_server_monitor(&status).unwrap();
+    f.backend.set_monitor_harness(
+        Arc::new(ScriptedSshTransport {
+            responder: Box::new(|_, stdin| {
+                let script = String::from_utf8_lossy(stdin);
+                assert!(script.contains("docker-events --db") && script.contains("fixture-host"));
+                Ok(RemoteExecOutput {
+                    exit_code: 0,
+                    stdout: b"CLOUDLINK_DOCKER_EVENTS=1\n".to_vec(),
+                    stderr: vec![],
+                })
+            }),
+        }),
+        Arc::new(crate::monitor::cache::LocalDirArtifactSource::new(
+            f.paths.data_dir.clone(),
+        )),
+        String::new(),
+        "0.10.0",
+    );
     // Restricted journald source is accepted
     let ok_cfg = f
         .backend

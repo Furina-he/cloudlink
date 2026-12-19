@@ -6,7 +6,7 @@
 
 ## 发布新版本
 
-1. 改版本号，三处必须一致：`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`package.json`。然后同步 `Cargo.lock`：
+1. 改版本号，桌面、Hub 和探针的版本须一致。检查 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`package.json`、`src-tauri/crates/cloudlink-hub/Cargo.toml` 和 `src-tauri/crates/cloudlink-probe/Cargo.toml`。然后同步 `Cargo.lock`：
 
    ```bash
    cargo update --workspace --offline --manifest-path src-tauri/Cargo.toml
@@ -21,7 +21,7 @@
    git push origin v<版本号>
    ```
 
-5. Release 工作流同时运行 CI 和签名构建。构建完成后，它像已安装的 CloudLink 一样校验签名（公钥、内容和版本号），再生成 `latest.json`。两者都通过后，它创建一个草稿 Release，附带安装包和 `latest.json`。
+5. Release 工作流同时运行 CI 和签名构建。构建完成后，它像已安装的 CloudLink 一样校验签名（公钥、内容和版本号），再生成 `latest.json`。两者都通过后，它创建一个草稿 Release，附带安装包、`latest.json`、双架构 Hub 与探针、SHA-256 校验文件和签名的 `probe-manifest.json`。
 6. 在 GitHub 上检查草稿，可以补充安装说明（例如 SmartScreen 提示怎么处理），然后发布。发布之后 `releases/latest/download/latest.json` 才指向新版本，已安装的 CloudLink 才会检测到它。
 
 标签和版本号对不上，或者缺少更新说明，构建会在一开始就失败。工作流失败后可以直接重新运行：草稿已经存在时只替换附件，已经发布的版本不会被改动。

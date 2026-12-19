@@ -5,7 +5,12 @@
 //! - 记录事件流覆盖起点与断连缺口（`MonitorEventKind::DockerEventsGap` + `CollectionGap`）；
 //! - 增强事件源不可用时静默保留基础 `cgroup v2` 与 `systemd` 采集，绝不阻断主机采集。
 
+use crate::storage::ProbeStorage;
 use std::collections::HashMap;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
 
 use cloudlink_core::monitor_contract::{
     CollectionGap, ContainerLifecycleEvent, ContainerLifecycleEventKind, MonitorEvent, MonitorEventKind,
@@ -135,7 +140,7 @@ impl DockerEventTracker {
             .or_else(|| v.get("id").and_then(|x| x.as_str()))?
             .trim()
             .to_string();
-        if container_id.len() < 12 || !container_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if container_id.len() != 64 || !container_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let action = v
@@ -160,7 +165,7 @@ impl DockerEventTracker {
             .get("timeNano")
             .and_then(|x| x.as_i64())
             .map(|ns| ns / 1_000_000)
-            .or_else(|| v.get("time").and_then(|x| x.as_i64()).map(|s| s * 1000))?;
+            .or_else(|| v.get("time").and_then(|x| x.as_i64()).and_then(|s| s.checked_mul(1000)))?;
 
         let (kind, health_status) = match action {
             "create" => (ContainerLifecycleEventKind::Create, None),
@@ -170,15 +175,10 @@ impl DockerEventTracker {
             "restart" => (ContainerLifecycleEventKind::Restart, None),
             "destroy" => (ContainerLifecycleEventKind::Destroy, None),
             "health_status: healthy" => (ContainerLifecycleEventKind::HealthHealthy, Some("healthy".to_string())),
-            "health_status: unhealthy" => (ContainerLifecycleEventKind::HealthUnhealthy, Some("unhealthy".to_string())),
-            other if other.starts_with("health_status:") => {
-                let status = other.trim_start_matches("health_status:").trim();
-                if status == "healthy" {
-                    (ContainerLifecycleEventKind::HealthHealthy, Some("healthy".into()))
-                } else {
-                    (ContainerLifecycleEventKind::HealthUnhealthy, Some(status.into()))
-                }
-            }
+            "health_status: unhealthy" => (
+                ContainerLifecycleEventKind::HealthUnhealthy,
+                Some("unhealthy".to_string()),
+            ),
             _ => return None,
         };
 
@@ -194,7 +194,8 @@ impl DockerEventTracker {
             Some(n) if !n.is_empty() => format!("{n}@{short_cid}"),
             _ => short_cid,
         };
-        let event_id = format!("ctr:{}:{}:{}:{}", container_id, kind.as_str(), observed_at_ms, self.seq);
+        let timestamp = v.get("timeNano").and_then(|v| v.as_i64()).unwrap_or(observed_at_ms);
+        let event_id = format!("ctr:{}:{}:{}", container_id, kind.as_str(), timestamp);
 
         let prev_state = self
             .last_instance_state
@@ -324,6 +325,9 @@ impl DockerEventTracker {
             ContainerLifecycleEventKind::Create | ContainerLifecycleEventKind::Destroy => None,
         };
 
+        if kind == ContainerLifecycleEventKind::Destroy {
+            self.last_instance_state.remove(&container_id);
+        }
         let lifecycle = ContainerLifecycleEvent {
             event_id,
             container_id,
@@ -337,6 +341,109 @@ impl DockerEventTracker {
             observed_at_ms,
         };
         Some((lifecycle, monitor_event))
+    }
+}
+
+// Only consume an explicitly provisioned structured feed. Ordinary dockerd logs do not
+// establish coverage and the service account never needs access to the engine socket.
+fn journal() -> Command {
+    let mut cmd = Command::new("journalctl");
+    cmd.args([
+        "--no-pager",
+        "--quiet",
+        "-t",
+        "cloudlink-docker-events",
+        "-o",
+        "json",
+        "--output-fields=MESSAGE",
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .stdout(Stdio::piped())
+    .kill_on_drop(true);
+    cmd
+}
+
+pub async fn verify_journal() -> Result<String, String> {
+    let output = tokio::time::timeout(Duration::from_secs(4), journal().args(["-n", "16"]).output())
+        .await
+        .map_err(|_| "docker-source-timeout")?
+        .map_err(|_| "docker-source-unavailable")?;
+    if !output.status.success() {
+        return Err("docker-source-unavailable".into());
+    }
+    let mut tracker = DockerEventTracker::default();
+    for line in String::from_utf8_lossy(&output.stdout).lines().rev() {
+        if let Ok(row) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(cursor) = row["__CURSOR"].as_str()
+            && row["MESSAGE"]
+                .as_str()
+                .and_then(|msg| tracker.ingest_json_line(msg))
+                .is_some()
+        {
+            return Ok(cursor.to_owned());
+        }
+    }
+    Err("docker-source-unavailable".into())
+}
+
+pub fn source_available(storage: &ProbeStorage) -> bool {
+    storage.get_meta("docker_events").ok().flatten().as_deref() == Some("journald")
+        && storage.get_meta("docker_connected").ok().flatten().as_deref() == Some("1")
+}
+
+async fn follow_journal(storage: &mut ProbeStorage, tracker: &mut DockerEventTracker) -> Result<(), String> {
+    let cursor = storage.get_meta("docker_cursor")?.ok_or("docker-no-cursor")?;
+    let mut child = journal()
+        .args(["--follow", "--no-tail", "--after-cursor", &cursor])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("docker-no-stdout")?).lines();
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.tick().await;
+    let mut connected = false;
+    loop {
+        tokio::select! {
+            _ = poll.tick() => {
+                if storage.get_meta("docker_events")?.as_deref() != Some("journald") { return Ok(()); }
+                if !connected {
+                    let now_ms = cloudlink_core::time::now_secs() * 1000;
+                    let (events, gaps) = tracker.mark_connected(now_ms);
+                    storage.commit_telemetry(&[], &[], &[], &events, &gaps)?;
+                    storage.set_meta("docker_connected", "1")?;
+                    storage.set_meta_if_missing("docker_coverage_start_ms", &now_ms.to_string())?;
+                    connected = true;
+                }
+            }
+            line = lines.next_line() => {
+                let line = line.map_err(|e| e.to_string())?.ok_or("docker-stream-ended")?;
+                let row: serde_json::Value = serde_json::from_str(&line).map_err(|_| "docker-invalid-entry")?;
+                let next = row["__CURSOR"].as_str().ok_or("docker-no-cursor")?;
+                if let Some((item, anomaly)) = row["MESSAGE"].as_str().and_then(|msg| tracker.ingest_json_line(msg)) {
+                    storage.record_docker_event(&item, anomaly)?;
+                }
+                storage.set_meta("docker_cursor", next)?;
+            }
+        }
+    }
+}
+
+pub async fn watch_journal(path: std::path::PathBuf) {
+    let Ok(mut storage) = ProbeStorage::open_rw(&path) else {
+        return;
+    };
+    let mut tracker = DockerEventTracker::new("journald");
+    let _ = storage.set_meta("docker_connected", "0");
+    loop {
+        if storage.get_meta("docker_events").ok().flatten().as_deref() == Some("journald") {
+            let result = follow_journal(&mut storage, &mut tracker).await;
+            let _ = storage.set_meta("docker_connected", "0");
+            if result.is_err() {
+                tracker.mark_disconnected(cloudlink_core::time::now_secs() * 1000, false);
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
