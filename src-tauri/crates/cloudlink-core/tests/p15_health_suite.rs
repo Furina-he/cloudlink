@@ -335,6 +335,25 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
         })
         .unwrap();
 
+    let mut ep = desktop_db.get_monitor_endpoint("ep_a").unwrap().unwrap();
+    ep.name.push_str(" renamed");
+    ep.locations.push(EndpointCheckLocation {
+        id: "probe:srv_b".into(), kind: EndpointLocationKind::Probe, label: "Private B".into(), asset_id: Some("srv_b".into()),
+    });
+    desktop_db.put_monitor_endpoint(&ep).unwrap();
+    let existing_checks = desktop_db.list_endpoint_check_results("ep_a", 0, now_ms, 20).unwrap();
+    assert_eq!(existing_checks.len(), 1);
+    let mut check_b = existing_checks[0].clone();
+    check_b.location_id = "probe:srv_b".into();
+    check_b.location_kind = EndpointLocationKind::Probe;
+    check_b.location_label = "Private B".into();
+    check_b.check_id = "chk_b".into();
+    desktop_db.insert_endpoint_check_result(&check_b).unwrap();
+    let only_b = HashSet::from(["srv_b".to_string()]);
+    let view = query_authorized_monitor_overview_at(&desktop_db, Some(&only_b), 0, now_ms).unwrap();
+    assert_eq!(view.endpoints[0].recent_checks, vec![check_b]);
+    assert!(view.endpoints[0].latest_local.is_none());
+
     // 1. Initial sync bundle to Hub: ONLY srv_a is included, never srv_b!
     let bundle1 = build_desktop_sync_bundle(&desktop_db, NOW_ISO).unwrap();
     let mon1 = bundle1.monitor.as_ref().expect("monitor payload");
@@ -342,6 +361,9 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
     assert_eq!(mon1.servers[0].asset_id, "srv_a");
     assert_eq!(mon1.endpoints.len(), 1);
     assert_eq!(mon1.cloud_links.len(), 1);
+    assert_eq!(mon1.endpoint_checks.len(), 1);
+    assert_eq!(mon1.endpoints[0].locations.len(), 1);
+    assert!(!serde_json::to_string(&mon1.endpoints).unwrap().contains("Private B"));
 
     let out1 = apply_sync_bundle_on_hub(&hub_db, &bundle1, "deliv-1", NOW_ISO).unwrap();
     assert!(!out1.duplicate);
@@ -416,6 +438,15 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
     assert_eq!(srv_a_item["recentAnomalyCount"], 2);
     assert_eq!(srv_a_item["cloudLink"]["instanceId"], "ocid1.instance.a");
 
+    desktop_db.delete_monitor_cloud_link("srv_a").unwrap();
+    let unlinked = build_desktop_sync_bundle(&desktop_db, NOW_ISO).unwrap();
+    {
+        let hub = hub_db_arc.lock().unwrap();
+        apply_sync_bundle_on_hub(&hub, &unlinked, "unlink", NOW_ISO).unwrap();
+        assert!(hub.list_monitor_cloud_links().unwrap().is_empty());
+        assert_eq!(hub.list_endpoint_check_results("ep_a", 0, now_ms, 20).unwrap().len(), 1);
+    }
+
     // 5. Permission narrowing via high-priority revocation immediately trims srv_a from Hub!
     {
         let db = hub_db_arc.lock().unwrap();
@@ -453,6 +484,43 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
     );
     assert_eq!(denied["isError"], true);
     assert_eq!(denied["structuredContent"]["error"], "remote_scope_restricted");
+}
+
+#[test]
+fn offline_pages_handle_ties_late_rows_and_lost_ack() {
+    let desktop = Db::open_in_memory().unwrap();
+    let hub = Db::open_in_memory().unwrap();
+    let now = cloudlink_core::time::now_secs() * 1000;
+    desktop.upsert_asset(&make_server("a", "A", "a")).unwrap();
+    desktop.upsert_remote_client(&make_client("one", &["a"], 1)).unwrap();
+    let mut status = ServerMonitorStatus::disabled("a", NOW_ISO.into());
+    status.hub_sync_enabled = true;
+    desktop.put_monitor_hub_sync_config(&MonitorHubSyncConfig { asset_id: "a".into(), hub_sync_enabled: true, last_pushed_at: None, pending_count: 0, offline_visible: true }, 0, 0).unwrap();
+    let raw: Vec<_> = (0..5760).map(|i| sample(&format!("point{i}"), now - (5760-i)*15000, 1.0)).collect();
+    let events: Vec<_> = (0..501).map(|i| event(&format!("event{i}"), i, now, "unit", "exit")).collect();
+    let gaps: Vec<_> = (0..201).map(|i| gap(&format!("gap{i}"), i, now-10000, now)).collect();
+    desktop.upsert_hub_monitor_asset_sync("a", &status, &raw, &[], &events, &gaps, NOW_ISO).unwrap();
+    for page in 0..40 {
+        let bundle = build_desktop_sync_bundle(&desktop, NOW_ISO).unwrap();
+        let mon = bundle.monitor.as_ref().unwrap();
+        let srv = &mon.servers[0];
+        if srv.host_raw.is_empty() && srv.events.is_empty() && srv.gaps.is_empty() { break; }
+        if page < 2 { assert_eq!(srv.host_raw.first(), raw.first()); }
+        let delivery = format!("page_{page}");
+        let ack = apply_sync_bundle_on_hub(&hub, &bundle, &delivery, NOW_ISO).unwrap();
+        if page == 0 { continue; }
+        if page == 1 {
+            let late = event("late", 9999, now-1_000_000, "unit", "late");
+            desktop.upsert_hub_monitor_asset_sync("a", &status, &[], &[], &[late], &[], NOW_ISO).unwrap();
+        }
+        desktop.ack_monitor_page(mon, &ack.delta, NOW_ISO).unwrap();
+    }
+    let q = MonitorHistoryQuery {asset_id: "a".into(), from_ms: now-86400000, to_ms: now, include_containers: false, include_services: false, include_events: true};
+    let result = hub.query_monitor_history(&q).unwrap();
+    assert_eq!((result.host_series.len(),result.events.len(),result.gaps.len()), (5760,502,201));
+    let longer = hub.query_monitor_history(&MonitorHistoryQuery {from_ms: now-172800000, ..q}).unwrap();
+    assert!((longer.overall_coverage_ratio-0.5).abs()<0.001);
+    assert_eq!(desktop.get_monitor_hub_sync_config("a").unwrap().pending_count, 0);
 }
 
 #[test]

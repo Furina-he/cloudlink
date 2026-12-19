@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::db::Db;
+use crate::monitor::endpoint::scoped_endpoint;
 use crate::error::Result;
 use crate::model::asset::Asset;
 use crate::model::hub::{
@@ -128,9 +129,10 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
 
     // P15f：仅同步已授权且显式开启 Hub 同步的服务器运行状况、其关联站点检查与双端均授权的云去重关联
     let mut synced_monitor_assets = BTreeSet::new();
+    db.reconcile_monitor_scope(&allowed_assets)?;
     let mut monitor_servers = Vec::new();
-    let now_ms = crate::time::now_secs() * 1000;
-    let thirty_days_ms = 30_i64 * 86_400 * 1000;
+    // Independent, oldest-first queues. Bound each page across the whole inventory.
+    let limit = (1000 / assets.len().max(1)).max(1) as i64;
     for asset in &assets {
         if asset.as_server().is_none() {
             continue;
@@ -140,23 +142,10 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         let Some(status) = db.get_server_monitor(aid)? else {
             continue;
         };
-        if !sync_cfg.hub_sync_enabled && !status.hub_sync_enabled {
+        if !sync_cfg.hub_sync_enabled || !status.hub_sync_enabled {
             continue;
         }
-        let (last_ev_ms, last_sample_ms) = db.get_monitor_hub_sync_watermarks(aid)?;
-        // 留出 60s 安全重叠窗口，离线积压完整补传，Hub 侧按主键幂等去重
-        let since_sample = if last_sample_ms > 0 {
-            last_sample_ms.saturating_sub(60_000).max(now_ms - thirty_days_ms)
-        } else {
-            now_ms - thirty_days_ms
-        };
-        let since_event = if last_ev_ms > 0 {
-            last_ev_ms.saturating_sub(60_000).max(now_ms - thirty_days_ms)
-        } else {
-            now_ms - thirty_days_ms
-        };
-        let (host_raw, host_rollups, events, gaps) =
-            db.export_monitor_asset_for_hub(aid, since_sample, since_event)?;
+        let (host_raw, host_rollups, events, gaps) = db.export_monitor_asset_for_hub(aid, limit)?;
         synced_monitor_assets.insert(aid.to_string());
         monitor_servers.push(HubMonitorAssetSync {
             asset_id: aid.to_string(),
@@ -169,14 +158,11 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
     }
     let mut monitor_endpoints = Vec::new();
     let mut monitor_endpoint_checks = Vec::new();
-    for ep in db.list_monitor_endpoints()? {
-        if ep
-            .asset_id
-            .as_deref()
-            .is_some_and(|aid| synced_monitor_assets.contains(aid))
-        {
-            let checks = db.list_endpoint_check_results(&ep.id, now_ms - thirty_days_ms, now_ms, 200)?;
-            monitor_endpoint_checks.extend(checks);
+    let all_endpoints = db.list_monitor_endpoints()?;
+    let check_limit = (300 / all_endpoints.len().max(1)).max(1) as i64;
+    for ep in all_endpoints {
+        if let Some(ep) = scoped_endpoint(ep, |id| synced_monitor_assets.contains(id)) {
+            monitor_endpoint_checks.extend(db.pending_endpoint_checks(&ep, check_limit)?);
             monitor_endpoints.push(ep);
         }
     }
@@ -186,6 +172,9 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         .filter(|l| synced_monitor_assets.contains(&l.asset_id) && allowed_assets.contains(&l.cli_asset_id))
         .collect();
     let monitor = Some(HubMonitorSyncPayload {
+        page_id: crate::new_id("mpage"),
+        hub_id: hub_cfg.hub_id.clone(),
+        scope_revision: auth_revision,
         servers: monitor_servers,
         endpoints: monitor_endpoints,
         endpoint_checks: monitor_endpoint_checks,
@@ -303,6 +292,7 @@ pub fn build_hub_delta(db: &Db, now_iso: &str) -> Result<HubSyncDelta> {
         limit: 200,
     })?;
     Ok(HubSyncDelta {
+        monitor_page_id: None,
         sync_seq: hub_cfg.last_sync_seq,
         generated_at: now_iso.to_string(),
         deletions: db.hub_deletions()?,
@@ -463,8 +453,12 @@ pub fn apply_sync_bundle_on_hub(
         }
         if let Some(mon) = &bundle.monitor {
             for srv in &mon.servers {
-                if !incoming_asset_ids.contains(srv.asset_id.as_str()) {
-                    continue;
+                if !incoming_asset_ids.contains(srv.asset_id.as_str()) || srv.status.asset_id != srv.asset_id {
+                    return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+                }
+                if let Some(old) = db.get_server_monitor(&srv.asset_id)?
+                    && old.source_db_id.is_some() && old.source_db_id != srv.status.source_db_id {
+                    db.purge_hub_monitor_for_asset(&srv.asset_id)?;
                 }
                 db.upsert_hub_monitor_asset_sync(
                     &srv.asset_id,
@@ -476,24 +470,24 @@ pub fn apply_sync_bundle_on_hub(
                     now_iso,
                 )?;
             }
-            let incoming_ep_ids: BTreeSet<&str> = mon.endpoints.iter().map(|e| e.id.as_str()).collect();
-            for existing_ep in db.list_monitor_endpoints()? {
-                if !incoming_ep_ids.contains(existing_ep.id.as_str()) {
-                    let _ = db.delete_monitor_endpoint(&existing_ep.id);
-                }
+            let endpoints: HashMap<_,_> = mon.endpoints.iter().cloned()
+                .filter_map(|ep| scoped_endpoint(ep, |id| incoming_monitor_ids.contains(id)))
+                .map(|ep| (ep.id.clone(), ep)).collect();
+            for old in db.list_monitor_endpoints()? {
+                if !endpoints.contains_key(&old.id) { db.delete_monitor_endpoint(&old.id)?; }
             }
-            for ep in &mon.endpoints {
-                if ep
-                    .asset_id
-                    .as_deref()
-                    .is_some_and(|aid| incoming_monitor_ids.contains(aid))
-                {
-                    db.put_monitor_endpoint(ep)?;
-                }
+            for ep in endpoints.values() {
+                db.put_monitor_endpoint(ep)?;
+                db.prune_endpoint_checks(ep)?;
             }
             for check in &mon.endpoint_checks {
-                if incoming_ep_ids.contains(check.endpoint_id.as_str()) {
+                if endpoints.get(&check.endpoint_id).is_some_and(|ep| ep.locations.iter().any(|loc| loc.id == check.location_id && loc.kind == check.location_kind)) {
                     db.insert_endpoint_check_result(check)?;
+                } else { return Err(AppError::ipc(IpcErrorId::SettingsInvalid)); }
+            }
+            for old in db.list_monitor_cloud_links()? {
+                if !mon.cloud_links.iter().any(|link| link.asset_id == old.asset_id && incoming_monitor_ids.contains(link.asset_id.as_str()) && incoming_asset_ids.contains(link.cli_asset_id.as_str())) {
+                    db.delete_monitor_cloud_link(&old.asset_id)?;
                 }
             }
             for link in &mon.cloud_links {
@@ -573,7 +567,10 @@ pub fn apply_sync_bundle_on_hub(
     cfg.last_synced_at = Some(now_iso.to_string());
     db.put_hub_config(&cfg)?;
 
-    let delta = build_hub_delta(db, now_iso)?;
+    let mut delta = build_hub_delta(db, now_iso)?;
+    if auth_applied && let Some(page) = &bundle.monitor {
+        delta.monitor_page_id = Some(page.page_id.clone());
+    }
     tx.commit()?;
     Ok(HubSyncApplyOutcome {
         duplicate: false,
@@ -651,6 +648,16 @@ pub fn apply_revocation_on_hub(
             db.purge_hub_monitor_for_asset(&existing_aid)?;
         }
     }
+    for ep in db.list_monitor_endpoints()? {
+        let id = ep.id.clone();
+        if let Some(scoped) = scoped_endpoint(ep, |aid| still_allowed.contains(aid)) {
+            db.put_monitor_endpoint(&scoped)?;
+            db.prune_endpoint_checks(&scoped)?;
+        } else { db.delete_monitor_endpoint(&id)?; }
+    }
+    for link in db.list_monitor_cloud_links()? {
+        if !still_allowed.contains(&link.asset_id) || !still_allowed.contains(&link.cli_asset_id) { db.delete_monitor_cloud_link(&link.asset_id)?; }
+    }
     Ok(next)
 }
 
@@ -716,11 +723,6 @@ pub fn apply_hub_delta_on_desktop(
     cfg.last_sync_seq = cfg.last_sync_seq.max(delta.sync_seq);
     cfg.last_synced_at = Some(now_iso.to_string());
     db.put_hub_config(&cfg)?;
-    for sync_cfg in db.list_monitor_hub_sync_configs()? {
-        if sync_cfg.hub_sync_enabled {
-            let _ = db.mark_monitor_hub_synced(&sync_cfg.asset_id, now_iso);
-        }
-    }
     tx.commit()?;
     Ok(conflicts)
 }

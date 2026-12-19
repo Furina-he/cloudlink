@@ -24,7 +24,7 @@ use crate::hub::crypto::{
 };
 use crate::hub::protocol::{
     HubCredentialPushRequest, HubPairHttpRequest, HubPairHttpResponse, HubRevocationPayload,
-    HubSyncBundle, HubSyncDelta, HubWsFrame, TaskReconcileItem,
+    HubMonitorSyncPayload, HubSyncBundle, HubSyncDelta, HubWsFrame, TaskReconcileItem,
 };
 use crate::hub::sync::{
     apply_hub_delta_on_desktop, apply_task_reconciliation, build_desktop_sync_bundle,
@@ -516,7 +516,7 @@ async fn run_single_ws_connection(
                 send_ws_frame(&mut sink, &frame).await?;
             }
             _ = heartbeat.tick() => {
-                if let Some((_, sent)) = &pending {
+                if let Some((_, sent, _)) = &pending {
                     if sent.elapsed() >= Duration::from_secs(20) {
                         return Err("sync-ack-timeout".into());
                     }
@@ -568,22 +568,25 @@ async fn run_single_ws_connection(
                                 ..
                             } => {
                                 let now_iso = crate::time::now_rfc3339();
-                                if pending.as_ref().is_none_or(|(id, _)| id != &delivery_id) {
+                                if pending.as_ref().is_none_or(|(id, _, _)| id != &delivery_id) {
                                     continue;
                                 }
-                                let local_conflicts = {
+                                let (local_conflicts, more) = {
                                     let guard = db.lock().map_err(|_| "db-lock".to_string())?;
                                     let found = apply_hub_delta_on_desktop(&guard, &delta, &format!("delta_{delivery_id}"), &now_iso)
                                         .map_err(|_| "sync-apply-failed".to_string())?;
                                     guard.ack_hub_sync(&acked_revocation_ids, &now_iso)
                                         .map_err(|_| "sync-ack-failed".to_string())?;
                                     crate::memory::retry_pending_sync(&mcp_ctx.paths, &guard, crate::time::now_secs());
-                                    found
+                                    let more = if let Some((_, _, Some(page))) = &pending {
+                                        guard.ack_monitor_page(page, &delta, &now_iso).map_err(|_| "monitor-ack-failed".to_string())?
+                                    } else { false };
+                                    (found, more)
                                 };
-                                pending = None;
+                                pending = if more { Some(push_sync_over_ws(&mut sink, db).await?) } else { None };
                                 if let Ok(mut g) = status.lock() {
                                     g.last_synced_at = Some(now_iso);
-                                    g.sync_state = if !requests.sync.is_empty() {
+                                    g.sync_state = if more || !requests.sync.is_empty() {
                                         HubSyncState::PendingSync
                                     } else if !conflicts.is_empty() || !local_conflicts.is_empty() {
                                         HubSyncState::Conflict
@@ -661,7 +664,7 @@ where
 async fn push_sync_over_ws<S>(
     sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, WsMessage>,
     db: &Arc<Mutex<Db>>,
-) -> std::result::Result<(String, std::time::Instant), String>
+) -> std::result::Result<(String, std::time::Instant, Option<HubMonitorSyncPayload>), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -676,7 +679,8 @@ where
         bundle,
     };
     send_ws_frame(sink, &frame).await?;
-    Ok((delivery_id, std::time::Instant::now()))
+    let HubWsFrame::SyncPush { bundle, .. } = frame else { unreachable!() };
+    Ok((delivery_id, std::time::Instant::now(), bundle.monitor))
 }
 
 fn reconcile_local_tasks(

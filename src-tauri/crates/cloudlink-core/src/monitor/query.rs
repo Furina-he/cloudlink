@@ -173,15 +173,13 @@ pub fn query_authorized_monitor_overview_at(
     let all_endpoints = db.list_monitor_endpoints()?;
     let mut endpoints = Vec::new();
     for ep in all_endpoints {
-        if let Some(allow) = allowed_asset_ids {
-            let allowed = ep
-                .asset_id
-                .as_ref()
-                .is_some_and(|aid| allow.contains(aid));
-            if !allowed {
-                continue;
+        let ep = match allowed_asset_ids {
+            Some(scope) => {
+                let Some(ep) = crate::monitor::endpoint::scoped_endpoint(ep, |id| scope.contains(id)) else { continue; };
+                ep
             }
-        }
+            None => ep,
+        };
         endpoints.push(build_endpoint_overview(db, ep, from_ms, now_ms)?);
     }
 

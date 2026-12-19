@@ -93,6 +93,19 @@ CREATE TABLE IF NOT EXISTS monitor_hub_sync_state (
 );
 "#;
 
+pub const MONITOR_RECEIPTS_MIGRATION: &str = r#"
+ALTER TABLE monitor_host_raw ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE monitor_host_rollups ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE monitor_events ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE monitor_gaps ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE monitor_endpoint_checks ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX pending_raw ON monitor_host_raw(asset_id, collected_at_ms, sample_id) WHERE delivered=0;
+CREATE INDEX pending_rollup ON monitor_host_rollups(asset_id, bucket_start_ms, layer) WHERE delivered=0;
+CREATE INDEX pending_event ON monitor_events(asset_id, observed_at_ms, event_id) WHERE delivered=0;
+CREATE INDEX pending_gap ON monitor_gaps(asset_id, start_ms, gap_id) WHERE delivered=0;
+CREATE INDEX pending_check ON monitor_endpoint_checks(endpoint_id, checked_at_ms, location_id, check_id) WHERE delivered=0;
+"#;
+
 impl Db {
     // ---- P15c Alerts & Notification Prefs ----
 
@@ -322,7 +335,9 @@ impl Db {
 
     pub fn put_monitor_endpoint(&self, ep: &MonitorEndpoint) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO monitor_endpoints(id, asset_id, project_id, name, url, enabled, updated_at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO monitor_endpoints(id, asset_id, project_id, name, url, enabled, updated_at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET asset_id=excluded.asset_id, project_id=excluded.project_id, name=excluded.name,
+             url=excluded.url, enabled=excluded.enabled, updated_at=excluded.updated_at, json=excluded.json",
             params![
                 ep.id,
                 ep.asset_id,
@@ -356,6 +371,15 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn visible_endpoint_checks(&self, ep: &MonitorEndpoint, from: i64, to: i64) -> Result<Vec<EndpointCheckResult>> {
+        let ids: Vec<_> = ep.locations.iter().map(|l| &l.id).collect();
+        let mut stmt = self.conn.prepare("SELECT json FROM monitor_endpoint_checks WHERE endpoint_id=?1
+            AND checked_at_ms BETWEEN ?2 AND ?3 AND location_id IN (SELECT value FROM json_each(?4))
+            ORDER BY checked_at_ms, check_id")?;
+        let rows = stmt.query_map(params![ep.id, from, to, to_json(&ids)?], |r| r.get::<_, String>(0))?;
+        rows.map(|row| from_json(&row?)).collect()
     }
 
     pub fn list_endpoint_check_results(
@@ -505,8 +529,7 @@ impl Db {
     pub fn export_monitor_asset_for_hub(
         &self,
         asset_id: &str,
-        since_sample_ms: i64,
-        since_event_ms: i64,
+        limit: i64,
     ) -> Result<(
         Vec<HostSample>,
         Vec<HostRollupSample>,
@@ -514,40 +537,36 @@ impl Db {
         Vec<CollectionGap>,
     )> {
         let mut raw_stmt = self.conn.prepare(
-            "SELECT json FROM monitor_host_raw WHERE asset_id = ?1 AND collected_at_ms >= ?2 ORDER BY collected_at_ms DESC, sample_id DESC LIMIT 1500",
+            "SELECT json FROM monitor_host_raw WHERE asset_id = ?1 AND delivered=0 ORDER BY collected_at_ms, sample_id LIMIT ?2",
         )?;
         let mut host_raw = Vec::new();
-        for row in raw_stmt.query_map(params![asset_id, since_sample_ms], |r| r.get::<_, String>(0))? {
+        for row in raw_stmt.query_map(params![asset_id, limit], |r| r.get::<_, String>(0))? {
             host_raw.push(from_json(&row?)?);
         }
-        host_raw.reverse();
 
         let mut rollup_stmt = self.conn.prepare(
-            "SELECT json FROM monitor_host_rollups WHERE asset_id = ?1 AND bucket_start_ms >= ?2 ORDER BY bucket_start_ms DESC, layer ASC LIMIT 2000",
+            "SELECT json FROM monitor_host_rollups WHERE asset_id = ?1 AND delivered=0 ORDER BY bucket_start_ms, layer LIMIT ?2",
         )?;
         let mut host_rollups = Vec::new();
-        for row in rollup_stmt.query_map(params![asset_id, since_sample_ms], |r| r.get::<_, String>(0))? {
+        for row in rollup_stmt.query_map(params![asset_id, limit], |r| r.get::<_, String>(0))? {
             host_rollups.push(from_json(&row?)?);
         }
-        host_rollups.reverse();
 
         let mut ev_stmt = self.conn.prepare(
-            "SELECT json FROM monitor_events WHERE asset_id = ?1 AND observed_at_ms >= ?2 ORDER BY observed_at_ms DESC, event_id DESC LIMIT 500",
+            "SELECT json FROM monitor_events WHERE asset_id = ?1 AND delivered=0 ORDER BY observed_at_ms, event_id LIMIT ?2",
         )?;
         let mut events = Vec::new();
-        for row in ev_stmt.query_map(params![asset_id, since_event_ms], |r| r.get::<_, String>(0))? {
+        for row in ev_stmt.query_map(params![asset_id, limit], |r| r.get::<_, String>(0))? {
             events.push(from_json(&row?)?);
         }
-        events.reverse();
 
         let mut gap_stmt = self.conn.prepare(
-            "SELECT json FROM monitor_gaps WHERE asset_id = ?1 AND end_ms >= ?2 ORDER BY start_ms DESC, gap_id DESC LIMIT 200",
+            "SELECT json FROM monitor_gaps WHERE asset_id = ?1 AND delivered=0 ORDER BY start_ms, gap_id LIMIT ?2",
         )?;
         let mut gaps = Vec::new();
-        for row in gap_stmt.query_map(params![asset_id, since_event_ms], |r| r.get::<_, String>(0))? {
+        for row in gap_stmt.query_map(params![asset_id, limit], |r| r.get::<_, String>(0))? {
             gaps.push(from_json(&row?)?);
         }
-        gaps.reverse();
 
         Ok((host_raw, host_rollups, events, gaps))
     }
@@ -666,38 +685,100 @@ impl Db {
             "DELETE FROM monitor_service_lifecycle WHERE asset_id = ?1",
             "DELETE FROM monitor_cloud_links WHERE asset_id = ?1 OR cli_asset_id = ?1",
             "DELETE FROM monitor_hub_sync_state WHERE asset_id = ?1",
-            "DELETE FROM monitor_endpoints WHERE asset_id = ?1",
         ] {
             self.conn.execute(sql, params![asset_id])?;
         }
         Ok(())
     }
 
-    /// 桌面端收到 Hub 同步回执后推进该资产的监控增量水位，并清零待补传计数。
-    pub fn mark_monitor_hub_synced(&self, asset_id: &str, now_iso: &str) -> Result<()> {
-        let mut cfg = self.get_monitor_hub_sync_config(asset_id)?;
-        if !cfg.hub_sync_enabled {
-            return Ok(());
+    // Mark only the rows represented by this exact, acknowledged page. Late backfill stays pending
+    // even if its timestamp precedes every row in the page. A revised bucket must be sent again.
+    pub fn ack_monitor_page(&self, page: &crate::hub::protocol::HubMonitorSyncPayload, delta: &crate::hub::protocol::HubSyncDelta, now_iso: &str) -> Result<bool> {
+        if page.page_id.is_empty() || delta.monitor_page_id.as_deref() != Some(page.page_id.as_str())
+            || self.get_hub_auth_revision()? != page.scope_revision || self.get_hub_config()?.hub_id != page.hub_id {
+            return Ok(false);
         }
-        let max_raw: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(collected_at_ms), 0) FROM monitor_host_raw WHERE asset_id = ?1",
-            params![asset_id],
-            |r| r.get(0),
-        )?;
-        let max_rollup: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(bucket_start_ms), 0) FROM monitor_host_rollups WHERE asset_id = ?1",
-            params![asset_id],
-            |r| r.get(0),
-        )?;
-        let max_ev: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(observed_at_ms), 0) FROM monitor_events WHERE asset_id = ?1",
-            params![asset_id],
-            |r| r.get(0),
-        )?;
-        cfg.last_pushed_at = Some(now_iso.to_string());
-        cfg.pending_count = 0;
-        cfg.offline_visible = true;
-        self.put_monitor_hub_sync_config(&cfg, max_ev, max_raw.max(max_rollup))?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut more = false;
+        for server in &page.servers {
+            let id = &server.asset_id;
+            let mut cfg = self.get_monitor_hub_sync_config(id)?;
+            if !cfg.hub_sync_enabled { continue; }
+            for sample in &server.host_raw {
+                tx.prepare_cached("UPDATE monitor_host_raw SET delivered=1 WHERE asset_id=?1 AND collected_at_ms=?2 AND sample_id=?3 AND json=?4")?
+                    .execute(params![id, sample.collected_at_ms, sample.sample_id, to_json(sample)?])?;
+            }
+            for bucket in &server.host_rollups {
+                tx.prepare_cached("UPDATE monitor_host_rollups SET delivered=1 WHERE asset_id=?1 AND layer=?2 AND bucket_start_ms=?3 AND rollup_revision=?4")?
+                    .execute(params![id, bucket.layer.as_str(), bucket.bucket_start_ms, bucket.rollup_revision as i64])?;
+            }
+            for event in &server.events {
+                tx.prepare_cached("UPDATE monitor_events SET delivered=1 WHERE asset_id=?1 AND observed_at_ms=?2 AND event_id=?3")?
+                    .execute(params![id, event.observed_at_ms, event.event_id])?;
+            }
+            for gap in &server.gaps {
+                tx.prepare_cached("UPDATE monitor_gaps SET delivered=1 WHERE asset_id=?1 AND start_ms=?2 AND gap_id=?3 AND end_ms=?4")?
+                    .execute(params![id, gap.start_ms, gap.gap_id, gap.end_ms])?;
+            }
+            cfg.pending_count = tx.query_row(
+                "SELECT (SELECT count(*) FROM monitor_host_raw WHERE asset_id=?1 AND delivered=0)
+                      + (SELECT count(*) FROM monitor_host_rollups WHERE asset_id=?1 AND delivered=0)
+                      + (SELECT count(*) FROM monitor_events WHERE asset_id=?1 AND delivered=0)
+                      + (SELECT count(*) FROM monitor_gaps WHERE asset_id=?1 AND delivered=0)", [id], |r| r.get(0))?;
+            more |= cfg.pending_count > 0;
+            cfg.last_pushed_at = Some(now_iso.to_string());
+            cfg.offline_visible = true;
+            self.put_monitor_hub_sync_config(&cfg, 0, 0)?;
+        }
+        for check in &page.endpoint_checks {
+            tx.prepare_cached("UPDATE monitor_endpoint_checks SET delivered=1 WHERE endpoint_id=?1 AND location_id=?2 AND checked_at_ms=?3 AND check_id=?4")?
+                .execute(params![check.endpoint_id, check.location_id, check.checked_at_ms, check.check_id])?;
+        }
+        for ep in &page.endpoints {
+            more |= !self.pending_endpoint_checks(ep, 1)?.is_empty();
+        }
+        tx.commit()?;
+        Ok(more)
+    }
+
+    pub fn pending_endpoint_checks(&self, ep: &MonitorEndpoint, limit: i64) -> Result<Vec<EndpointCheckResult>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM monitor_endpoint_checks WHERE endpoint_id=?1 AND delivered=0
+             AND location_id IN (SELECT value FROM json_each(?2)) ORDER BY checked_at_ms, location_id, check_id LIMIT ?3")?;
+        let ids: Vec<_> = ep.locations.iter().map(|loc| &loc.id).collect();
+        let rows = stmt.query_map(params![ep.id, to_json(&ids)?, limit], |r| r.get::<_, String>(0))?;
+        rows.map(|row| from_json(&row?)).collect()
+    }
+
+    pub fn reconcile_monitor_scope(&self, ids: &std::collections::BTreeSet<String>) -> Result<()> {
+        let hub_id = self.get_hub_config()?.hub_id;
+        let previous: (Option<String>, std::collections::BTreeSet<String>) = self.get_kv("monitor_delivery_scope")?.unwrap_or_default();
+        if previous.0 == hub_id && &previous.1 == ids { return Ok(()); }
+        let tx = self.conn.unchecked_transaction()?;
+        for id in ids {
+            if previous.0 != hub_id || !previous.1.contains(id) { self.reset_monitor_delivery(id)?; }
+        }
+        self.put_kv("monitor_delivery_scope", &(hub_id, ids))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reset_monitor_delivery(&self, id: &str) -> Result<()> {
+        for sql in [
+            "UPDATE monitor_host_raw SET delivered=0 WHERE asset_id=?1 AND delivered=1",
+            "UPDATE monitor_host_rollups SET delivered=0 WHERE asset_id=?1 AND delivered=1",
+            "UPDATE monitor_events SET delivered=0 WHERE asset_id=?1 AND delivered=1",
+            "UPDATE monitor_gaps SET delivered=0 WHERE asset_id=?1 AND delivered=1",
+            "UPDATE monitor_endpoint_checks SET delivered=0 WHERE delivered=1 AND endpoint_id IN
+             (SELECT id FROM monitor_endpoints ep WHERE ep.asset_id=?1 OR EXISTS
+             (SELECT 1 FROM json_each(ep.json, '$.locations') loc WHERE json_extract(loc.value, '$.assetId')=?1))",
+        ] { self.conn.execute(sql, [id])?; }
+        Ok(())
+    }
+
+    pub fn prune_endpoint_checks(&self, ep: &MonitorEndpoint) -> Result<()> {
+        let ids: Vec<_> = ep.locations.iter().map(|l| &l.id).collect();
+        self.conn.execute("DELETE FROM monitor_endpoint_checks WHERE endpoint_id=?1 AND location_id NOT IN (SELECT value FROM json_each(?2))", params![ep.id, to_json(&ids)?])?;
         Ok(())
     }
 }

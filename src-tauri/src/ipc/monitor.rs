@@ -861,6 +861,18 @@ impl Backend {
         if name.is_empty() || name.len() > 80 || !is_valid_endpoint_url(url) || req.locations.is_empty() {
             return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
         }
+        let mut ids = HashSet::new();
+        for loc in &req.locations {
+            if loc.id.trim().is_empty()
+                || !ids.insert(&loc.id)
+                || (loc.kind == EndpointLocationKind::Probe && loc.asset_id.is_none())
+            {
+                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            }
+            if let Some(id) = &loc.asset_id {
+                self.require_server(id)?;
+            }
+        }
         let now = crate::time::now_rfc3339();
         let ep = {
             let db = self.database()?;
@@ -870,6 +882,15 @@ impl Backend {
                 .map(|id| db.get_monitor_endpoint(id))
                 .transpose()?
                 .flatten();
+            if let Some(prior) = &existing
+                && prior.locations.iter().any(|old| {
+                    req.locations
+                        .iter()
+                        .any(|new| new.id == old.id && (new.kind != old.kind || new.asset_id != old.asset_id))
+                })
+            {
+                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            }
             let ep = MonitorEndpoint {
                 id: existing
                     .as_ref()
@@ -877,7 +898,9 @@ impl Backend {
                     .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::generate())),
                 name: name.to_string(),
                 url: url.to_string(),
-                asset_id: req.asset_id,
+                asset_id: req
+                    .asset_id
+                    .or_else(|| req.locations.iter().find_map(|l| l.asset_id.clone())),
                 project_id: req.project_id,
                 expected_status: req.expected_status.unwrap_or(200).clamp(100, 599),
                 timeout_ms: req.timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000),
@@ -989,13 +1012,18 @@ impl Backend {
             db.put_server_monitor(&status)?;
 
             let mut cfg = db.get_monitor_hub_sync_config(&server.id)?;
-            let (ev_wm, r_wm) = db.get_monitor_hub_sync_watermarks(&server.id)?;
+            if cfg.hub_sync_enabled != req.enabled {
+                db.reset_monitor_delivery(&server.id)?;
+                db.bump_hub_auth_revision()?;
+                cfg.last_pushed_at = None;
+            }
             cfg.hub_sync_enabled = req.enabled;
             cfg.offline_visible = req.enabled;
-            db.put_monitor_hub_sync_config(&cfg, ev_wm, r_wm)?;
+            db.put_monitor_hub_sync_config(&cfg, 0, 0)?;
             (status, cfg)
         };
         self.emit_monitor_changed(&status);
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorHubSyncUpdated,

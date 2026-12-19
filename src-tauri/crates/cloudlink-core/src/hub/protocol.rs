@@ -95,6 +95,12 @@ pub struct HubMonitorAssetSync {
 #[serde(rename_all = "camelCase")]
 pub struct HubMonitorSyncPayload {
     #[serde(default)]
+    pub page_id: String,
+    #[serde(default)]
+    pub scope_revision: u64,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+    #[serde(default)]
     pub servers: Vec<HubMonitorAssetSync>,
     #[serde(default)]
     pub endpoints: Vec<MonitorEndpoint>,
@@ -108,6 +114,8 @@ pub struct HubMonitorSyncPayload {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSyncDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_page_id: Option<String>,
     pub sync_seq: u64,
     pub generated_at: String,
     #[serde(default)]

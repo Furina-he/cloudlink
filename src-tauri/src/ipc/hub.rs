@@ -601,51 +601,61 @@ impl Backend {
         let Some(secret) = self.read_hub_pairing_secret()? else {
             return Err(AppError::ipc(IpcErrorId::HubNotConfigured));
         };
-        let now_iso = crate::time::now_rfc3339();
-        let bundle = {
-            let db = self.database()?;
-            build_desktop_sync_bundle(&db, &now_iso)?
-        };
         let (device_id, _) = local_device_identity(self.paths.isolated);
-        let delivery_id = crate::new_id("dlv");
         let rt = self.remote.ensure_runtime()?;
-        let outcome = rt.block_on(sync_with_hub_http(
-            &hub_url,
-            &hub_id,
-            &secret,
-            &device_id,
-            &delivery_id,
-            &bundle,
-        ))?;
+        let mut mem_changed = false;
+        let mut task_changed = false;
+        let outcome = loop {
+            let now_iso = crate::time::now_rfc3339();
+            let bundle = {
+                let db = self.database()?;
+                build_desktop_sync_bundle(&db, &now_iso)?
+            };
+            let delivery_id = crate::new_id("dlv");
+            let outcome = rt.block_on(sync_with_hub_http(
+                &hub_url,
+                &hub_id,
+                &secret,
+                &device_id,
+                &delivery_id,
+                &bundle,
+            ))?;
 
-        let _edit = self.edit()?;
-        let synced_at = crate::time::now_rfc3339();
-        let (mem_changed, task_changed) = {
-            let db = self.database()?;
-            let delta_delivery = crate::new_id("hdelta");
-            let _ = apply_hub_delta_on_desktop(&db, &outcome.delta, &delta_delivery, &synced_at)?;
-            db.ack_hub_sync(&outcome.acked_revocation_ids, &synced_at)?;
-            cloudlink_core::memory::retry_pending_sync(&self.paths, &db, crate::time::now_secs());
-            for mut srv in db.list_offline_servers()? {
-                if srv.sync_state == HubSyncState::PendingSync {
-                    srv.sync_state = HubSyncState::Synced;
-                    db.upsert_offline_server(&srv)?;
+            let _edit = self.edit()?;
+            let synced_at = crate::time::now_rfc3339();
+            let more = {
+                let db = self.database()?;
+                let delta_delivery = crate::new_id("hdelta");
+                let _ = apply_hub_delta_on_desktop(&db, &outcome.delta, &delta_delivery, &synced_at)?;
+                db.ack_hub_sync(&outcome.acked_revocation_ids, &synced_at)?;
+                cloudlink_core::memory::retry_pending_sync(&self.paths, &db, crate::time::now_secs());
+                for mut srv in db.list_offline_servers()? {
+                    if srv.sync_state == HubSyncState::PendingSync {
+                        srv.sync_state = HubSyncState::Synced;
+                        db.upsert_offline_server(&srv)?;
+                    }
                 }
-            }
-            for mut cloud in db.list_offline_clouds()? {
-                if cloud.sync_state == HubSyncState::PendingSync {
-                    cloud.sync_state = HubSyncState::Synced;
-                    db.upsert_offline_cloud(&cloud)?;
+                for mut cloud in db.list_offline_clouds()? {
+                    if cloud.sync_state == HubSyncState::PendingSync {
+                        cloud.sync_state = HubSyncState::Synced;
+                        db.upsert_offline_cloud(&cloud)?;
+                    }
                 }
+                let mut next_cfg = db.get_hub_config()?;
+                next_cfg.last_sync_seq = next_cfg.last_sync_seq.max(outcome.applied_seq);
+                next_cfg.last_synced_at = Some(synced_at.clone());
+                db.put_hub_config(&next_cfg)?;
+                mem_changed |= !outcome.delta.memory_entries.is_empty();
+                task_changed |= !outcome.delta.tasks.is_empty();
+                if let Some(page) = &bundle.monitor {
+                    db.ack_monitor_page(page, &outcome.delta, &synced_at)?
+                } else {
+                    false
+                }
+            };
+            if !more {
+                break outcome;
             }
-            let mut next_cfg = db.get_hub_config()?;
-            next_cfg.last_sync_seq = next_cfg.last_sync_seq.max(outcome.applied_seq);
-            next_cfg.last_synced_at = Some(synced_at.clone());
-            db.put_hub_config(&next_cfg)?;
-            (
-                !outcome.delta.memory_entries.is_empty(),
-                !outcome.delta.tasks.is_empty(),
-            )
         };
         self.activity(
             ActivityKind::Hub,
@@ -654,7 +664,6 @@ impl Backend {
             params! {"conflicts" => outcome.conflicts.len() as i64},
             true,
         )?;
-        drop(_edit);
 
         if mem_changed {
             self.emit_memory_snapshot(false);

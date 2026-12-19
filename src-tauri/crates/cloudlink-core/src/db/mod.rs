@@ -166,6 +166,8 @@ const MIGRATIONS: &[&str] = &[
     monitor::HISTORY_MIGRATION,
     // v19: P15c-g alerts, watched services, container lifecycle events, endpoints, cloud dedup links & Hub sync state.
     monitor::HEALTH_SUITE_MIGRATION,
+    // v20: old timestamp watermarks may have skipped pages. Replay retained history once.
+    monitor_suite::MONITOR_RECEIPTS_MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

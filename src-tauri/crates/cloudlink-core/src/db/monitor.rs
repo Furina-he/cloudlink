@@ -464,13 +464,13 @@ impl Db {
         let tx = self.conn.unchecked_transaction()?;
         if let Some(sample) = &report.latest_sample {
             tx.execute(
-                "INSERT OR REPLACE INTO monitor_host_raw(asset_id, collected_at_ms, sample_id, json) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR IGNORE INTO monitor_host_raw(asset_id, collected_at_ms, sample_id, json) VALUES (?1, ?2, ?3, ?4)",
                 params![asset_id, sample.collected_at_ms, sample.sample_id, to_json(sample)?],
             )?;
         }
         for ev in recent_events {
             tx.execute(
-                "INSERT OR REPLACE INTO monitor_events(asset_id, observed_at_ms, event_id, seq, kind, severity, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR IGNORE INTO monitor_events(asset_id, observed_at_ms, event_id, seq, kind, severity, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     asset_id,
                     ev.observed_at_ms,
@@ -512,7 +512,7 @@ impl Db {
         match stream {
             SyncStreamKind::HostRaw => {
                 let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO monitor_host_raw(asset_id, collected_at_ms, sample_id, json) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT OR IGNORE INTO monitor_host_raw(asset_id, collected_at_ms, sample_id, json) VALUES (?1, ?2, ?3, ?4)",
                 )?;
                 for val in items {
                     let item: HostSample = serde_json::from_value(val.clone())?;
@@ -527,7 +527,9 @@ impl Db {
             }
             SyncStreamKind::Host1m | SyncStreamKind::Host5m => {
                 let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO monitor_host_rollups(asset_id, layer, bucket_start_ms, rollup_revision, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO monitor_host_rollups(asset_id, layer, bucket_start_ms, rollup_revision, json) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(asset_id, layer, bucket_start_ms) DO UPDATE SET rollup_revision=excluded.rollup_revision, json=excluded.json, delivered=0
+                     WHERE monitor_host_rollups.json <> excluded.json",
                 )?;
                 for val in items {
                     let item: HostRollupSample = serde_json::from_value(val.clone())?;
@@ -591,7 +593,7 @@ impl Db {
             }
             SyncStreamKind::Events => {
                 let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO monitor_events(asset_id, observed_at_ms, event_id, seq, kind, severity, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT OR IGNORE INTO monitor_events(asset_id, observed_at_ms, event_id, seq, kind, severity, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
                 for val in items {
                     let item: MonitorEvent = serde_json::from_value(val.clone())?;
@@ -609,7 +611,7 @@ impl Db {
             }
             SyncStreamKind::Gaps => {
                 let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO monitor_gaps(asset_id, start_ms, end_ms, gap_id, seq, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR IGNORE INTO monitor_gaps(asset_id, start_ms, end_ms, gap_id, seq, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 for val in items {
                     let item: CollectionGap = serde_json::from_value(val.clone())?;
@@ -656,12 +658,20 @@ impl Db {
         let host_5m = self.load_cached_host_rollups(&query.asset_id, MetricLayer::Rollup5m, from_ms, to_ms)?;
         let host_series = stitch_tiered_host_series(from_ms, to_ms, &host_raw, &host_1m, &host_5m);
 
-        let overall_coverage_ratio = if host_series.is_empty() {
-            0.0
-        } else {
-            let sum: f64 = host_series.iter().map(|p| p.coverage_ratio).sum();
-            (sum / (host_series.len() as f64)).clamp(0.0, 1.0)
-        };
+        // A raw point covers one sampling interval. Clip overlaps, partial buckets and window edges.
+        let mut covered_ms = 0.0;
+        let mut next_ms = from_ms;
+        for point in &host_series {
+            let start = next_ms.max(point.bucket_start_ms);
+            let end = if point.layer == MetricLayer::Raw {
+                point.bucket_start_ms.saturating_add(crate::monitor_contract::PROBE_DEFAULT_INTERVAL_SECS as i64 * 1000)
+            } else { point.bucket_end_ms }.min(to_ms);
+            if end > start {
+                covered_ms += (end - start) as f64 * point.coverage_ratio.clamp(0.0, 1.0);
+                next_ms = end;
+            }
+        }
+        let overall_coverage_ratio = (covered_ms / to_ms.saturating_sub(from_ms).max(1) as f64).clamp(0.0, 1.0);
 
         let containers = if query.include_containers {
             self.load_cached_containers(&query.asset_id, from_ms, to_ms)?
@@ -721,7 +731,8 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT json FROM monitor_host_rollups WHERE asset_id = ?1 AND layer = ?2 AND bucket_start_ms >= ?3 AND bucket_start_ms <= ?4 ORDER BY bucket_start_ms ASC",
         )?;
-        let rows = stmt.query_map(params![asset_id, layer.as_str(), from_ms, to_ms], |r| {
+        let width = if layer == MetricLayer::Rollup1m { 60_000 } else { 300_000 };
+        let rows = stmt.query_map(params![asset_id, layer.as_str(), from_ms.saturating_sub(width - 1), to_ms], |r| {
             r.get::<_, String>(0)
         })?;
         let mut out = Vec::new();

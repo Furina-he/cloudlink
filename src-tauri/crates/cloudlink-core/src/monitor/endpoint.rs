@@ -444,13 +444,29 @@ pub fn parse_remote_endpoint_output(
 }
 
 /// 组装单个网站/接口的本机 + 外部检查摘要、覆盖率与缺口计数。
+/// Legacy endpoints may associate local checks with the original owner. External checks always
+/// belong to their own server, even when it is the only server visible to the caller.
+pub fn scoped_endpoint(mut ep: MonitorEndpoint, allowed: impl Fn(&str) -> bool) -> Option<MonitorEndpoint> {
+    let owner = ep.asset_id.as_deref();
+    ep.locations.retain(|loc| {
+        let id = if loc.kind == EndpointLocationKind::Local { loc.asset_id.as_deref().or(owner) } else { loc.asset_id.as_deref() };
+        id.is_some_and(&allowed)
+    });
+    if ep.locations.is_empty() { return None; }
+    if !owner.is_some_and(allowed) {
+        ep.asset_id = ep.locations.iter().find_map(|loc| loc.asset_id.clone());
+    }
+    ep.project_id = None;
+    Some(ep)
+}
+
 pub fn build_endpoint_overview(
     db: &Db,
     endpoint: MonitorEndpoint,
     from_ms: i64,
     to_ms: i64,
 ) -> Result<EndpointOverviewItem> {
-    let recent_checks = db.list_endpoint_check_results(&endpoint.id, from_ms, to_ms, 200)?;
+    let recent_checks = db.visible_endpoint_checks(&endpoint, from_ms, to_ms)?;
     let mut latest_by_loc: HashMap<String, EndpointCheckResult> = HashMap::new();
     for chk in &recent_checks {
         let replace = latest_by_loc
@@ -502,6 +518,8 @@ pub fn build_endpoint_overview(
         f64::from(ok_count) / f64::from(valid_count)
     };
 
+    let mut recent_checks = recent_checks;
+    recent_checks.drain(..recent_checks.len().saturating_sub(200));
     Ok(EndpointOverviewItem {
         endpoint,
         latest_local,
