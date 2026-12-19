@@ -368,6 +368,14 @@ impl Db {
         raw.map(|s| from_json(&s)).transpose()
     }
 
+    pub fn endpoint_location_has_history(&self, endpoint_id: &str, location_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM monitor_endpoint_checks WHERE endpoint_id=?1 AND location_id=?2)",
+            params![endpoint_id, location_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn put_monitor_endpoint(&self, ep: &MonitorEndpoint) -> Result<()> {
         self.conn.execute(
             "INSERT INTO monitor_endpoints(id, asset_id, project_id, name, url, enabled, updated_at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)

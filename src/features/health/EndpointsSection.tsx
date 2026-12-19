@@ -32,7 +32,7 @@ function outcomeTone(outcome?: EndpointCheckResult["outcome"]): DotTone {
 }
 
 function checkResultText(res?: EndpointCheckResult): string {
-  if (!res) return "尚未检查"
+  if (!res) return copy.health.endpoints.notChecked
   const label = copy.health.endpoints.outcome[res.outcome]
   const statusPart = res.httpStatus != null ? `${res.httpStatus}` : label
   const latencyPart = res.latencyMs != null ? `${res.latencyMs} ms` : ""
@@ -57,7 +57,7 @@ export function EndpointsSection({
     setCheckingId(id)
     try {
       await useMonitorStore.getState().runEndpointCheck(id)
-      toast.add({ title: "已完成本机与外部检查", type: "success" })
+      toast.add({ title: eCopy.checked, type: "success" })
     } catch (e) {
       toastError(e)
     } finally {
@@ -97,7 +97,10 @@ export function EndpointsSection({
           endpoints.map((item) => {
             const ep = item.endpoint
             const certDays =
-              item.latestLocal?.certDaysRemaining ?? item.latestExternal[0]?.certDaysRemaining
+              [item.latestLocal, ...item.latestExternal]
+                .map((check) => check?.certDaysRemaining)
+                .filter((days): days is number => days != null)
+                .sort((a, b) => a - b)[0]
             const worstTone: DotTone =
               outcomeTone(item.latestLocal?.outcome) === "err" ||
               item.latestExternal.some((r) => outcomeTone(r.outcome) === "err")
@@ -121,15 +124,18 @@ export function EndpointsSection({
                 }
                 hint={
                   <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-                    <span>
-                      {eCopy.localLabel}：{checkResultText(item.latestLocal)}
-                    </span>
-                    {item.latestExternal.map((ext) => (
-                      <span key={ext.locationId}>
-                        · {eCopy.externalLabel}（{ext.locationLabel}）：{checkResultText(ext)}
-                      </span>
-                    ))}
-                    <span>· {eCopy.coverage(item.coverageRatio, item.gapCount)}</span>
+                    {ep.locations.map((location) => {
+                      const local = location.kind === "local"
+                      const result = local ? item.latestLocal : item.latestExternal.find((r) => r.locationId === location.id)
+                      return (
+                        <span key={location.id}>
+                          {local ? eCopy.localLabel : eCopy.externalLocation(location.label)}：{checkResultText(result)}
+                        </span>
+                      )
+                    })}
+                    {item.recentChecks.some((result) => result.outcome !== "checker-offline") && (
+                      <span>{eCopy.coverage(item.coverageRatio, item.gapCount)}</span>
+                    )}
                   </span>
                 }
               >
@@ -215,7 +221,7 @@ function AddEndpointDialog({
       await useMonitorStore.getState().saveEndpoint({
         name: name.trim(),
         url: url.trim(),
-        assetId: probeAssetIds[0],
+        assetId: probeAssetIds.length === 1 ? probeAssetIds[0] : undefined,
         expectedStatus: Number(expectedStatus) || 200,
         timeoutMs: Number(timeoutMs) || 8000,
         intervalSecs: 300,
@@ -226,7 +232,7 @@ function AddEndpointDialog({
       setUrl("https://")
       setProbeAssetIds([])
       onOpenChange(false)
-      toast.add({ title: "已添加检查目标", type: "success" })
+      toast.add({ title: dCopy.added, type: "success" })
     } catch (e) {
       toastError(e)
     } finally {
@@ -239,7 +245,7 @@ function AddEndpointDialog({
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{dCopy.title}</DialogTitle>
-          <DialogDescription>分别记录本机与选定外部检查点的状态码、延迟与证书到期时间。</DialogDescription>
+          <DialogDescription>{dCopy.description}</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5">
@@ -248,7 +254,7 @@ function AddEndpointDialog({
               id="ep-name"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：官网首页 / API 健康检查"
+              placeholder={dCopy.nameHint}
             />
           </div>
           <div className="space-y-1.5">
@@ -257,7 +263,7 @@ function AddEndpointDialog({
               id="ep-url"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://example.com/health"
+              placeholder={dCopy.urlHint}
               className="font-mono"
             />
           </div>
@@ -304,7 +310,7 @@ function AddEndpointDialog({
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            取消
+            {copy.common.cancel}
           </Button>
           <Button
             disabled={saving || !name.trim() || !url.trim() || (!useLocal && probeAssetIds.length === 0)}

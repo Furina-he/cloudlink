@@ -680,6 +680,66 @@ fn p15e_endpoints_local_vs_external_cert_expiry_timeout_and_checker_offline() {
     let ov2 = f.backend.run_monitor_endpoint_check(&ep.id).unwrap();
     assert_eq!(ov2.latest_external[0].outcome, EndpointCheckOutcome::Timeout);
 
+    // Re-saving a target retains both histories. A reused location ID must not move them to another server.
+    let mut edit = SaveMonitorEndpointRequest {
+        id: Some(ep.id.clone()),
+        name: "Renamed API".into(),
+        url: ep.url.clone(),
+        asset_id: ep.asset_id.clone(),
+        project_id: None,
+        expected_status: None,
+        timeout_ms: None,
+        interval_secs: None,
+        locations: ep.locations.clone(),
+        enabled: true,
+    };
+    f.backend.save_monitor_endpoint(edit.clone()).unwrap();
+    assert_eq!(
+        f.backend.list_monitor_endpoints(Some(24)).unwrap()[0]
+            .recent_checks
+            .len(),
+        4
+    );
+    let mut other = srv.as_server().unwrap().clone();
+    other.id = "srv_other".into();
+    other.connection.ssh_alias = "other".into();
+    other.name = "Other VPS".into();
+    f.backend.database().unwrap().upsert_asset(&Asset::Vps(other)).unwrap();
+    let mut location = edit.locations.pop().unwrap();
+    f.backend.save_monitor_endpoint(edit.clone()).unwrap();
+    let retired_id = location.id.clone();
+    location.asset_id = Some("srv_other".into());
+    location.label = "Other VPS".into();
+    edit.locations.push(location);
+    edit.locations.push(EndpointCheckLocation {
+        id: "new-probe".into(),
+        kind: EndpointLocationKind::Probe,
+        label: srv.name().into(),
+        asset_id: Some(asset_id.clone()),
+    });
+    edit.locations[0].asset_id = None;
+    let changed = f.backend.save_monitor_endpoint(edit).unwrap();
+    assert!(changed.asset_id.is_none());
+    assert!(changed.locations[0].asset_id.is_none());
+    assert_ne!(changed.locations[1].id, retired_id);
+    assert!(
+        f.backend.list_monitor_endpoints(Some(24)).unwrap()[0]
+            .recent_checks
+            .is_empty()
+    );
+    let db = f.backend.database().unwrap();
+    assert_eq!(
+        db.list_endpoint_check_results(&ep.id, 0, i64::MAX, 10).unwrap().len(),
+        4
+    );
+    for server in [asset_id.as_str(), "srv_other"] {
+        let visible = crate::monitor::endpoint::scoped_endpoint(changed.clone(), |id| id == server).unwrap();
+        assert_eq!(visible.locations.len(), 1);
+        assert_eq!(visible.locations[0].asset_id.as_deref(), Some(server));
+        assert!(db.visible_endpoint_checks(&visible, 0, i64::MAX).unwrap().is_empty());
+    }
+    drop(db);
+
     // 4. Delete endpoint cleans up cleanly
     f.backend.delete_monitor_endpoint(&ep.id).unwrap();
     assert!(f.backend.list_monitor_endpoints(Some(24)).unwrap().is_empty());

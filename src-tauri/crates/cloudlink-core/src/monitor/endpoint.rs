@@ -443,23 +443,30 @@ pub fn parse_remote_endpoint_output(
     }
 }
 
-/// 组装单个网站/接口的本机 + 外部检查摘要、覆盖率与缺口计数。
-/// Legacy endpoints may associate local checks with the original owner. External checks always
-/// belong to their own server, even when it is the only server visible to the caller.
+impl EndpointCheckLocation {
+    pub fn owner<'a>(&'a self, legacy_owner: Option<&'a str>) -> Option<&'a str> {
+        match self.kind {
+            EndpointLocationKind::Local => self.asset_id.as_deref().or(legacy_owner),
+            _ => self.asset_id.as_deref(),
+        }
+    }
+}
+
+/// Filter before computing the summary, history and coverage. Only legacy local checks inherit a site owner.
 pub fn scoped_endpoint(mut ep: MonitorEndpoint, allowed: impl Fn(&str) -> bool) -> Option<MonitorEndpoint> {
     let owner = ep.asset_id.as_deref();
-    ep.locations.retain(|loc| {
-        let id = if loc.kind == EndpointLocationKind::Local { loc.asset_id.as_deref().or(owner) } else { loc.asset_id.as_deref() };
-        id.is_some_and(&allowed)
-    });
-    if ep.locations.is_empty() { return None; }
+    ep.locations.retain(|loc| loc.owner(owner).is_some_and(&allowed));
+    if ep.locations.is_empty() {
+        return None;
+    }
     if !owner.is_some_and(allowed) {
-        ep.asset_id = ep.locations.iter().find_map(|loc| loc.asset_id.clone());
+        ep.asset_id = None;
     }
     ep.project_id = None;
     Some(ep)
 }
 
+/// 组装单个网站/接口的本机 + 外部检查摘要、覆盖率与缺口计数。
 pub fn build_endpoint_overview(
     db: &Db,
     endpoint: MonitorEndpoint,

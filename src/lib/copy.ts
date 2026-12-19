@@ -3706,7 +3706,9 @@ export const copy = {
       checkNow: "立即检查",
       deleteBtn: "删除",
       localLabel: "本机检查",
-      externalLabel: "外部检查",
+      externalLocation: (name: string) => "外部检查（" + name + "）",
+      notChecked: "尚未检查",
+      checked: "已完成站点检查",
       certDays: (days: number) => (days <= 0 ? "证书已过期" : `证书剩余 ${days} 天`),
       coverage: (pct: number, gaps: number) =>
         gaps > 0 ? `可用率 ${Math.round(pct * 100)}% · ${gaps} 段缺口` : `可用率 ${Math.round(pct * 100)}%`,
@@ -3719,6 +3721,10 @@ export const copy = {
       },
       dialog: {
         title: "添加网站或接口检查",
+        description: "CloudLink 在运行时每 5 分钟检查一次，分别记录各位置的状态码、延迟与证书到期时间。",
+        nameHint: "例如：官网首页 / API 健康检查",
+        urlHint: "https://example.com/health",
+        added: "已添加检查目标",
         name: "名称",
         url: "URL（HTTP / HTTPS）",
         expectedStatus: "预期状态码",

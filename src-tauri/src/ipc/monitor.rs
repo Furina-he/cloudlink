@@ -1000,16 +1000,32 @@ impl Backend {
         Ok(out)
     }
 
-    pub fn save_monitor_endpoint(&self, req: SaveMonitorEndpointRequest) -> Result<MonitorEndpoint> {
+    pub fn save_monitor_endpoint(&self, mut req: SaveMonitorEndpointRequest) -> Result<MonitorEndpoint> {
         let name = req.name.trim();
         let url = req.url.trim();
         if name.is_empty() || name.len() > 80 || !is_valid_endpoint_url(url) || req.locations.is_empty() {
             return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
         }
+        // A local observation may be shared with a single explicitly associated server.
+        // A multi-server check has no implicit owner, regardless of selection order.
+        if let Some(owner) = &req.asset_id {
+            self.require_server(owner)?;
+            if req
+                .locations
+                .iter()
+                .filter_map(|loc| loc.asset_id.as_ref())
+                .any(|id| id != owner)
+            {
+                req.asset_id = None;
+            }
+        }
         let mut ids = HashSet::new();
-        for loc in &req.locations {
+        for loc in &mut req.locations {
+            if loc.kind == EndpointLocationKind::Local && loc.asset_id.is_none() {
+                loc.asset_id.clone_from(&req.asset_id);
+            }
             if loc.id.trim().is_empty()
-                || !ids.insert(&loc.id)
+                || !ids.insert(loc.id.clone())
                 || (loc.kind == EndpointLocationKind::Probe && loc.asset_id.is_none())
             {
                 return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
@@ -1027,14 +1043,18 @@ impl Backend {
                 .map(|id| db.get_monitor_endpoint(id))
                 .transpose()?
                 .flatten();
-            if let Some(prior) = &existing
-                && prior.locations.iter().any(|old| {
-                    req.locations
-                        .iter()
-                        .any(|new| new.id == old.id && (new.kind != old.kind || new.asset_id != old.asset_id))
-                })
-            {
-                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            if let Some(prior) = &existing {
+                for loc in &mut req.locations {
+                    let same_location = prior.locations.iter().any(|old| {
+                        old.id == loc.id
+                            && old.kind == loc.kind
+                            && old.owner(prior.asset_id.as_deref()) == loc.asset_id.as_deref()
+                    });
+                    // Results are keyed by location id. A new binding must never inherit the previous history.
+                    if !same_location && db.endpoint_location_has_history(&prior.id, &loc.id)? {
+                        loc.id = format!("loc_{}", ulid::Ulid::generate());
+                    }
+                }
             }
             let ep = MonitorEndpoint {
                 id: existing
@@ -1043,9 +1063,7 @@ impl Backend {
                     .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::generate())),
                 name: name.to_string(),
                 url: url.to_string(),
-                asset_id: req
-                    .asset_id
-                    .or_else(|| req.locations.iter().find_map(|l| l.asset_id.clone())),
+                asset_id: req.asset_id,
                 project_id: req.project_id,
                 expected_status: req.expected_status.unwrap_or(200).clamp(100, 599),
                 timeout_ms: req.timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000),

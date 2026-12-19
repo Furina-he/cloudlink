@@ -38,6 +38,7 @@ import type {
   UpdateMonitorPolicyRequest,
   WatchedServiceEntry,
 } from "@/bindings"
+import { version as probeVersion } from "../../package.json"
 import { db, fail, logActivity, now, serverById } from "./state"
 
 let monitorRevision = 1
@@ -97,8 +98,8 @@ function ensureHealthShowcaseSeed() {
       state: "running",
       serviceScope: "system",
       persistence: "guaranteed",
-      installedVersion: "0.9.0",
-      targetVersion: "0.9.0",
+      installedVersion: probeVersion,
+      targetVersion: probeVersion,
       arch: "x86_64",
       runningUser: "cloudlink-probe",
       lastVerifiedAt: ts,
@@ -192,8 +193,8 @@ function ensureHealthShowcaseSeed() {
       state: "unverified",
       serviceScope: "system",
       persistence: "guaranteed",
-      installedVersion: "0.9.0",
-      targetVersion: "0.9.0",
+      installedVersion: probeVersion,
+      targetVersion: probeVersion,
       arch: "x86_64",
       runningUser: "cloudlink-probe",
       lastVerifiedAt: staleTs,
@@ -604,7 +605,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
         messageId: rolledBack ? "monitor-rolled-back" : "monitor-install-failed",
         ok: false,
         assetId: server.id,
-        params: { name: server.name, version: prev.installedVersion ?? "0.9.0" },
+        params: { name: server.name, version: prev.installedVersion ?? probeVersion },
       })
       return {
         status: next,
@@ -647,8 +648,8 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       state: "running",
       serviceScope: scope,
       persistence,
-      installedVersion: "0.9.0",
-      targetVersion: "0.9.0",
+      installedVersion: probeVersion,
+      targetVersion: probeVersion,
       arch: server.connection.sshAlias.includes("arm") ? "arm64" : "x86_64",
       runningUser: scope === "system" ? "cloudlink-probe" : (server.connection.user ?? "ubuntu"),
       lastVerifiedAt: ts,
@@ -687,7 +688,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       messageId: wasUpgrade ? "monitor-upgraded" : "monitor-installed",
       ok: true,
       assetId: server.id,
-      params: { name: server.name, version: "0.9.0" },
+      params: { name: server.name, version: probeVersion },
     })
     return {
       status: next,
@@ -907,6 +908,8 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     const next: ServerMonitorStatus = {
       ...prev,
       state: "stopped",
+      dockerEventsEnabled: false,
+      dockerEventsSource: undefined,
       lastVerifiedAt: ts,
       lastError: undefined,
       updatedAt: ts,
@@ -938,6 +941,8 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       serviceScope: r.purgeHistory ? "none" : prev.serviceScope,
       persistence: "unknown",
       installedVersion: undefined,
+      dockerEventsEnabled: false,
+      dockerEventsSource: undefined,
       runningUser: undefined,
       capabilities: undefined,
       storageBytes: r.purgeHistory ? undefined : prev.storageBytes,
@@ -1138,7 +1143,9 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
   list_monitor_endpoints: () => {
     ensureHealthShowcaseSeed()
     return Array.from(mockEndpoints.values()).map((ep): EndpointOverviewItem => {
-      const checks = mockEndpointChecks.get(ep.id) ?? []
+      const checks = (mockEndpointChecks.get(ep.id) ?? []).filter((check) =>
+        ep.locations.some((loc) => loc.id === check.locationId && loc.kind === check.locationKind),
+      )
       const latestByLoc = new Map<string, EndpointCheckResult>()
       for (const chk of checks) {
         const prev = latestByLoc.get(chk.locationId)

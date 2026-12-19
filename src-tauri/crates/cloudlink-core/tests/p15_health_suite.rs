@@ -455,6 +455,23 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
         assert_eq!(hub.list_endpoint_check_results("ep_a", 0, now_ms, 20).unwrap().len(), 1);
     }
 
+    // More than one page of tied checks. The hidden server is excluded from all pages.
+    let hub = hub_db_arc.lock().unwrap();
+    let mut check = existing_checks[0].clone();
+    for n in 0..301 {
+        check.check_id = format!("tie_{n}");
+        desktop_db.insert_endpoint_check_result(&check).unwrap();
+    }
+    for (delivery, more) in [("checks-1", true), ("checks-2", false)] {
+        let bundle = build_desktop_sync_bundle(&desktop_db, NOW_ISO).unwrap();
+        let page = bundle.monitor.as_ref().unwrap();
+        assert!(page.endpoint_checks.iter().all(|c| c.location_kind == EndpointLocationKind::Local));
+        let ack = apply_sync_bundle_on_hub(&hub, &bundle, delivery, NOW_ISO).unwrap();
+        assert_eq!(desktop_db.ack_monitor_page(page, &ack.delta, NOW_ISO).unwrap(), more);
+    }
+    assert_eq!(hub.list_endpoint_check_results("ep_a", 0, now_ms, 500).unwrap().len(), 302);
+    drop(hub);
+
     // 5. Permission narrowing via high-priority revocation immediately trims srv_a from Hub!
     {
         let db = hub_db_arc.lock().unwrap();
@@ -505,29 +522,42 @@ fn offline_pages_handle_ties_late_rows_and_lost_ack() {
     status.hub_sync_enabled = true;
     desktop.put_monitor_hub_sync_config(&MonitorHubSyncConfig { asset_id: "a".into(), hub_sync_enabled: true, last_pushed_at: None, pending_count: 0, offline_visible: true }, 0, 0).unwrap();
     let raw: Vec<_> = (0..5760).map(|i| sample(&format!("point{i}"), now - (5760-i)*15000, 1.0)).collect();
-    let events: Vec<_> = (0..501).map(|i| event(&format!("event{i}"), i, now, "unit", "exit")).collect();
-    let gaps: Vec<_> = (0..201).map(|i| gap(&format!("gap{i}"), i, now-10000, now)).collect();
-    desktop.upsert_hub_monitor_asset_sync("a", &status, &raw, &[], &events, &gaps, NOW_ISO).unwrap();
+    let events: Vec<_> = (0..1001).map(|i| event(&format!("event{i}"), i, now, "unit", "exit")).collect();
+    let gaps: Vec<_> = (0..1001).map(|i| gap(&format!("gap{i}"), i, now-10000, now)).collect();
+    let mut bucket: HostRollupSample = serde_json::from_value(json!({
+        "layer": "1m", "bucketStartMs": now - 90_000_000, "bucketEndMs": now - 89_940_000,
+        "rollupRevision": 1, "sampleCount": 4, "expectedCount": 4, "coverageRatio": 1.0,
+        "load1mAvg": 0.5, "load1mMax": 0.7, "memUsedAvgBytes": 45, "memUsedMinBytes": 20, "memUsedMaxBytes": 70,
+        "memTotalBytes": 100, "swapUsedMaxBytes": 0, "swapTotalBytes": 0, "diskRootUsedAvgBytes": 11,
+        "diskRootUsedMaxBytes": 12, "diskRootTotalBytes": 50, "clockJumped": false, "counterReset": false
+    })).unwrap();
+    desktop.upsert_hub_monitor_asset_sync("a", &status, &raw, std::slice::from_ref(&bucket), &events, &gaps, NOW_ISO).unwrap();
     for page in 0..40 {
         let bundle = build_desktop_sync_bundle(&desktop, NOW_ISO).unwrap();
         let mon = bundle.monitor.as_ref().unwrap();
         let srv = &mon.servers[0];
-        if srv.host_raw.is_empty() && srv.events.is_empty() && srv.gaps.is_empty() { break; }
+        if srv.host_raw.is_empty() && srv.events.is_empty() && srv.gaps.is_empty() && srv.host_rollups.is_empty() { break; }
+        if page == 2 {
+            assert_eq!(srv.host_rollups, vec![bucket.clone()]);
+        }
         if page < 2 { assert_eq!(srv.host_raw.first(), raw.first()); }
         let delivery = format!("page_{page}");
         let ack = apply_sync_bundle_on_hub(&hub, &bundle, &delivery, NOW_ISO).unwrap();
         if page == 0 { continue; }
         if page == 1 {
             let late = event("late", 9999, now-1_000_000, "unit", "late");
-            desktop.upsert_hub_monitor_asset_sync("a", &status, &[], &[], &[late], &[], NOW_ISO).unwrap();
+            bucket.rollup_revision += 1;
+            bucket.cpu_max_pct = Some(97.0);
+            desktop.upsert_hub_monitor_asset_sync("a", &status, &[], std::slice::from_ref(&bucket), &[late], &[], NOW_ISO).unwrap();
         }
         desktop.ack_monitor_page(mon, &ack.delta, NOW_ISO).unwrap();
     }
     let q = MonitorHistoryQuery {asset_id: "a".into(), from_ms: now-86400000, to_ms: now, include_containers: false, include_services: false, include_events: true};
     let result = hub.query_monitor_history(&q).unwrap();
-    assert_eq!((result.host_series.len(),result.events.len(),result.gaps.len()), (5760,502,201));
+    assert_eq!((result.host_series.len(),result.events.len(),result.gaps.len()), (5760,1002,1001));
     let longer = hub.query_monitor_history(&MonitorHistoryQuery {from_ms: now-172800000, ..q}).unwrap();
     assert!((longer.overall_coverage_ratio-0.5).abs()<0.001);
+    assert!(longer.host_series.iter().any(|point| point.cpu_max_pct == Some(97.0)));
     assert_eq!(desktop.get_monitor_hub_sync_config("a").unwrap().pending_count, 0);
 }
 

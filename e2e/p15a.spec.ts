@@ -1,9 +1,10 @@
 import { expect, test } from "@playwright/test"
 
+import pkg from "../package.json" with { type: "json" }
 import { collectConsoleErrors, openServer, ready, row, shot } from "./helpers"
 
 test.describe("P15a 持续监测探针安装与生命周期", () => {
-  test("新建服务器默认关闭持续监测且零安装；详情支持按需快照、安装核实、停止、保留历史卸载与明确清理", async ({ page }) => {
+  test("新建服务器默认关闭持续监测且零安装", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await ready(page)
 
@@ -24,17 +25,19 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await form.getByRole("radio", { name: "ssh-agent", exact: true }).or(form.getByRole("button", { name: "ssh-agent", exact: true })).click()
     await form.getByRole("button", { name: /^(连接并启用|重新连接)/ }).click()
     // 首次连接确认指纹并处理 SSH 配置询问
-    const trustBtn = form.getByRole("button", { name: /指纹一致/ })
-    await trustBtn.waitFor({ state: "visible", timeout: 5000 }).then(() => trustBtn.click()).catch(() => undefined)
-    const skipIncludeBtn = form.getByRole("button", { name: /暂不加入/ })
-    await skipIncludeBtn.waitFor({ state: "visible", timeout: 3000 }).then(() => skipIncludeBtn.click()).catch(() => undefined)
+    await form.getByRole("button", { name: /指纹一致/ }).click()
+    await form.getByRole("button", { name: /暂不加入/ }).click()
     const addedRow = page.locator('[data-grid-cell][aria-label^="东京测试节点"]')
     await expect(addedRow).toBeVisible({ timeout: 10000 })
     await addedRow.click({ position: { x: 6, y: 6 } })
     await expect(page.getByTestId("monitor-status-label")).toContainText("未开启")
 
-    // 2. 回到已有已验证服务器（hk-edge）：按需 SSH 快照 → 安装探针 → 运行中 → 停止 → 卸载保留历史 → 明确清除历史
-    await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
+    expect(errors).toEqual([])
+  })
+
+  test("已验证服务器按需快照、安装、停止、保留历史卸载与明确清理", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page)
     await openServer(page, "hk-edge", "香港边缘节点")
     await expect(page.getByTestId("monitor-status-label")).toContainText("未开启")
 
@@ -47,7 +50,7 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await page.getByTestId("monitor-install-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("运行中")
     await expect(page.getByTestId("monitor-scope-value")).toContainText("系统服务")
-    await expect(page.getByTestId("monitor-version-value")).toContainText("0.9.0")
+    await expect(page.getByTestId("monitor-version-value")).toContainText(pkg.version)
     await expect(page.getByText("来自探针本地库")).toBeVisible()
     // 关闭提示条后再截图，确保右侧运行参数完整可见
     await page.locator("[data-slot=toast] button").evaluateAll((els) => els.forEach((el) => (el as HTMLElement).click()))
@@ -95,10 +98,8 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await sw.click()
     await expect(sw).toBeChecked()
     await form.getByRole("button", { name: /^(连接并启用|重新连接)/ }).click()
-    const trustBtn = form.getByRole("button", { name: /指纹一致/ })
-    await trustBtn.waitFor({ state: "visible", timeout: 5000 }).then(() => trustBtn.click()).catch(() => undefined)
-    const skipIncludeBtn = form.getByRole("button", { name: /暂不加入/ })
-    await skipIncludeBtn.waitFor({ state: "visible", timeout: 3000 }).then(() => skipIncludeBtn.click()).catch(() => undefined)
+    await form.getByRole("button", { name: /指纹一致/ }).click()
+    await form.getByRole("button", { name: /暂不加入/ }).click()
     // 即使探针安装失败，服务器仍然正常接入列表，且详情保留重试与按需快照
     const addedRow = page.locator('[data-grid-cell][aria-label^="新加坡备机"]')
     await expect(addedRow).toBeVisible({ timeout: 10000 })

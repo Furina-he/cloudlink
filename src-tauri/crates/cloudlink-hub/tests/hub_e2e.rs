@@ -51,6 +51,7 @@ use cloudlink_core::model::env::EnvId;
 use cloudlink_core::model::github::*;
 use cloudlink_core::model::hub::*;
 use cloudlink_core::model::memory::*;
+use cloudlink_core::model::monitor::{CollectionGap, MonitorHistoryQuery, ServerMonitorStatus};
 use cloudlink_core::model::project::*;
 use cloudlink_core::model::remote::*;
 use cloudlink_core::model::task::*;
@@ -529,6 +530,24 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
         tok.unwrap()
     };
 
+    // P15f: exercise multiple acknowledged pages on the actual desktop WebSocket client.
+    let observed = cloudlink_core::time::now_secs() * 1000;
+    let window = MonitorHistoryQuery {
+        asset_id: "ast_hk".into(), from_ms: observed - 60_000, to_ms: observed,
+        include_containers: false, include_services: false, include_events: true,
+    };
+    {
+        let db = desk_db.lock().unwrap();
+        let mut monitor = ServerMonitorStatus::disabled("ast_hk", cloudlink_core::time::now_rfc3339());
+        monitor.hub_sync_enabled = true;
+        db.set_monitor_sharing(&monitor).unwrap();
+        let gaps: Vec<_> = (0..1001).map(|seq| CollectionGap {
+            gap_id: format!("gap_{seq}"), seq, start_ms: observed - 30_000, end_ms: observed,
+            duration_secs: 30, reason: "probe-restarted".into(), source: "probe".into(),
+        }).collect();
+        db.upsert_hub_monitor_asset_sync("ast_hk", &monitor, &[], &[], &[], &gaps, &monitor.updated_at).unwrap();
+    }
+
     // 4. 启动桌面端反向挂载 WebSocket 连接到 Hub
     let desk_ctx = Arc::new(McpToolContext {
         paths: desk_paths,
@@ -554,7 +573,7 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     );
 
     // 等待 WS 握手 + 首次同步完成
-    for _ in 0..40 {
+    for _ in 0..160 {
         if hub.bridge.online_device_id().as_deref() == Some("dev_desk")
             && link.snapshot().sync_state == HubSyncState::Synced
         {
@@ -564,6 +583,8 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     }
     assert_eq!(hub.bridge.online_device_id().as_deref(), Some("dev_desk"));
     assert_eq!(link.snapshot().connection_state, HubConnectionState::Connected);
+    assert_eq!(hub.db.lock().unwrap().query_monitor_history(&window).unwrap().gaps.len(), 1001);
+    assert!(desk_db.lock().unwrap().export_monitor_asset_for_hub("ast_hk", 1).unwrap().3.is_empty());
     let first_seq = desk_db.lock().unwrap().get_hub_config().unwrap().last_sync_seq;
     for _ in 0..12 {
         link.trigger_sync();
@@ -752,6 +773,7 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
         .await
         .unwrap();
     assert!(!out1.duplicate);
+    assert_eq!(out1.delta.monitor_page_id.as_deref(), bundle.monitor.as_ref().map(|page| page.page_id.as_str()));
     assert!(!out1.conflicts.is_empty(), "concurrent edit must preserve both versions as conflict");
     assert!(out1.acked_revocation_ids.contains(&"rev_1".to_string()));
     let out2 = sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", "deliv_1", &bundle)
@@ -760,9 +782,10 @@ async fn p13a_hub_pair_online_passthrough_offline_ssh_conflicts_and_revocation_s
     assert!(out2.duplicate);
 
     // 尝试用旧 auth_revision 的快照回流：Hub 绝不能恢复已撤销客户端！
-    let _ = sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", "deliv_stale", &stale_bundle)
+    let rejected = sync_with_hub_http(&hub_url, &paired.hub_id, secret, "dev_desk", "deliv_stale", &stale_bundle)
         .await
         .unwrap();
+    assert!(rejected.delta.monitor_page_id.is_none());
     let (st_revoked, _) = mcp_call(&http, &hub_url, &bearer_token, "infra_overview", json!({})).await;
     assert_eq!(st_revoked, 401, "revoked client must stay revoked even after stale snapshot arrives");
 

@@ -59,7 +59,13 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
     await page.getByTestId("health-add-endpoint-btn").click()
     await page.locator("#ep-name").fill("状态页检查")
     await page.locator("#ep-url").fill("https://status.example.com/ping")
+    const locations = page.getByRole("dialog").getByRole("checkbox", { name: /外部服务器/ })
+    await locations.nth(0).click()
+    await locations.nth(1).click()
     await page.getByTestId("health-save-endpoint-btn").click()
+    const added = page.locator("[data-testid^=health-endpoint-]", { hasText: "状态页检查" })
+    await expect(added).toBeVisible()
+    await expect(page.getByText(/外部检查（.+）：尚未检查/)).toHaveCount(2)
     await expect(page.locator("section[aria-labelledby='health-endpoints']")).toContainText("状态页检查")
     await page.locator("[data-slot=toast] button").evaluateAll((els) => els.forEach((el) => (el as HTMLElement).click()))
 

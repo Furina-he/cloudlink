@@ -645,6 +645,11 @@ pub fn apply_revocation_on_hub(
             still_allowed.insert(srv.asset_id);
         }
     }
+    for cloud in db.list_offline_clouds()? {
+        if cloud.enabled {
+            still_allowed.insert(cloud.asset_id);
+        }
+    }
     for existing_aid in db.list_hub_synced_monitor_asset_ids()? {
         if !still_allowed.contains(&existing_aid) {
             db.purge_hub_monitor_for_asset(&existing_aid)?;
