@@ -371,8 +371,9 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
             .args(["systemctl", "start", &format!("user@{cluser_uid}.service")])
             .status();
         let runtime_sock = PathBuf::from(format!("/run/user/{cluser_uid}/systemd/private"));
+        let bus_sock = PathBuf::from(format!("/run/user/{cluser_uid}/bus"));
         for _ in 0..20 {
-            if runtime_sock.exists() {
+            if runtime_sock.exists() && bus_sock.exists() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));

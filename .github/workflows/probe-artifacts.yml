@@ -112,9 +112,9 @@ jobs:
           echo "clsudo ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/clsudo-p15a >/dev/null
           sudo chmod 0440 /etc/sudoers.d/clsudo-p15a
 
-          if [ ! -x /usr/sbin/sshd ]; then
+          if [ ! -x /usr/sbin/sshd ] || ! dpkg -s dbus-user-session >/dev/null 2>&1; then
             sudo apt-get update -qq
-            sudo apt-get install -y openssh-server
+            sudo apt-get install -y openssh-server dbus-user-session
           fi
           sudo install -d -m 0755 /run/sshd
 
