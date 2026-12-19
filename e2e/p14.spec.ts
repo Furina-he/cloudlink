@@ -223,11 +223,7 @@ test.describe("P14c 全画布记忆图谱与独立知识详情", () => {
     await expect(stage).toBeVisible()
     await expect(toastText(page, "正在查看的对象已移除或超出当前授权范围，已回到图谱")).toBeVisible()
     // 焦点平滑落在最近可见节点或搜索框，不崩溃
-    const activeFocused = await page.evaluate(() => {
-      const el = document.activeElement
-      return el?.hasAttribute("data-mg-node") || el?.hasAttribute("data-mg-search")
-    })
-    expect(activeFocused).toBe(true)
+    await expect(stage.locator("[data-mg-node]:focus, [data-mg-search]:focus")).toHaveCount(1)
     expect(errors).toEqual([])
   })
 
