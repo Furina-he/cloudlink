@@ -157,6 +157,14 @@ impl Db {
         Ok(out)
     }
 
+    // SSH requests can outlive an edit to the local sharing policy. Never write back the old switch.
+    pub fn save_monitor_readback(&self, status: &mut ServerMonitorStatus) -> Result<()> {
+        if let Some(latest) = self.get_server_monitor(&status.asset_id)? {
+            status.hub_sync_enabled = latest.hub_sync_enabled;
+        }
+        self.put_server_monitor(status)
+    }
+
     pub fn put_server_monitor(&self, status: &ServerMonitorStatus) -> Result<()> {
         let state = serde_json::to_value(status.state)?
             .as_str()

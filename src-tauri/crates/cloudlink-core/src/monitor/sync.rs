@@ -313,7 +313,7 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
                         status.last_error = None;
                         status.updated_at = now;
 
-                        db.put_server_monitor(&status)
+                        db.save_monitor_readback(&mut status)
                             .map_err(|_| ProbeErrorCode::DatabaseError)?;
                     }
 
@@ -371,7 +371,7 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
     }
     {
         let db = acquire_db()?;
-        db.put_server_monitor(&status)
+        db.save_monitor_readback(&mut status)
             .map_err(|_| ProbeErrorCode::DatabaseError)?;
         if !snapshot_only {
             if let Some(cov) = latest_coverage.as_ref() {

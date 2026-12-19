@@ -310,8 +310,17 @@ fn p15c_alerts_dedup_coalesce_recovery_backfill_os_disabled_and_locate_event() {
     assert!(!updated_prefs.notify_recovery);
 
     f.events.clear();
+    let toast = serde_json::json!({
+        "actionId": "tap", "inputValue": null,
+        "notification": {"id": 7, "extra": {"monitorEvent": {
+            "assetId": asset_id, "eventId": "ev_live_1", "observedAtMs": now_ms - 20_000,
+        }}},
+    });
+    let action = serde_json::from_value(toast).unwrap();
+    let target = crate::monitor_notification_target(&action).unwrap();
+    assert_eq!(target.observed_at_ms, now_ms - 20_000);
     f.backend
-        .locate_monitor_event(asset_id.clone(), "ev_live_1".into(), now_ms - 20_000)
+        .locate_monitor_event(target.asset_id, target.event_id, target.observed_at_ms)
         .unwrap();
     let locate_payloads = f.events.payloads("monitor://locate-event");
     assert_eq!(locate_payloads.len(), 1);
@@ -607,7 +616,19 @@ fn p15e_endpoints_local_vs_external_cert_expiry_timeout_and_checker_offline() {
         "0.9.0",
     );
 
-    let ov1 = f.backend.run_monitor_endpoint_check(&ep.id).unwrap();
+    assert_eq!(f.backend.monitor_work().unwrap().1, vec![ep.id.clone()]);
+    let ov1 = f.backend.check_endpoint(&ep.id, true).unwrap();
+    assert!(f.backend.monitor_work().unwrap().1.is_empty());
+    assert!(f.backend.check_endpoint(&ep.id, true).is_err());
+    assert_eq!(f.events.payloads("monitor://endpoint").len(), 1);
+    assert_eq!(
+        f.backend
+            .database()
+            .unwrap()
+            .due_monitor_endpoints(crate::time::now_secs() * 1000 + 301_000)
+            .unwrap(),
+        vec![ep.id.clone()]
+    );
     let local = ov1.latest_local.as_ref().expect("local check present");
     assert_eq!(local.outcome, EndpointCheckOutcome::CertExpiring);
     assert_eq!(local.http_status, Some(200));

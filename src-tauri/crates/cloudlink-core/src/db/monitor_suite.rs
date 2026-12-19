@@ -98,6 +98,7 @@ CREATE INDEX IF NOT EXISTS pending_raw ON monitor_host_raw(asset_id, collected_a
 CREATE INDEX IF NOT EXISTS pending_rollup ON monitor_host_rollups(asset_id, bucket_start_ms, layer) WHERE delivered=0;
 CREATE INDEX IF NOT EXISTS pending_event ON monitor_events(asset_id, observed_at_ms, event_id) WHERE delivered=0;
 CREATE INDEX IF NOT EXISTS pending_gap ON monitor_gaps(asset_id, start_ms, gap_id) WHERE delivered=0;
+CREATE INDEX IF NOT EXISTS endpoint_check_time ON monitor_endpoint_checks(endpoint_id, checked_at_ms);
 CREATE INDEX IF NOT EXISTS pending_check ON monitor_endpoint_checks(endpoint_id, checked_at_ms, location_id, check_id) WHERE delivered=0;
 "#;
 
@@ -110,6 +111,18 @@ impl Db {
 
     pub fn put_monitor_alert_prefs(&self, prefs: &MonitorAlertPrefs) -> Result<()> {
         self.put_kv(KEY_MONITOR_ALERT_PREFS, prefs)
+    }
+
+    pub fn pending_monitor_events(&self, asset_id: &str, from_ms: i64, to_ms: i64) -> Result<Vec<MonitorEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.json FROM monitor_events e
+             WHERE e.asset_id=?1 AND e.observed_at_ms BETWEEN ?2 AND ?3
+             AND e.kind NOT IN ('collection-gap', 'systemd-watch-gap', 'docker-events-gap', 'container-lifecycle')
+             AND NOT EXISTS (SELECT 1 FROM monitor_alerts a WHERE a.asset_id=e.asset_id AND a.event_id=e.event_id)
+             ORDER BY e.observed_at_ms, e.seq, e.event_id",
+        )?;
+        let rows = stmt.query_map(params![asset_id, from_ms, to_ms], |r| r.get::<_, String>(0))?;
+        rows.map(|row| from_json(&row?)).collect()
     }
 
     pub fn has_monitor_alert_for_event(&self, asset_id: &str, event_id: &str) -> Result<bool> {
@@ -320,6 +333,17 @@ impl Db {
         Ok(out)
     }
 
+    pub fn due_monitor_endpoints(&self, now_ms: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ep.id, (SELECT max(checked_at_ms) FROM monitor_endpoint_checks WHERE endpoint_id=ep.id) AS checked
+             FROM monitor_endpoints ep WHERE ep.enabled=1
+             AND (checked IS NULL OR checked + json_extract(ep.json, '$.intervalSecs') * 1000 <= ?1 OR checked > ?1 + 60000)
+             ORDER BY checked, ep.id",
+        )?;
+        let rows = stmt.query_map([now_ms], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn get_monitor_endpoint(&self, id: &str) -> Result<Option<MonitorEndpoint>> {
         let raw: Option<String> = self
             .conn
@@ -354,6 +378,18 @@ impl Db {
             .conn
             .execute("DELETE FROM monitor_endpoints WHERE id = ?1", params![id])?
             > 0)
+    }
+
+    pub fn save_endpoint_checks(&self, ep: &MonitorEndpoint, results: &[EndpointCheckResult]) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        if self.get_monitor_endpoint(&ep.id)?.as_ref() != Some(ep) {
+            return Ok(false);
+        }
+        for result in results {
+            self.insert_endpoint_check_result(result)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn insert_endpoint_check_result(&self, check: &EndpointCheckResult) -> Result<()> {
@@ -474,6 +510,22 @@ impl Db {
                 offline_visible: false,
             }),
         }
+    }
+
+    pub fn set_monitor_sharing(&self, status: &ServerMonitorStatus) -> Result<MonitorHubSyncConfig> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut cfg = self.get_monitor_hub_sync_config(&status.asset_id)?;
+        if cfg.hub_sync_enabled != status.hub_sync_enabled {
+            self.reset_monitor_delivery(&status.asset_id)?;
+            self.bump_hub_auth_revision()?;
+            cfg.last_pushed_at = None;
+        }
+        cfg.hub_sync_enabled = status.hub_sync_enabled;
+        cfg.offline_visible = status.hub_sync_enabled;
+        self.put_monitor_hub_sync_config(&cfg, 0, 0)?;
+        self.put_server_monitor(status)?;
+        tx.commit()?;
+        Ok(cfg)
     }
 
     pub fn put_monitor_hub_sync_config(
@@ -701,9 +753,14 @@ impl Db {
             let id = &server.asset_id;
             let mut cfg = self.get_monitor_hub_sync_config(id)?;
             if !cfg.hub_sync_enabled { continue; }
+            let Some(current) = self.get_server_monitor(id)? else { continue; };
+            if current.source_db_id != server.status.source_db_id || current.host_fingerprint != server.status.host_fingerprint {
+                more = true;
+                continue;
+            }
             for sample in &server.host_raw {
-                tx.prepare_cached("UPDATE monitor_host_raw SET delivered=1 WHERE asset_id=?1 AND collected_at_ms=?2 AND sample_id=?3 AND json=?4")?
-                    .execute(params![id, sample.collected_at_ms, sample.sample_id, to_json(sample)?])?;
+                tx.prepare_cached("UPDATE monitor_host_raw SET delivered=1 WHERE asset_id=?1 AND collected_at_ms=?2 AND sample_id=?3")?
+                    .execute(params![id, sample.collected_at_ms, sample.sample_id])?;
             }
             for bucket in &server.host_rollups {
                 tx.prepare_cached("UPDATE monitor_host_rollups SET delivered=1 WHERE asset_id=?1 AND layer=?2 AND bucket_start_ms=?3 AND rollup_revision=?4")?

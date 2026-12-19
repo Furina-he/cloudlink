@@ -18,7 +18,16 @@ mod window_chrome;
 #[cfg(test)]
 pub use cloudlink_core::testkit;
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+fn monitor_notification_target(
+    action: &tauri_plugin_notification::ActionPerformed,
+) -> Option<model::monitor::MonitorLocateEvent> {
+    if action.action_id() != "tap" {
+        return None;
+    }
+    let value = action.notification()?.extra().get("monitorEvent")?;
+    serde_json::from_value(value.clone()).ok()
+}
+
 struct TauriMonitorNotifier {
     app: tauri::AppHandle,
     isolated: bool,
@@ -38,11 +47,20 @@ impl ipc::MonitorNotifier for TauriMonitorNotifier {
             .builder()
             .title(&msg.title)
             .body(&msg.body)
+            .extra(
+                "monitorEvent",
+                model::monitor::MonitorLocateEvent {
+                    asset_id: msg.asset_id.clone(),
+                    event_id: msg.event_id.clone(),
+                    observed_at_ms: msg.observed_at_ms,
+                },
+            )
             .show()
             .map_err(|e| e.to_string())
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use std::sync::Arc;
     use tauri::Manager;
@@ -116,6 +134,20 @@ pub fn run() {
             }));
             if !isolated {
                 use tauri_plugin_autostart::ManagerExt;
+                use tauri_plugin_notification::NotificationExt;
+                let weak = Arc::downgrade(&backend);
+                let window = app.handle().clone();
+                app.notification().on_action(move |action| {
+                    if let Some(target) = monitor_notification_target(action)
+                        && let Some(backend) = weak.upgrade()
+                        && backend
+                            .locate_monitor_event(target.asset_id, target.event_id, target.observed_at_ms)
+                            .is_ok()
+                    {
+                        tray::show_main(&window);
+                    }
+                })?;
+                backend.start_monitor_scheduler();
                 let handle = app.handle().clone();
                 backend.set_autostart_hook(Box::new(move |on| {
                     let launcher = handle.autolaunch();

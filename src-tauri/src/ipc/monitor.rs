@@ -1,10 +1,11 @@
 //! P15a 持续监测探针桌面编排：每台服务器互斥操作、验签缓存、SSH 身份核验、安装/升级回滚、停止、卸载与按需快照。
 //! 持续监测与探针状态变化独立于 Skill 编译与分发（PRD §8.9）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -57,7 +58,7 @@ pub(super) struct MonitorService {
     in_flight: Mutex<HashSet<String>>,
     revision: AtomicU64,
     alert_revision: AtomicU64,
-    started_at_ms: i64,
+    shutdown: AtomicBool,
     transport: Mutex<Arc<dyn ProbeSshTransport>>,
     source: Mutex<Arc<dyn ProbeArtifactSource>>,
     pubkey: Mutex<String>,
@@ -72,7 +73,7 @@ impl MonitorService {
             in_flight: Mutex::new(HashSet::new()),
             revision: AtomicU64::new(1),
             alert_revision: AtomicU64::new(1),
-            started_at_ms: crate::time::now_secs() * 1000,
+            shutdown: AtomicBool::new(false),
             transport: Mutex::new(Arc::new(SystemSshTransport)),
             source: Mutex::new(Arc::new(HttpReleaseArtifactSource::default())),
             pubkey: Mutex::new(TRUSTED_RELEASE_PUBKEY_B64.to_string()),
@@ -138,7 +139,119 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+fn can_poll(status: &ServerMonitorStatus) -> bool {
+    status.enabled
+        && status.installed_version.is_some()
+        && status.service_scope != crate::model::monitor::ProbeServiceScope::None
+        && matches!(
+            status.state,
+            ProbeLifecycleState::Running | ProbeLifecycleState::Unverified
+        )
+        && status
+            .last_error
+            .as_ref()
+            .is_none_or(|error| error.code != ProbeErrorCode::ServerIdentityMismatch)
+}
+
 impl Backend {
+    pub(crate) fn start_monitor_scheduler(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let mut jobs = HashMap::<String, std::thread::JoinHandle<()>>::new();
+            let mut last_poll = HashMap::<String, Instant>::new();
+            loop {
+                let Some(backend) = weak.upgrade() else { break };
+                backend.wait_for_startup();
+                if backend.monitor.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                jobs.retain(|_, job| !job.is_finished());
+                let epoch = backend.reset_epoch.load(Ordering::SeqCst);
+                if let Ok((mut monitors, endpoints)) = backend.monitor_work() {
+                    last_poll.retain(|id, _| monitors.iter().any(|status| &status.asset_id == id));
+                    monitors.sort_by_key(|status| last_poll.get(&status.asset_id).copied());
+                    // Reserve independent capacity for HTTPS checks and SSH backfills.
+                    for status in monitors {
+                        if jobs.keys().filter(|key| key.starts_with("server:")).count() >= 4 {
+                            break;
+                        }
+                        let id = status.asset_id;
+                        let key = format!("server:{id}");
+                        if jobs.contains_key(&key)
+                            || last_poll
+                                .get(&id)
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+                        {
+                            continue;
+                        }
+                        last_poll.insert(id.clone(), Instant::now());
+                        let worker = Arc::clone(&backend);
+                        jobs.insert(
+                            key,
+                            std::thread::spawn(move || {
+                                if worker.monitor_active(epoch) {
+                                    let _ = worker.poll_server_monitor(id);
+                                }
+                            }),
+                        );
+                    }
+                    for id in endpoints {
+                        if jobs.keys().filter(|key| key.starts_with("endpoint:")).count() >= 4 {
+                            break;
+                        }
+                        let key = format!("endpoint:{id}");
+                        if jobs.contains_key(&key) {
+                            continue;
+                        }
+                        let worker = Arc::clone(&backend);
+                        jobs.insert(
+                            key,
+                            std::thread::spawn(move || {
+                                if worker.monitor_active(epoch) {
+                                    let _ = worker.check_endpoint(&id, true);
+                                }
+                            }),
+                        );
+                    }
+                }
+                drop(backend);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+    }
+
+    pub(super) fn stop_monitor_scheduler(&self) {
+        self.monitor.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    fn monitor_active(&self, epoch: u64) -> bool {
+        !self.monitor.shutdown.load(Ordering::SeqCst)
+            && !self.resetting.load(Ordering::SeqCst)
+            && self.reset_epoch.load(Ordering::SeqCst) == epoch
+    }
+
+    pub(super) fn monitor_work(&self) -> Result<(Vec<ServerMonitorStatus>, Vec<String>)> {
+        let db = self.database()?;
+        if self.resetting.load(Ordering::SeqCst) || db.reset_pending()? {
+            return Ok((vec![], vec![]));
+        }
+        let servers = db.list_server_monitors()?.into_iter().filter(can_poll).collect();
+        let endpoints = db.due_monitor_endpoints(crate::time::now_secs() * 1000)?;
+        Ok((servers, endpoints))
+    }
+
+    pub(super) fn poll_server_monitor(&self, asset_id: String) -> Result<SyncMonitorResult> {
+        self.sync_monitor(
+            SyncMonitorRequest {
+                asset_id,
+                mode: Default::default(),
+                window_hours: None,
+                chunk_size: None,
+            },
+            true,
+        )
+    }
+
     pub fn set_monitor_notifier(&self, notifier: Arc<dyn MonitorNotifier>) {
         self.monitor.set_notifier(notifier);
     }
@@ -357,7 +470,7 @@ impl Backend {
                 .unwrap_or(PROBE_DEFAULT_BUDGET_MIB),
         );
 
-        let result = install_or_upgrade_probe(
+        let mut result = install_or_upgrade_probe(
             transport.as_ref(),
             &target,
             &cache,
@@ -369,7 +482,7 @@ impl Backend {
             previous.as_ref(),
         );
 
-        self.database()?.put_server_monitor(&result.status)?;
+        self.database()?.save_monitor_readback(&mut result.status)?;
         self.emit_monitor_changed(&result.status);
 
         let (msg_id, ok) = match (&result.status.state, &result.status.last_error) {
@@ -403,9 +516,9 @@ impl Backend {
             .get_server_monitor(&server.id)?
             .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
         let transport = self.monitor_transport()?;
-        let result = verify_remote_probe(transport.as_ref(), &target, &current);
+        let mut result = verify_remote_probe(transport.as_ref(), &target, &current);
 
-        self.database()?.put_server_monitor(&result.status)?;
+        self.database()?.save_monitor_readback(&mut result.status)?;
         self.emit_monitor_changed(&result.status);
         let ok = matches!(
             result.status.state,
@@ -430,9 +543,9 @@ impl Backend {
             .get_server_monitor(&server.id)?
             .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
         let transport = self.monitor_transport()?;
-        let result = stop_remote_probe(transport.as_ref(), &target, &current);
+        let mut result = stop_remote_probe(transport.as_ref(), &target, &current);
 
-        self.database()?.put_server_monitor(&result.status)?;
+        self.database()?.save_monitor_readback(&mut result.status)?;
         self.emit_monitor_changed(&result.status);
         let ok = result.status.state == ProbeLifecycleState::Stopped;
         self.activity(
@@ -454,9 +567,9 @@ impl Backend {
             .get_server_monitor(&server.id)?
             .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
         let transport = self.monitor_transport()?;
-        let result = uninstall_remote_probe(transport.as_ref(), &target, &current, req.purge_history);
+        let mut result = uninstall_remote_probe(transport.as_ref(), &target, &current, req.purge_history);
 
-        self.database()?.put_server_monitor(&result.status)?;
+        self.database()?.save_monitor_readback(&mut result.status)?;
         let ok = result.status.state == ProbeLifecycleState::Disabled;
         if req.purge_history && ok {
             let _ = self.database()?.clear_monitor_cache(&server.id);
@@ -498,7 +611,7 @@ impl Backend {
         status.last_sample_at = Some(sample.collected_at.clone());
         status.last_sample = Some(sample.clone());
         status.updated_at = crate::time::now_rfc3339();
-        self.database()?.put_server_monitor(&status)?;
+        self.database()?.save_monitor_readback(&mut status)?;
         self.emit_monitor_changed(&status);
         Ok(sample)
     }
@@ -516,19 +629,30 @@ impl Backend {
     /// Streams NDJSON (`meta` -> `snapshot` -> chunked streams -> `done`) over a single SSH session,
     /// emitting `monitor://changed` immediately on snapshot arrival before backfill completes.
     pub fn sync_server_monitor(&self, req: SyncMonitorRequest) -> Result<SyncMonitorResult> {
+        self.sync_monitor(req, false)
+    }
+
+    fn sync_monitor(&self, req: SyncMonitorRequest, background: bool) -> Result<SyncMonitorResult> {
+        let epoch = self.reset_epoch.load(Ordering::SeqCst);
+        let _guard = self.monitor.acquire(&req.asset_id)?;
         let server = self.require_verified_server(&req.asset_id)?;
-        let _guard = self.monitor.acquire(&server.id)?;
+        let current = self.get_server_monitor(&server.id)?;
+        if background && !can_poll(&current) {
+            return Err(AppError::ipc(IpcErrorId::MonitorNotVerified));
+        }
         let target = self.remote_target_for_server(&server)?;
-        let current = self
-            .database()?
-            .get_server_monitor(&server.id)?
-            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
         let transport = self.monitor_transport()?;
 
         match sync_remote_monitor_with_db_provider(
             transport.as_ref(),
             &target,
-            || self.database().map_err(|_| ProbeErrorCode::DatabaseError),
+            || {
+                let db = self.database().map_err(|_| ProbeErrorCode::DatabaseError)?;
+                if !self.monitor_active(epoch) {
+                    return Err(ProbeErrorCode::DatabaseError);
+                }
+                Ok(db)
+            },
             &current,
             &req,
             |snap_status| {
@@ -540,6 +664,12 @@ impl Backend {
                 // Evaluate newly synced anomaly/recovery events for deduplicated alerts & Windows notifications
                 if let Err(err) = self.process_synced_alerts(&server) {
                     log::warn!("monitor alert evaluation skipped for {}: {err:?}", server.id);
+                }
+                if result.status.hub_sync_enabled {
+                    self.request_hub_sync();
+                }
+                if background {
+                    return Ok(result);
                 }
                 self.activity(
                     ActivityKind::Monitor,
@@ -554,8 +684,12 @@ impl Backend {
                 Ok(result)
             }
             Err(code) => {
-                let mut failed = self.database()?.get_server_monitor(&server.id)?.unwrap_or(current);
-                if code == ProbeErrorCode::ServerIdentityMismatch {
+                let db = self.database()?;
+                if !self.monitor_active(epoch) {
+                    return Err(AppError::ipc(IpcErrorId::ResetIncomplete));
+                }
+                let mut failed = db.get_server_monitor(&server.id)?.unwrap_or(current);
+                if code == ProbeErrorCode::ServerIdentityMismatch || failed.state == ProbeLifecycleState::Running {
                     failed.state = ProbeLifecycleState::Unverified;
                 }
                 failed.last_error = Some(ProbeErrorInfo {
@@ -565,18 +699,21 @@ impl Backend {
                     rolled_back: false,
                 });
                 failed.updated_at = crate::time::now_rfc3339();
-                self.database()?.put_server_monitor(&failed)?;
+                db.put_server_monitor(&failed)?;
+                drop(db);
                 self.emit_monitor_changed(&failed);
-                self.activity(
-                    ActivityKind::Monitor,
-                    ActivityMessageId::MonitorSynced,
-                    Some(&server.id),
-                    params! {
-                        "name" => server.name.clone(),
-                        "records" => "0".to_string(),
-                    },
-                    false,
-                )?;
+                if !background {
+                    self.activity(
+                        ActivityKind::Monitor,
+                        ActivityMessageId::MonitorSynced,
+                        Some(&server.id),
+                        params! {
+                            "name" => server.name.clone(),
+                            "records" => "0".to_string(),
+                        },
+                        false,
+                    )?;
+                }
                 Err(AppError::ipc_with(
                     IpcErrorId::MonitorFailed,
                     params! {"code" => format!("{code:?}")},
@@ -595,7 +732,7 @@ impl Backend {
             .get_server_monitor(&server.id)?
             .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
         let transport = self.monitor_transport()?;
-        let result = update_remote_monitor_policy(
+        let mut result = update_remote_monitor_policy(
             transport.as_ref(),
             &target,
             &current,
@@ -606,7 +743,7 @@ impl Backend {
         let ok = result.status.last_error.is_none();
         {
             let db = self.database()?;
-            db.put_server_monitor(&result.status)?;
+            db.save_monitor_readback(&mut result.status)?;
             if ok && let Some(ref cov) = result.status.coverage {
                 let _ = db.trim_monitor_cache_to_coverage(&server.id, cov);
             }
@@ -638,19 +775,11 @@ impl Backend {
     fn process_synced_alerts(&self, server: &ServerAsset) -> Result<()> {
         let now_ms = crate::time::now_secs() * 1000;
         let now_rfc = crate::time::now_rfc3339();
-        let lookback_ms = now_ms - 30 * 86_400_000;
         let outcome = {
             let db = self.database()?;
-            let hist = db.query_monitor_history(&MonitorHistoryQuery {
-                asset_id: server.id.clone(),
-                from_ms: lookback_ms,
-                to_ms: now_ms + 60_000,
-                include_containers: false,
-                include_services: false,
-                include_events: true,
-            })?;
-            let live_cutoff_ms = self.monitor.started_at_ms.saturating_sub(LIVE_EVENT_GRACE_MS);
-            evaluate_monitor_alerts(&db, &server.id, &server.name, &hist.events, live_cutoff_ms, &now_rfc)?
+            let events = db.pending_monitor_events(&server.id, now_ms - 90 * 86_400_000, now_ms + 60_000)?;
+            let live_cutoff_ms = now_ms.saturating_sub(LIVE_EVENT_GRACE_MS);
+            evaluate_monitor_alerts(&db, &server.id, &server.name, &events, live_cutoff_ms, &now_rfc)?
         };
 
         if outcome.created_or_updated.is_empty() {
@@ -852,7 +981,7 @@ impl Backend {
             };
         }
         status.updated_at = crate::time::now_rfc3339();
-        self.database()?.put_server_monitor(&status)?;
+        self.database()?.save_monitor_readback(&mut status)?;
         self.emit_monitor_changed(&status);
         Ok(status)
     }
@@ -930,6 +1059,7 @@ impl Backend {
             db.put_monitor_endpoint(&ep)?;
             ep
         };
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorEndpointSaved,
@@ -949,6 +1079,7 @@ impl Backend {
             }
             existing
         };
+        self.request_hub_sync();
         if let Some(ep) = existing {
             self.activity(
                 ActivityKind::Monitor,
@@ -962,10 +1093,27 @@ impl Backend {
     }
 
     pub fn run_monitor_endpoint_check(&self, id: &str) -> Result<EndpointOverviewItem> {
-        let ep = self
-            .database()?
-            .get_monitor_endpoint(id)?
-            .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+        self.check_endpoint(id, false)
+    }
+
+    pub(super) fn check_endpoint(&self, id: &str, scheduled: bool) -> Result<EndpointOverviewItem> {
+        let epoch = self.reset_epoch.load(Ordering::SeqCst);
+        let _guard = self.monitor.acquire(&format!("endpoint:{id}"))?;
+        let ep = {
+            let db = self.database()?;
+            let ep = db
+                .get_monitor_endpoint(id)?
+                .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+            if scheduled
+                && (!ep.enabled
+                    || !db
+                        .due_monitor_endpoints(crate::time::now_secs() * 1000)?
+                        .contains(&ep.id))
+            {
+                return Err(AppError::ipc(IpcErrorId::MonitorBusy));
+            }
+            ep
+        };
         let checker = self
             .monitor
             .endpoint_checker
@@ -974,7 +1122,11 @@ impl Backend {
             .map_err(|_| AppError::internal("endpoint checker lock unavailable"))?;
         let transport = self.monitor_transport()?;
 
+        let mut results = Vec::with_capacity(ep.locations.len());
         for loc in &ep.locations {
+            if !self.monitor_active(epoch) {
+                return Err(AppError::ipc(IpcErrorId::ResetIncomplete));
+            }
             let res = match loc.kind {
                 EndpointLocationKind::Local => checker.check_local(&ep, loc),
                 EndpointLocationKind::Probe | EndpointLocationKind::Hub => {
@@ -1002,12 +1154,19 @@ impl Backend {
                     }
                 }
             };
-            self.database()?.insert_endpoint_check_result(&res)?;
+            results.push(res);
         }
 
         let now_ms = crate::time::now_secs() * 1000;
         let db = self.database()?;
-        build_endpoint_overview(&db, ep, now_ms - 86_400_000, now_ms + 60_000)
+        if !self.monitor_active(epoch) || !db.save_endpoint_checks(&ep, &results)? {
+            return Err(AppError::ipc(IpcErrorId::MonitorBusy));
+        }
+        let overview = build_endpoint_overview(&db, ep, now_ms - 86_400_000, now_ms + 60_000)?;
+        drop(db);
+        self.emit("monitor://endpoint", &json!({"endpointId": id}));
+        self.request_hub_sync();
+        Ok(overview)
     }
 
     // ---- P15f: Hub monitor sync config ----
@@ -1017,7 +1176,6 @@ impl Backend {
     }
 
     pub fn set_monitor_hub_sync(&self, req: SetMonitorHubSyncRequest) -> Result<MonitorHubSyncConfig> {
-        let _guard = self.monitor.acquire(&req.asset_id)?;
         let server = self.require_server(&req.asset_id)?;
         let (status, cfg) = {
             let db = self.database()?;
@@ -1026,17 +1184,7 @@ impl Backend {
                 .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
             status.hub_sync_enabled = req.enabled;
             status.updated_at = crate::time::now_rfc3339();
-            db.put_server_monitor(&status)?;
-
-            let mut cfg = db.get_monitor_hub_sync_config(&server.id)?;
-            if cfg.hub_sync_enabled != req.enabled {
-                db.reset_monitor_delivery(&server.id)?;
-                db.bump_hub_auth_revision()?;
-                cfg.last_pushed_at = None;
-            }
-            cfg.hub_sync_enabled = req.enabled;
-            cfg.offline_visible = req.enabled;
-            db.put_monitor_hub_sync_config(&cfg, 0, 0)?;
+            let cfg = db.set_monitor_sharing(&status)?;
             (status, cfg)
         };
         self.emit_monitor_changed(&status);

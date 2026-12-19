@@ -70,6 +70,7 @@ impl Backend {
     }
 
     pub fn stop_execution(&self) {
+        self.stop_monitor_scheduler();
         self.stop_delegation_watcher();
         self.stop_hub_on_exit();
         self.stop_remote_on_exit();

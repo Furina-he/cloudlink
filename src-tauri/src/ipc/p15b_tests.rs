@@ -521,7 +521,7 @@ fn p15b_snapshot_first_paint_independent_of_backfill_and_multi_server_isolation(
         "0.9.0",
     );
 
-    let base_ms = 1_750_000_000_000i64;
+    let base_ms = crate::time::now_secs() * 1000 - 60_000;
     // 1. Cold start: querying cache returns empty cleanly with ZERO SSH calls
     let cold = f
         .backend
@@ -646,22 +646,30 @@ fn p15b_snapshot_first_paint_independent_of_backfill_and_multi_server_isolation(
     assert_eq!(mid_sync_cache.host_series[0].cpu_avg_pct, Some(77.5));
     assert_eq!(mid_sync_cache.events.len(), 1);
 
+    // A policy edit while the SSH backlog is still in transit must survive the final status write.
+    f.backend
+        .set_monitor_hub_sync(SetMonitorHubSyncRequest {
+            asset_id: id_a.clone(),
+            enabled: true,
+        })
+        .unwrap();
     // Release barrier so chunk backfill finishes
     barrier.wait();
     let sync_a = handle.join().unwrap().expect("sync_a ok");
     assert!(sync_a.snapshot_updated);
+    assert!(sync_a.status.hub_sync_enabled);
+    assert!(f.backend.get_server_monitor(&id_a).unwrap().hub_sync_enabled);
     assert_eq!(sync_a.records_applied, 4); // 3 raw + 1 event
 
     // Sync Server B and confirm strict multi-server isolation
-    let sync_b = f
-        .backend
-        .sync_server_monitor(SyncMonitorRequest {
-            asset_id: id_b.clone(),
-            mode: MonitorSyncMode::Incremental,
-            window_hours: None,
-            chunk_size: Some(10),
-        })
-        .unwrap();
+    assert!(f.backend.monitor_work().unwrap().0.iter().any(|s| s.asset_id == id_b));
+    let sync_b = f.backend.poll_server_monitor(id_b.clone()).unwrap();
+    assert!(
+        !f.backend
+            .list_monitor_alerts(Some(id_b.clone()), None)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(sync_b.records_applied, 2);
 
     // Cached reads require ZERO additional SSH calls and keep Server A & B strictly isolated
