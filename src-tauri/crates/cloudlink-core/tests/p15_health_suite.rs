@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cloudlink_core::db::Db;
-use cloudlink_core::delegation::DelegationManager;
+use cloudlink_core::delegation::{DelegationManager, FakeDelegationDriver};
 use cloudlink_core::hub::protocol::HubRevocationPayload;
 use cloudlink_core::hub::sync::{
     apply_hub_delta_on_desktop, apply_revocation_on_hub, apply_sync_bundle_on_hub, build_desktop_sync_bundle,
@@ -104,14 +104,13 @@ fn make_oci_cli(id: &str, account: &str) -> Asset {
         notes: String::new(),
         created_at: NOW_ISO.into(),
         updated_at: NOW_ISO.into(),
-        cli_provider: CliProvider::Oci,
+        cli_provider: CliProvider::Oracle,
         handle: "oci".into(),
         account: Some(account.into()),
         cli: CliInfo {
             binary: CliBinary::Oci,
             env_states: BTreeMap::new(),
             scope: vec![],
-            discovered_at: Some(NOW_ISO.into()),
         },
         cloud_scope: None,
         github: None,
@@ -191,13 +190,16 @@ fn event(id: &str, seq: i64, ts_ms: i64, subject: &str, summary: &str) -> Monito
         seq,
         kind: MonitorEventKind::ServiceFailed,
         severity: MonitorEventSeverity::Critical,
-        subject_kind: "systemd".into(),
+        subject_type: "systemd".into(),
         subject_id: subject.into(),
         observed_at: cloudlink_core::time::format_rfc3339(ts_ms / 1000),
         observed_at_ms: ts_ms,
         source: "probe".into(),
         summary: summary.into(),
         detail: Some("exit code 137".into()),
+        value: None,
+        threshold: None,
+        resolved_at_ms: None,
     }
 }
 
@@ -389,7 +391,7 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
         db: hub_db_arc.clone(),
         infra_executor: Arc::new(NoopInfra),
         consent_verifier: Arc::new(FailClosedConsentVerifier),
-        delegation: Arc::new(DelegationManager::default()),
+        delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
         overview_cache: OverviewCache::default(),
         desktop_bridge: Some(bridge),
     };
@@ -528,7 +530,7 @@ fn p15f_local_cli_and_remote_mcp_return_identical_window_evidence_and_gaps() {
         db: Arc::new(Mutex::new(db)),
         infra_executor: Arc::new(NoopInfra),
         consent_verifier: Arc::new(FailClosedConsentVerifier),
-        delegation: Arc::new(DelegationManager::default()),
+        delegation: Arc::new(DelegationManager::new(Arc::new(FakeDelegationDriver::default()))),
         overview_cache: OverviewCache::default(),
         desktop_bridge: None,
     };
