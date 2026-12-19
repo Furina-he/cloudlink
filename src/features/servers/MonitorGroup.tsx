@@ -62,6 +62,8 @@ function defaultStatus(assetId: string): ServerMonitorStatus {
     budgetBytes: 128 * 1024 * 1024,
     retentionDays: 30,
     historyPreserved: false,
+    dockerEventsEnabled: false,
+    hubSyncEnabled: false,
     updatedAt: "",
   }
 }

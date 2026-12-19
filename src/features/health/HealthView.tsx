@@ -1,0 +1,362 @@
+// P15c–g 运行状况主视图（服务器自适应卡片网格、缓存优先首屏、按台增量刷新、关注服务、网站与接口、云平台去重）
+import { ActivityIcon, BellIcon, ChevronRightIcon, CloudIcon, RefreshCwIcon, ServerIcon } from "lucide-react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
+
+import type { CliAsset, ServerAsset } from "@/bindings"
+import { ProviderMark } from "@/components/app/ProviderMark"
+import { ListGroup, PrefRow } from "@/components/app/SettingsList"
+import { StatusDot } from "@/components/app/StatusDot"
+import { useViewTitleFocus } from "@/components/app/ViewShell"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Empty, EmptyContent, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Spinner } from "@/components/ui/spinner"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { copy } from "@/lib/copy"
+import { useAssetStore } from "@/stores/assets"
+import { useMonitorStore } from "@/stores/monitor"
+import { useUIStore, type HealthTimeRange } from "@/stores/ui"
+import { EndpointsSection } from "./EndpointsSection"
+import { HEALTH_RANGES, rangeWindowMs } from "./formatters"
+import { HealthAlertPrefsDialog, HealthAlertsBar } from "./HealthAlertsBar"
+import { HealthDetailView } from "./HealthDetailView"
+import { ServerHealthCard } from "./ServerHealthCard"
+
+export function HealthView({ focusTitle }: { focusTitle: boolean }) {
+  const titleRef = useRef<HTMLHeadingElement>(null)
+  useViewTitleFocus(titleRef, focusTitle)
+  const selectedId = useUIStore((s) => s.selectedHealthAssetId)
+  const range = useUIStore((s) => s.healthRange)
+  const savedScroll = useUIStore((s) => s.healthOverviewScroll)
+
+  const servers = useAssetStore(
+    useShallow((s) =>
+      s.ids
+        .map((id) => s.byId[id])
+        .filter((a): a is ServerAsset => a?.type === "vps")
+        .sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }))
+    )
+  )
+  const cliAssets = useAssetStore(
+    useShallow((s) =>
+      s.ids
+        .map((id) => s.byId[id])
+        .filter((a): a is CliAsset => a?.type === "cli")
+        .sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }))
+    )
+  )
+
+  const monitors = useMonitorStore((s) => s.byAssetId)
+  const histories = useMonitorStore((s) => s.historyByAssetId)
+  const busyByAsset = useMonitorStore((s) => s.busyByAssetId)
+  const alerts = useMonitorStore((s) => s.alerts)
+  const alertPrefs = useMonitorStore((s) => s.alertPrefs)
+  const watchedServices = useMonitorStore((s) => s.watchedServices)
+  const endpoints = useMonitorStore((s) => s.endpoints)
+  const cloudLinks = useMonitorStore((s) => s.cloudLinksByAssetId)
+
+  const [refreshingAll, setRefreshingAll] = useState(false)
+  const [prefsOpen, setPrefsOpen] = useState(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
+
+  const windowBounds = useMemo(() => rangeWindowMs(range), [range])
+
+  // Cached first paint: load cached histories strictly from local SQLite for every server
+  useEffect(() => {
+    if (selectedId) return
+    for (const srv of servers) {
+      void useMonitorStore
+        .getState()
+        .loadHistory({
+          assetId: srv.id,
+          fromMs: windowBounds.fromMs,
+          toMs: windowBounds.toMs,
+          includeContainers: false,
+          includeServices: false,
+          includeEvents: true,
+        })
+        .catch(() => undefined)
+    }
+  }, [selectedId, servers, windowBounds.fromMs, windowBounds.toMs])
+
+  // Restore scroll position when returning from server detail
+  useEffect(() => {
+    if (!selectedId && scrollRef.current && savedScroll > 0) {
+      scrollRef.current.scrollTop = savedScroll
+    }
+  }, [selectedId, savedScroll])
+
+  const selectedServer = selectedId ? servers.find((s) => s.id === selectedId) : undefined
+  if (selectedServer) {
+    return <HealthDetailView asset={selectedServer} />
+  }
+
+  const hCopy = copy.health
+
+  if (servers.length === 0) {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+        <h1 ref={titleRef} id="view-title" tabIndex={-1} className="sr-only">
+          {hCopy.pageTitle}
+        </h1>
+        <Empty>
+          <EmptyMedia variant="icon">
+            <ActivityIcon />
+          </EmptyMedia>
+          <EmptyTitle>{hCopy.emptyTitle}</EmptyTitle>
+          <EmptyDescription>{hCopy.emptyDesc}</EmptyDescription>
+          <EmptyContent>
+            <Button onClick={() => useUIStore.getState().setView("servers")} data-testid="health-empty-back-btn">
+              <ServerIcon data-icon="inline-start" />
+              {hCopy.backToResources}
+            </Button>
+          </EmptyContent>
+        </Empty>
+      </div>
+    )
+  }
+
+  const refreshOne = async (srv: ServerAsset) => {
+    const mon = monitors[srv.id]
+    try {
+      if (mon?.enabled && mon.installedVersion) {
+        await useMonitorStore.getState().sync({ assetId: srv.id, mode: "incremental" })
+        await useMonitorStore.getState().loadHistory({
+          assetId: srv.id,
+          fromMs: windowBounds.fromMs,
+          toMs: windowBounds.toMs,
+          includeContainers: false,
+          includeServices: false,
+          includeEvents: true,
+        })
+      } else if (srv.connection.verified?.ok) {
+        await useMonitorStore.getState().readSshSnapshot(srv.id)
+      }
+    } catch {
+      // Per-server failure is reflected on that server card without blocking other servers
+    }
+  }
+
+  const refreshAllPerServer = async () => {
+    setRefreshingAll(true)
+    try {
+      await Promise.allSettled(
+        servers.filter((s) => Boolean(s.connection.verified?.ok)).map((srv) => refreshOne(srv))
+      )
+    } finally {
+      setRefreshingAll(false)
+    }
+  }
+
+  const anomalyCount = servers.reduce((acc, srv) => {
+    const evs = histories[srv.id]?.events ?? []
+    return acc + evs.filter((e) => e.severity === "critical" || e.severity === "warning").length
+  }, 0)
+
+  // Confirmed linked OCI instances are deduplicated into the server card; compute remaining standalone cloud items
+  const linkedInstanceKeys = new Set(
+    Object.values(cloudLinks).map((l) => `${l.cliAssetId}:${l.instanceId}`)
+  )
+
+  return (
+    <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto max-w-4xl space-y-4 px-4 pt-5 pb-10" data-testid="health-overview">
+        <h1 ref={titleRef} id="view-title" tabIndex={-1} className="sr-only">
+          {hCopy.pageTitle}
+        </h1>
+
+        {/* Top Summary + Controls Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+            <span>
+              {hCopy.summary.servers} <strong className="font-semibold text-foreground">{servers.length}</strong>
+            </span>
+            <span aria-hidden className="text-faint">·</span>
+            <span>
+              {hCopy.summary.watchedServices}{" "}
+              <strong className="font-semibold text-foreground">{watchedServices.length}</strong>
+            </span>
+            <span aria-hidden className="text-faint">·</span>
+            <span>
+              {hCopy.summary.endpoints}{" "}
+              <strong className="font-semibold text-foreground">{endpoints.length}</strong>
+            </span>
+            <span aria-hidden className="text-faint">·</span>
+            <span>
+              {hCopy.summary.anomalies}{" "}
+              <strong className={anomalyCount > 0 ? "font-semibold text-destructive" : "font-semibold text-foreground"}>
+                {anomalyCount}
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ToggleGroup
+              variant="outline"
+              size="sm"
+              spacing={0}
+              aria-label="时间范围"
+              value={[range]}
+              onValueChange={(next) => {
+                if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
+              }}
+              data-testid="health-range-group"
+            >
+              {HEALTH_RANGES.map((r) => (
+                <ToggleGroupItem key={r} value={r} className="px-2.5 text-xs">
+                  {hCopy.ranges[r]}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={refreshingAll}
+              onClick={() => void refreshAllPerServer()}
+              data-testid="health-refresh-all-btn"
+            >
+              {refreshingAll ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+              {refreshingAll ? hCopy.refreshing : hCopy.refreshAll}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={hCopy.alerts.prefsTitle}
+              onClick={() => setPrefsOpen(true)}
+              data-testid="health-alert-prefs-btn"
+            >
+              <BellIcon className="size-4" />
+            </Button>
+          </div>
+        </div>
+
+        {/* Unread Alerts & Windows OS Notification Fallback Banner */}
+        <HealthAlertsBar alerts={alerts} prefs={alertPrefs} />
+
+        {/* Adaptive 2-column / 1-column Server Health Cards */}
+        <section>
+          <div className="mb-2 flex items-center gap-1.5 px-0.5">
+            <h2 className="text-[13px] font-semibold text-foreground">{hCopy.summary.servers}</h2>
+            <span className="text-xs text-muted-foreground tabular-nums">{servers.length}</span>
+          </div>
+          <div
+            className="grid grid-cols-1 gap-3 min-[840px]:grid-cols-2"
+            data-testid="health-server-grid"
+          >
+            {servers.map((srv) => (
+              <ServerHealthCard
+                key={srv.id}
+                asset={srv}
+                monitor={monitors[srv.id]}
+                history={histories[srv.id]}
+                cloudLink={cloudLinks[srv.id]}
+                busy={Boolean(busyByAsset[srv.id])}
+                fromMs={windowBounds.fromMs}
+                toMs={windowBounds.toMs}
+                onOpen={() =>
+                  useUIStore
+                    .getState()
+                    .openHealthServer(srv.id, scrollRef.current?.scrollTop ?? 0)
+                }
+                onRefreshOne={() => void refreshOne(srv)}
+              />
+            ))}
+          </div>
+        </section>
+
+        {/* Compact Watched Services List (P15d) */}
+        <ListGroup id="health-watched-services" title={hCopy.services.sectionTitle} count={watchedServices.length}>
+          {watchedServices.length === 0 ? (
+            <PrefRow label={hCopy.services.noWatched} />
+          ) : (
+            watchedServices.map((w) => {
+              const srv = servers.find((s) => s.id === w.assetId)
+              if (!srv) return null
+              return (
+                <div
+                  key={`${w.assetId}:${w.kind}:${w.name}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() =>
+                    useUIStore
+                      .getState()
+                      .openHealthServer(srv.id, scrollRef.current?.scrollTop ?? 0)
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault()
+                      useUIStore
+                        .getState()
+                        .openHealthServer(srv.id, scrollRef.current?.scrollTop ?? 0)
+                    }
+                  }}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 transition-colors hover:bg-card-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                      <span>{w.name}</span>
+                      <Badge variant="secondary">{w.kind}</Badge>
+                    </div>
+                    <div className="mt-0.5 text-xs text-muted-foreground">{srv.name}</div>
+                  </div>
+                  <ChevronRightIcon className="size-4 text-faint" aria-hidden />
+                </div>
+              )
+            })
+          )}
+        </ListGroup>
+
+        {/* Compact Websites & API Endpoints List (P15e) */}
+        <EndpointsSection endpoints={endpoints} servers={servers} />
+
+        {/* Compact Cloud Platform Status List (deduplicated against confirmed OCI links) */}
+        {cliAssets.length > 0 && (
+          <ListGroup id="health-cloud-platforms" title="云平台" count={cliAssets.length}>
+            {cliAssets.map((cli) => {
+              const instances = (cli.cli.scope ?? []).filter((i) => i.kind === "instance")
+              const linkedCount = instances.filter((i) => linkedInstanceKeys.has(`${cli.id}:${i.id}`)).length
+              const envReady = Object.values(cli.cli.envStates ?? {}).some((e) => e?.installed && e?.authenticated)
+              return (
+                <PrefRow
+                  key={cli.id}
+                  label={
+                    <span className="inline-flex items-center gap-2">
+                      <ProviderMark provider={cli.cliProvider} className="size-4" />
+                      <span>{cli.name}</span>
+                    </span>
+                  }
+                  hint={
+                    <span className="inline-flex flex-wrap items-center gap-1.5">
+                      <StatusDot tone={envReady ? "ok" : "warn"} />
+                      <span>{cli.account ?? (envReady ? "已就绪" : "待登录")}</span>
+                      {linkedCount > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-1">
+                            <CloudIcon className="size-3" aria-hidden />
+                            {linkedCount} 台实例已合并到服务器卡片
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  }
+                >
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => useUIStore.getState().openAssetDetail(cli.id)}
+                  >
+                    查看资源
+                  </Button>
+                </PrefRow>
+              )
+            })}
+          </ListGroup>
+        )}
+      </div>
+
+      <HealthAlertPrefsDialog open={prefsOpen} onOpenChange={setPrefsOpen} prefs={alertPrefs} />
+    </div>
+  )
+}

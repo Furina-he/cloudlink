@@ -12,6 +12,8 @@ const fake = vi.hoisted(() => ({
   executors: vi.fn(),
   projects: vi.fn(),
   monitor: vi.fn(),
+  monitorAlert: vi.fn(),
+  locateHealthEvent: vi.fn(),
   update: vi.fn(),
 }))
 
@@ -53,7 +55,14 @@ vi.mock("@/stores/projects", () => ({
   useProjectStore: { getState: () => ({ refresh: fake.projects }) },
 }))
 vi.mock("@/stores/monitor", () => ({
-  useMonitorStore: { getState: () => ({ _onChanged: fake.monitor }) },
+  useMonitorStore: {
+    getState: () => ({ _onChanged: fake.monitor, _onAlerts: fake.monitorAlert }),
+  },
+}))
+vi.mock("@/stores/ui", () => ({
+  useUIStore: {
+    getState: () => ({ openHealthEvent: fake.locateHealthEvent }),
+  },
 }))
 vi.mock("@/stores/operations", () => ({
   useOperationStore: { getState: () => ({ _onNew: vi.fn() }) },
@@ -154,10 +163,18 @@ describe("后端事件订阅", () => {
     expect(fake.hub).toHaveBeenCalledTimes(1)
     expect(fake.executors).toHaveBeenCalledTimes(1)
     expect(fake.projects).toHaveBeenCalledTimes(1)
+    for (const revision of [3, 2, 3]) {
+      handlers.get("monitor://alert")!({ payload: { alerts: [{ alertId: "alt_1" }], revision } })
+    }
+    handlers.get("monitor://locate-event")!({
+      payload: { assetId: "ast_1", eventId: "ev_1", observedAtMs: 1_766_124_000_000 },
+    })
     expect(fake.monitor).toHaveBeenCalledTimes(1)
+    expect(fake.monitorAlert).toHaveBeenCalledExactlyOnceWith([{ alertId: "alt_1" }])
+    expect(fake.locateHealthEvent).toHaveBeenCalledExactlyOnceWith("ast_1", "ev_1", 1_766_124_000_000)
     expect(handlers.has("execution://changed")).toBe(false)
     expect(handlers.has("execution://focus")).toBe(false)
-    expect(activeOffs).toHaveLength(20)
+    expect(activeOffs).toHaveLength(22)
     unsubscribe()
     for (const off of [...failedOffs, ...activeOffs])
       expect(off).toHaveBeenCalledTimes(1)

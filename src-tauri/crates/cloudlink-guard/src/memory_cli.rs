@@ -3,7 +3,7 @@
 //! - 每次读写即时从 SQLite 核验当前运行环境与目标／资源的最新授权范围，撤权立即生效。
 //! - 写前经过密钥扫描与注入拦截，且只写受管 `memory/` 目录与 SQLite，绝不触发 Skill 重编译。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -264,7 +264,7 @@ fn run_inner(args: &[String], root: &Path) -> Result<Value, AppError> {
     let db = Db::open(&paths.db_file())?;
     let now_secs = time::now_secs();
 
-    if !matches!(sub, "save" | "write") {
+    if domain != "monitor" && !matches!(sub, "save" | "write") {
         memory::retry_pending_sync(&paths, &db, now_secs);
     }
     let mut response = match (domain, sub) {
@@ -276,9 +276,14 @@ fn run_inner(args: &[String], root: &Path) -> Result<Value, AppError> {
         ("handoff", "list") => run_handoff_list(&db, rest),
         ("handoff", "load") => run_handoff_load(&paths, &db, rest),
         ("handoff", "save") => run_handoff_save(&paths, &db, rest, now_secs),
+        ("monitor", "overview") => run_monitor_overview(&db, rest, now_secs),
+        ("monitor", "history") => run_monitor_history(&db, rest, now_secs),
+        ("monitor", "events") => run_monitor_events(&db, rest, now_secs),
         _ => Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
     }?;
-    response["syncPending"] = db.memory_sync_pending().unwrap_or(true).into();
+    if domain != "monitor" {
+        response["syncPending"] = db.memory_sync_pending().unwrap_or(true).into();
+    }
     Ok(response)
 }
 
@@ -1149,4 +1154,242 @@ fn run_handoff_save(paths: &Paths, db: &Db, args: &[String], now_secs: i64) -> R
         "task": task,
         "handoff": handoff,
     }))
+}
+
+fn scope_allowed_set(scope: &memory::VisibilityScope) -> Option<HashSet<String>> {
+    scope
+        .allowed_asset_ids
+        .as_ref()
+        .map(|s| s.iter().cloned().collect())
+}
+
+fn resolve_monitor_window(
+    now_secs: i64,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    window_hours: Option<u32>,
+) -> (i64, i64) {
+    let hours = i64::from(window_hours.unwrap_or(24).clamp(1, 24 * 90));
+    let to = to_ms.unwrap_or(now_secs * 1000);
+    let from = from_ms.unwrap_or(to - hours * 3_600_000);
+    (from.min(to), to)
+}
+
+fn run_monitor_overview(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
+    let mut env = None;
+    let mut target = None;
+    let mut asset = None;
+    let mut window_hours = None;
+    let mut from_ms = None;
+    let mut to_ms = None;
+    let mut agent = None;
+    let mut session = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" if env.is_none() => env = Some(next_val(args, &mut i)?.to_string()),
+            "--target" if target.is_none() => target = Some(next_val(args, &mut i)?.to_string()),
+            "--asset" if asset.is_none() => asset = Some(next_val(args, &mut i)?.to_string()),
+            "--window-hours" if window_hours.is_none() => {
+                window_hours = Some(
+                    next_val(args, &mut i)?
+                        .parse::<u32>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--from-ms" if from_ms.is_none() => {
+                from_ms = Some(
+                    next_val(args, &mut i)?
+                        .parse::<i64>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--to-ms" if to_ms.is_none() => {
+                to_ms = Some(
+                    next_val(args, &mut i)?
+                        .parse::<i64>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--agent" if agent.is_none() => agent = Some(next_val(args, &mut i)?.to_string()),
+            "--session" if session.is_none() => session = Some(next_val(args, &mut i)?.to_string()),
+            _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+        }
+        i += 1;
+    }
+
+    let env_id = parse_env(env)?;
+    let _ = parse_agent_caller(agent.as_deref())?;
+    validate_session(session.as_deref())?;
+
+    let scope = memory::resolve_cli_scope(db, &env_id, target.as_deref(), asset.as_deref())?;
+    let allowed = scope_allowed_set(&scope);
+    let (from, to) = resolve_monitor_window(now_secs, from_ms, to_ms, window_hours);
+    let overview = cloudlink_core::monitor::query::query_authorized_monitor_overview_at(
+        db,
+        allowed.as_ref(),
+        from,
+        to,
+    )?;
+    let mut out = serde_json::to_value(overview)?;
+    out["source"] = "cloudlink".into();
+    Ok(out)
+}
+
+fn run_monitor_history(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
+    let mut env = None;
+    let mut target = None;
+    let mut asset = None;
+    let mut window_hours = None;
+    let mut from_ms = None;
+    let mut to_ms = None;
+    let mut agent = None;
+    let mut session = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" if env.is_none() => env = Some(next_val(args, &mut i)?.to_string()),
+            "--target" if target.is_none() => target = Some(next_val(args, &mut i)?.to_string()),
+            "--asset" if asset.is_none() => asset = Some(next_val(args, &mut i)?.to_string()),
+            "--window-hours" if window_hours.is_none() => {
+                window_hours = Some(
+                    next_val(args, &mut i)?
+                        .parse::<u32>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--from-ms" if from_ms.is_none() => {
+                from_ms = Some(
+                    next_val(args, &mut i)?
+                        .parse::<i64>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--to-ms" if to_ms.is_none() => {
+                to_ms = Some(
+                    next_val(args, &mut i)?
+                        .parse::<i64>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--agent" if agent.is_none() => agent = Some(next_val(args, &mut i)?.to_string()),
+            "--session" if session.is_none() => session = Some(next_val(args, &mut i)?.to_string()),
+            _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+        }
+        i += 1;
+    }
+
+    let env_id = parse_env(env)?;
+    let _ = parse_agent_caller(agent.as_deref())?;
+    validate_session(session.as_deref())?;
+    let asset_id = asset
+        .clone()
+        .ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))?;
+
+    let scope = memory::resolve_cli_scope(
+        db,
+        &env_id,
+        target.as_deref(),
+        if target.is_some() { None } else { asset.as_deref() },
+    )?;
+    if !scope.allows_asset(&asset_id) {
+        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+    }
+    let allowed = scope_allowed_set(&scope);
+    let (from, to) = resolve_monitor_window(now_secs, from_ms, to_ms, window_hours);
+    let win = cloudlink_core::monitor::query::query_authorized_monitor_history(
+        db,
+        allowed.as_ref(),
+        &asset_id,
+        from,
+        to,
+    )?
+    .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+    let mut out = serde_json::to_value(win)?;
+    out["source"] = "cloudlink".into();
+    Ok(out)
+}
+
+fn run_monitor_events(db: &Db, args: &[String], now_secs: i64) -> Result<Value, AppError> {
+    let mut env = None;
+    let mut target = None;
+    let mut asset = None;
+    let mut window_hours = None;
+    let mut from_ms = None;
+    let mut to_ms = None;
+    let mut limit = None;
+    let mut agent = None;
+    let mut session = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" if env.is_none() => env = Some(next_val(args, &mut i)?.to_string()),
+            "--target" if target.is_none() => target = Some(next_val(args, &mut i)?.to_string()),
+            "--asset" if asset.is_none() => asset = Some(next_val(args, &mut i)?.to_string()),
+            "--window-hours" if window_hours.is_none() => {
+                window_hours = Some(
+                    next_val(args, &mut i)?
+                        .parse::<u32>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--from-ms" if from_ms.is_none() => {
+                from_ms = Some(
+                    next_val(args, &mut i)?
+                        .parse::<i64>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--to-ms" if to_ms.is_none() => {
+                to_ms = Some(
+                    next_val(args, &mut i)?
+                        .parse::<i64>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--limit" if limit.is_none() => {
+                limit = Some(
+                    next_val(args, &mut i)?
+                        .parse::<usize>()
+                        .map_err(|_| AppError::ipc(IpcErrorId::SettingsInvalid))?,
+                );
+            }
+            "--agent" if agent.is_none() => agent = Some(next_val(args, &mut i)?.to_string()),
+            "--session" if session.is_none() => session = Some(next_val(args, &mut i)?.to_string()),
+            _ => return Err(AppError::ipc(IpcErrorId::SettingsInvalid)),
+        }
+        i += 1;
+    }
+
+    let env_id = parse_env(env)?;
+    let _ = parse_agent_caller(agent.as_deref())?;
+    validate_session(session.as_deref())?;
+
+    let scope = memory::resolve_cli_scope(
+        db,
+        &env_id,
+        target.as_deref(),
+        if target.is_some() { None } else { asset.as_deref() },
+    )?;
+    if let Some(aid) = asset.as_deref()
+        && !scope.allows_asset(aid)
+    {
+        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
+    }
+    let allowed = scope_allowed_set(&scope);
+    let (from, to) = resolve_monitor_window(now_secs, from_ms, to_ms, window_hours);
+    let win = cloudlink_core::monitor::query::query_authorized_monitor_events(
+        db,
+        allowed.as_ref(),
+        asset.as_deref(),
+        from,
+        to,
+        limit.unwrap_or(100),
+    )?;
+    let mut out = serde_json::to_value(win)?;
+    out["source"] = "cloudlink".into();
+    Ok(out)
 }

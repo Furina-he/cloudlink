@@ -3,26 +3,338 @@ import { emit } from "@tauri-apps/api/event"
 
 import type {
   CollectionGap,
+  ConfirmCloudLinkRequest,
+  EndpointCheckResult,
+  EndpointOverviewItem,
   HostSample,
   InstallMonitorRequest,
   MonitorActionResult,
+  MonitorAlert,
+  MonitorAlertPrefs,
+  MonitorCloudLink,
   MonitorCoverageInfo,
+  MonitorEndpoint,
   MonitorEvent,
+  MonitorEventRelatedContext,
   MonitorHistoryQuery,
   MonitorHistoryResponse,
+  MonitorHubSyncConfig,
   ProbeErrorCode,
   ProbeServiceScope,
+  SaveMonitorEndpointRequest,
   ServerMonitorStatus,
+  ServiceHealthSnapshot,
+  ServiceLogsRequest,
+  ServiceLogsResponse,
   ServiceStateRecord,
+  SetMonitorHubSyncRequest,
+  SetWatchedServiceRequest,
   SyncMonitorRequest,
   SyncMonitorResult,
   TieredHostPoint,
   UninstallMonitorRequest,
+  UpdateDockerEventsConfigRequest,
+  UpdateMonitorAlertPrefsRequest,
   UpdateMonitorPolicyRequest,
+  WatchedServiceEntry,
 } from "@/bindings"
 import { db, fail, logActivity, now, serverById } from "./state"
 
 let monitorRevision = 1
+let mockAlertPrefs: MonitorAlertPrefs = {
+  enabled: true,
+  notifyRecovery: true,
+  backfillSummaryEnabled: true,
+  cooldownSecs: 300,
+  osNotificationsAvailable: true,
+}
+const mockAlerts: MonitorAlert[] = []
+const mockWatchedServices = new Map<string, WatchedServiceEntry>()
+const mockEndpoints = new Map<string, MonitorEndpoint>()
+const mockEndpointChecks = new Map<string, EndpointCheckResult[]>()
+const mockCloudLinks = new Map<string, MonitorCloudLink>()
+const mockHubSync = new Map<string, MonitorHubSyncConfig>()
+let mockHealthSeeded = false
+
+function ensureHealthShowcaseSeed() {
+  const scen = monitorScenario()
+  if (mockHealthSeeded) return
+  if (scen !== "health-showcase" && scen !== "os-notify-disabled") return
+  mockHealthSeeded = true
+
+  if (scen === "os-notify-disabled") {
+    mockAlertPrefs = {
+      ...mockAlertPrefs,
+      osNotificationsAvailable: false,
+      lastOsError: "windows-notifications-disabled",
+    }
+  }
+
+  const ts = now()
+  const nowMs = Date.parse(ts)
+  const hk = db.assets.find((a) => a.type === "vps" && a.connection.sshAlias === "hk-edge")
+  const sg = db.assets.find((a) => a.type === "vps" && a.connection.sshAlias === "sg-db")
+
+  if (hk) {
+    const cov = buildMockCoverage(hk.id, 30, 128 * 1024 * 1024, 3_620_000, false)
+    const sample = mockSample("probe", 3_620_000)
+    db.serverMonitors.set(hk.id, {
+      assetId: hk.id,
+      enabled: true,
+      state: "running",
+      serviceScope: "system",
+      persistence: "guaranteed",
+      installedVersion: "0.9.0",
+      targetVersion: "0.9.0",
+      arch: "x86_64",
+      runningUser: "cloudlink-probe",
+      lastVerifiedAt: ts,
+      lastSampleAt: ts,
+      lastSample: sample,
+      capabilities: {
+        hostMetrics: "available",
+        cgroupV2: "available",
+        systemdDbus: "available",
+        dockerEvents: "available",
+        listeningSockets: 0,
+        runningUser: "cloudlink-probe",
+        runningUid: 998,
+        hasDockerSocketAccess: false,
+      },
+      storageBytes: 3_620_000,
+      budgetBytes: 128 * 1024 * 1024,
+      retentionDays: 30,
+      historyPreserved: false,
+      hostFingerprint: `mock-host-id:${hk.id}`,
+      sourceDbId: cov.sourceDbId,
+      coverage: cov,
+      lastSyncedAt: ts,
+      dockerEventsEnabled: true,
+      dockerEventsSource: "journald",
+      hubSyncEnabled: true,
+      updatedAt: ts,
+    })
+    db.monitorHistoryCache.set(hk.id, buildMockHistory(hk.id, cov, true))
+    mockWatchedServices.set(`${hk.id}:docker:openresty`, {
+      assetId: hk.id,
+      kind: "docker",
+      name: "openresty",
+      watched: true,
+      updatedAt: ts,
+    })
+    mockWatchedServices.set(`${hk.id}:systemd:nginx.service`, {
+      assetId: hk.id,
+      kind: "systemd",
+      name: "nginx.service",
+      watched: true,
+      updatedAt: ts,
+    })
+    mockAlerts.push({
+      id: "alt_mock_backfill_1",
+      assetId: hk.id,
+      assetName: hk.name,
+      eventId: `evt:mem:${hk.id}:1`,
+      dedupKey: "backfill:nocturnal",
+      kind: "host-memory-high",
+      severity: "critical",
+      subjectType: "host",
+      subjectId: "memory",
+      summary: "离线期间补回 3 条异常事件（含内存峰值 94.7% 与 nginx.service 异常退出）",
+      observedAt: new Date(nowMs - 48 * 300_000).toISOString(),
+      observedAtMs: nowMs - 48 * 300_000,
+      count: 3,
+      isRecovery: false,
+      isBackfillSummary: true,
+      backfillFromMs: nowMs - 48 * 300_000,
+      backfillToMs: nowMs - 24 * 300_000,
+      notifiedOs: scen !== "os-notify-disabled",
+      acknowledged: false,
+      createdAt: ts,
+    })
+    mockCloudLinks.set(hk.id, {
+      assetId: hk.id,
+      cliAssetId: db.assets.find((a) => a.type === "cli")?.id ?? "ast_cf",
+      provider: "oracle",
+      account: "DEFAULT",
+      instanceId: "ocid1.instance.oc1.ap-singapore-1.hkedge01",
+      instanceName: "hk-edge-arm",
+      region: "ap-singapore-1",
+      shape: "VM.Standard.A1.Flex · 4C/24G",
+      lifecycleState: "RUNNING",
+      confirmedAt: ts,
+      lastCheckedAt: ts,
+    })
+    mockHubSync.set(hk.id, {
+      assetId: hk.id,
+      hubSyncEnabled: true,
+      lastPushedAt: ts,
+      pendingCount: 0,
+      offlineVisible: true,
+    })
+  }
+
+  if (sg) {
+    const staleMs = nowMs - 38 * 60_000
+    const staleTs = new Date(staleMs).toISOString()
+    const cov = buildMockCoverage(sg.id, 30, 128 * 1024 * 1024, 122 * 1024 * 1024, true)
+    const sample = { ...mockSample("probe", 122 * 1024 * 1024), collectedAt: staleTs, collectedAtMs: staleMs, cpuUsagePct: 31.4 }
+    db.serverMonitors.set(sg.id, {
+      assetId: sg.id,
+      enabled: true,
+      state: "unverified",
+      serviceScope: "system",
+      persistence: "guaranteed",
+      installedVersion: "0.9.0",
+      targetVersion: "0.9.0",
+      arch: "x86_64",
+      runningUser: "cloudlink-probe",
+      lastVerifiedAt: staleTs,
+      lastSampleAt: staleTs,
+      lastSample: sample,
+      capabilities: {
+        hostMetrics: "available",
+        cgroupV2: "permission-denied",
+        systemdDbus: "available",
+        dockerEvents: "unavailable",
+        listeningSockets: 0,
+        runningUser: "cloudlink-probe",
+        runningUid: 998,
+        hasDockerSocketAccess: false,
+      },
+      storageBytes: 122 * 1024 * 1024,
+      budgetBytes: 128 * 1024 * 1024,
+      retentionDays: 30,
+      historyPreserved: false,
+      hostFingerprint: `mock-host-id:${sg.id}`,
+      sourceDbId: cov.sourceDbId,
+      coverage: cov,
+      lastSyncedAt: staleTs,
+      dockerEventsEnabled: false,
+      hubSyncEnabled: false,
+      lastError: { code: "ssh-unavailable", at: ts, rolledBack: false },
+      updatedAt: ts,
+    })
+    db.monitorHistoryCache.set(sg.id, buildMockHistory(sg.id, cov, false))
+    mockCloudLinks.set(sg.id, {
+      assetId: sg.id,
+      cliAssetId: db.assets.find((a) => a.type === "cli")?.id ?? "ast_cf",
+      provider: "oracle",
+      account: "DEFAULT",
+      instanceId: "ocid1.instance.oc1.ap-singapore-1.sgdb01",
+      instanceName: "sg-db-primary",
+      region: "ap-singapore-1",
+      shape: "VM.Standard.E4.Flex · 2C/8G",
+      lifecycleState: "RUNNING",
+      confirmedAt: ts,
+      lastCheckedAt: ts,
+    })
+  }
+
+  const ep1: MonitorEndpoint = {
+    id: "ep_mock_site",
+    name: "官网首页",
+    url: "https://cloudlink.blessc.com",
+    assetId: hk?.id,
+    expectedStatus: 200,
+    timeoutMs: 8000,
+    intervalSecs: 300,
+    locations: [
+      { id: "local", kind: "local", label: "本机桌面" },
+      ...(hk ? [{ id: `probe:${hk.id}`, kind: "probe" as const, label: hk.name, assetId: hk.id }] : []),
+    ],
+    enabled: true,
+    createdAt: ts,
+    updatedAt: ts,
+  }
+  const ep2: MonitorEndpoint = {
+    id: "ep_mock_api",
+    name: "API 健康检查",
+    url: "https://api.example.com/health",
+    assetId: hk?.id,
+    expectedStatus: 200,
+    timeoutMs: 8000,
+    intervalSecs: 300,
+    locations: [
+      { id: "local", kind: "local", label: "本机桌面" },
+      ...(hk ? [{ id: `probe:${hk.id}`, kind: "probe" as const, label: hk.name, assetId: hk.id }] : []),
+    ],
+    enabled: true,
+    createdAt: ts,
+    updatedAt: ts,
+  }
+  mockEndpoints.set(ep1.id, ep1)
+  mockEndpoints.set(ep2.id, ep2)
+  mockEndpointChecks.set(ep1.id, [
+    {
+      checkId: "chk_1",
+      endpointId: ep1.id,
+      locationId: "local",
+      locationKind: "local",
+      locationLabel: "本机桌面",
+      outcome: "ok",
+      httpStatus: 200,
+      latencyMs: 138,
+      certExpiresAt: new Date(nowMs + 64 * 86_400_000).toISOString(),
+      certDaysRemaining: 64,
+      checkedAt: ts,
+      checkedAtMs: nowMs,
+    },
+    ...(hk
+      ? [
+          {
+            checkId: "chk_2",
+            endpointId: ep1.id,
+            locationId: `probe:${hk.id}`,
+            locationKind: "probe" as const,
+            locationLabel: hk.name,
+            outcome: "ok" as const,
+            httpStatus: 200,
+            latencyMs: 62,
+            certExpiresAt: new Date(nowMs + 64 * 86_400_000).toISOString(),
+            certDaysRemaining: 64,
+            checkedAt: ts,
+            checkedAtMs: nowMs,
+          },
+        ]
+      : []),
+  ])
+  mockEndpointChecks.set(ep2.id, [
+    {
+      checkId: "chk_3",
+      endpointId: ep2.id,
+      locationId: "local",
+      locationKind: "local",
+      locationLabel: "本机桌面",
+      outcome: "target-failed",
+      httpStatus: 502,
+      latencyMs: 812,
+      certExpiresAt: new Date(nowMs + 10 * 86_400_000).toISOString(),
+      certDaysRemaining: 10,
+      error: "expected-status-200-got-502",
+      checkedAt: ts,
+      checkedAtMs: nowMs,
+    },
+    ...(hk
+      ? [
+          {
+            checkId: "chk_4",
+            endpointId: ep2.id,
+            locationId: `probe:${hk.id}`,
+            locationKind: "probe" as const,
+            locationLabel: hk.name,
+            outcome: "cert-expiring" as const,
+            httpStatus: 200,
+            latencyMs: 19,
+            certExpiresAt: new Date(nowMs + 10 * 86_400_000).toISOString(),
+            certDaysRemaining: 10,
+            error: "tls-certificate-expiring",
+            checkedAt: ts,
+            checkedAtMs: nowMs,
+          },
+        ]
+      : []),
+  ])
+}
 
 function monitorScenario(): string {
   if (typeof window === "undefined") return ""
@@ -39,6 +351,8 @@ function defaultStatus(assetId: string): ServerMonitorStatus {
     budgetBytes: 128 * 1024 * 1024,
     retentionDays: 30,
     historyPreserved: false,
+    dockerEventsEnabled: false,
+    hubSyncEnabled: false,
     updatedAt: now(),
   }
 }
@@ -114,30 +428,39 @@ function buildMockHistory(
   const nowMs = Date.parse(now())
   const fromMs = coverage.earliestAvailableMs ?? nowMs - 24 * 3_600_000
   const hostSeries: TieredHostPoint[] = []
-  for (let i = 12; i >= 0; i -= 1) {
-    const bucketStartMs = nowMs - i * 300_000
-    const isSpike = includeNocturnalIncident && i === 6
+  const stepMs = 300_000 // True 5-minute buckets across 24h (288 buckets), matching real Rust probe 5m rollup layer
+  const gapStartMs = nowMs - 28 * stepMs
+  const gapEndMs = nowMs - 24 * stepMs // Explicit 20-minute host-reboot collection gap
+  for (let i = 287; i >= 0; i -= 1) {
+    const bucketStartMs = nowMs - i * stepMs
+    if (includeNocturnalIncident && bucketStartMs > gapStartMs && bucketStartMs < gapEndMs) {
+      continue
+    }
+    const isSpike = includeNocturnalIncident && i >= 46 && i <= 49
+    const wave = Math.sin(i * 0.14) * 7 + Math.cos(i * 0.06) * 4
+    const cpuBase = Math.max(8, Math.min(48, 22 + wave))
+    const memBaseMb = Math.round(1_680 + Math.sin(i * 0.09) * 260)
     hostSeries.push({
-      layer: i <= 2 ? "raw" : "5m",
+      layer: "5m",
       bucketStartMs,
-      bucketEndMs: i <= 2 ? bucketStartMs : bucketStartMs + 300_000,
-      cpuAvgPct: isSpike ? 88.4 : 16.5,
-      cpuMinPct: isSpike ? 42.0 : 11.2,
-      cpuMaxPct: isSpike ? 96.2 : 24.8,
-      memUsedAvgBytes: isSpike ? 3_650 * 1024 * 1024 : 1_840 * 1024 * 1024,
-      memUsedMinBytes: 1_720 * 1024 * 1024,
-      memUsedMaxBytes: isSpike ? 3_880 * 1024 * 1024 : 1_960 * 1024 * 1024,
+      bucketEndMs: bucketStartMs + stepMs,
+      cpuAvgPct: isSpike ? (i === 48 ? 88.4 : 72.5) : Number(cpuBase.toFixed(1)),
+      cpuMinPct: isSpike ? 42.0 : Number(Math.max(4, cpuBase - 5.5).toFixed(1)),
+      cpuMaxPct: isSpike ? 96.2 : Number(Math.min(99, cpuBase + 8.4).toFixed(1)),
+      memUsedAvgBytes: (isSpike ? 3_650 : memBaseMb) * 1024 * 1024,
+      memUsedMinBytes: (memBaseMb - 120) * 1024 * 1024,
+      memUsedMaxBytes: (isSpike ? 3_880 : memBaseMb + 140) * 1024 * 1024,
       memTotalBytes: 4 * 1024 * 1024 * 1024,
       swapUsedMaxBytes: isSpike ? 512 * 1024 * 1024 : 64 * 1024 * 1024,
       diskRootUsedMaxBytes: 13_800 * 1024 * 1024,
       diskRootTotalBytes: 40 * 1024 * 1024 * 1024,
-      load1mAvg: isSpike ? 4.2 : 0.42,
-      load1mMax: isSpike ? 5.1 : 0.65,
+      load1mAvg: isSpike ? 4.2 : Number((0.35 + Math.abs(Math.sin(i * 0.12)) * 0.45).toFixed(2)),
+      load1mMax: isSpike ? 5.1 : 0.95,
       diskReadAvgBps: 4096,
       diskWriteAvgBps: 12288,
       netRxAvgBps: 32768,
       netTxAvgBps: 16384,
-      sampleCount: i <= 2 ? 1 : 20,
+      sampleCount: 20,
       coverageRatio: 1.0,
       source: "probe",
       clockJumped: false,
@@ -155,8 +478,8 @@ function buildMockHistory(
           subjectType: "host",
           subjectId: "memory",
           source: "probe",
-          observedAt: new Date(nowMs - 6 * 300_000).toISOString(),
-          observedAtMs: nowMs - 6 * 300_000,
+          observedAt: new Date(nowMs - 48 * stepMs).toISOString(),
+          observedAtMs: nowMs - 48 * stepMs,
           summary: "host-memory-high:memory",
           detail: "pct=94.7 peak=94.7",
           value: 94.7,
@@ -170,8 +493,8 @@ function buildMockHistory(
           subjectType: "service",
           subjectId: "nginx.service",
           source: "systemd-dbus",
-          observedAt: new Date(nowMs - 5 * 300_000).toISOString(),
-          observedAtMs: nowMs - 5 * 300_000,
+          observedAt: new Date(nowMs - 46 * stepMs).toISOString(),
+          observedAtMs: nowMs - 46 * stepMs,
           summary: "service-failed:nginx.service",
           detail: "state=active->failed result=exit-code exit=1",
           value: 1,
@@ -184,8 +507,8 @@ function buildMockHistory(
           subjectType: "host",
           subjectId: "host",
           source: "probe",
-          observedAt: new Date(nowMs - 3 * 300_000).toISOString(),
-          observedAtMs: nowMs - 3 * 300_000,
+          observedAt: new Date(gapEndMs).toISOString(),
+          observedAtMs: gapEndMs,
           summary: "host-reboot",
           detail: "prev_boot=boot-0 curr_boot=boot-1",
         },
@@ -197,9 +520,9 @@ function buildMockHistory(
         {
           gapId: `gap:reboot:${assetId}:1`,
           seq: 1,
-          startMs: nowMs - 3 * 300_000 - 180_000,
-          endMs: nowMs - 3 * 300_000,
-          durationSecs: 180,
+          startMs: gapStartMs,
+          endMs: gapEndMs,
+          durationSecs: 1200,
           reason: "host-reboot",
           source: "probe",
         },
@@ -249,12 +572,15 @@ function saveAndEmit(status: ServerMonitorStatus) {
 }
 
 export const monitorHandlers: Record<string, (args: Record<string, unknown>) => unknown> = {
-  list_server_monitors: () =>
-    db.assets
+  list_server_monitors: () => {
+    ensureHealthShowcaseSeed()
+    return db.assets
       .filter((a) => a.type === "vps")
-      .map((a) => getOrDefault(a.id)),
+      .map((a) => getOrDefault(a.id))
+  },
 
   get_server_monitor: ({ assetId }) => {
+    ensureHealthShowcaseSeed()
     const server = serverById(assetId as string)
     return getOrDefault(server.id)
   },
@@ -350,6 +676,9 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       sourceDbId: coverage.sourceDbId,
       coverage,
       lastSyncedAt: prev.lastSyncedAt,
+      dockerEventsEnabled: prev.dockerEventsEnabled,
+      dockerEventsSource: prev.dockerEventsSource,
+      hubSyncEnabled: prev.hubSyncEnabled,
       lastError: undefined,
       updatedAt: ts,
     }
@@ -637,5 +966,310 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     }
     saveAndEmit(next)
     return sample
+  },
+
+  list_monitor_alerts: ({ assetId }) => {
+    ensureHealthShowcaseSeed()
+    return assetId ? mockAlerts.filter((a) => a.assetId === assetId) : [...mockAlerts]
+  },
+
+  get_monitor_alert_prefs: () => {
+    ensureHealthShowcaseSeed()
+    return mockAlertPrefs
+  },
+
+  update_monitor_alert_prefs: ({ req }) => {
+    const r = req as UpdateMonitorAlertPrefsRequest
+    mockAlertPrefs = {
+      ...mockAlertPrefs,
+      ...(r.enabled !== undefined ? { enabled: r.enabled } : {}),
+      ...(r.notifyRecovery !== undefined ? { notifyRecovery: r.notifyRecovery } : {}),
+      ...(r.backfillSummaryEnabled !== undefined ? { backfillSummaryEnabled: r.backfillSummaryEnabled } : {}),
+      ...(r.cooldownSecs !== undefined ? { cooldownSecs: r.cooldownSecs } : {}),
+    }
+    return mockAlertPrefs
+  },
+
+  acknowledge_monitor_alert: ({ alertId }) => {
+    const target = mockAlerts.find((a) => a.id === alertId)
+    if (target) target.acknowledged = true
+    return target ?? null
+  },
+
+  acknowledge_all_monitor_alerts: ({ assetId }) => {
+    let n = 0
+    for (const a of mockAlerts) {
+      if (!a.acknowledged && (!assetId || a.assetId === assetId)) {
+        a.acknowledged = true
+        n += 1
+      }
+    }
+    return n
+  },
+
+  locate_monitor_event: ({ assetId, eventId, observedAtMs }) => {
+    void emit("monitor://locate-event", { assetId, eventId, observedAtMs })
+    return null
+  },
+
+  inspect_server_services: ({ assetId }) => {
+    ensureHealthShowcaseSeed()
+    const server = serverById(assetId as string)
+    const st = getOrDefault(server.id)
+    const cgroupDenied = st.capabilities?.cgroupV2 === "permission-denied"
+    const ts = now()
+    const out: ServiceHealthSnapshot[] = server.services.map((svc, idx) => {
+      const kind = svc.kind === "docker" ? "docker" : "systemd"
+      const watched = mockWatchedServices.get(`${server.id}:${kind}:${svc.name}`)?.watched ?? false
+      return {
+        assetId: server.id,
+        name: svc.name,
+        kind,
+        instanceId: kind === "docker" ? `${idx + 1}`.repeat(64) : `${svc.name}.service`,
+        state: kind === "docker" ? "running" : "active",
+        subState: kind === "systemd" ? "running" : undefined,
+        healthStatus: kind === "docker" ? (idx === 0 ? "healthy" : "none") : undefined,
+        exitCode: 0,
+        restartCount: idx === 0 ? 1 : 0,
+        cpuPct: cgroupDenied ? undefined : idx === 0 ? 4.2 : 1.1,
+        memUsedBytes: cgroupDenied ? undefined : (idx === 0 ? 218 : 64) * 1024 * 1024,
+        memLimitBytes: cgroupDenied ? undefined : 512 * 1024 * 1024,
+        oomKillCount: cgroupDenied ? undefined : 0,
+        image: svc.image,
+        watched,
+        critical: svc.critical,
+        source: cgroupDenied ? "ssh-inspect" : kind === "docker" ? "cgroup-v2+ssh-inspect" : "systemd-dbus",
+        observedAt: ts,
+        metricsAvailability: cgroupDenied ? "permission-denied" : "available",
+        unavailableReason: cgroupDenied ? "cgroup-v2-permission-denied" : undefined,
+      }
+    })
+    if (out.length === 0 && st.state === "running") {
+      out.push({
+        assetId: server.id,
+        name: "nginx.service",
+        kind: "systemd",
+        instanceId: "nginx.service",
+        state: "active",
+        subState: "running",
+        exitCode: 0,
+        restartCount: 1,
+        watched: mockWatchedServices.get(`${server.id}:systemd:nginx.service`)?.watched ?? false,
+        critical: false,
+        source: "systemd-dbus",
+        observedAt: ts,
+        metricsAvailability: "available",
+      })
+    }
+    return out
+  },
+
+  list_watched_services: ({ assetId }) => {
+    ensureHealthShowcaseSeed()
+    const all = Array.from(mockWatchedServices.values()).filter((w) => w.watched)
+    return assetId ? all.filter((w) => w.assetId === assetId) : all
+  },
+
+  set_watched_service: ({ req }) => {
+    const r = req as SetWatchedServiceRequest
+    const entry: WatchedServiceEntry = {
+      assetId: r.assetId,
+      kind: r.kind,
+      name: r.name,
+      watched: r.watched,
+      updatedAt: now(),
+    }
+    const key = `${r.assetId}:${r.kind}:${r.name}`
+    if (r.watched) mockWatchedServices.set(key, entry)
+    else mockWatchedServices.delete(key)
+    return entry
+  },
+
+  fetch_service_logs: ({ req }) => {
+    const r = req as ServiceLogsRequest
+    return {
+      assetId: r.assetId,
+      kind: r.kind,
+      name: r.name,
+      lines: [
+        `${now()} INFO [${r.name}] listening on :443`,
+        `${now()} WARN [${r.name}] upstream retry authorization=[REDACTED]`,
+        `${now()} INFO [${r.name}] health check passed`,
+      ],
+      truncated: false,
+      redactedCount: 1,
+      fetchedAt: now(),
+      source: r.kind === "docker" ? "ssh-docker-logs" : "ssh-journalctl",
+    } satisfies ServiceLogsResponse
+  },
+
+  update_docker_events_config: ({ req }) => {
+    const r = req as UpdateDockerEventsConfigRequest
+    const server = serverById(r.assetId)
+    if (r.enabled && r.source?.toLowerCase().includes("docker.sock")) {
+      fail("settings-invalid")
+    }
+    const prev = getOrDefault(server.id)
+    const next: ServerMonitorStatus = {
+      ...prev,
+      dockerEventsEnabled: r.enabled,
+      dockerEventsSource: r.enabled ? (r.source || "journald") : undefined,
+      updatedAt: now(),
+    }
+    saveAndEmit(next)
+    return next
+  },
+
+  list_monitor_endpoints: () => {
+    ensureHealthShowcaseSeed()
+    return Array.from(mockEndpoints.values()).map((ep): EndpointOverviewItem => {
+      const checks = mockEndpointChecks.get(ep.id) ?? []
+      const latestByLoc = new Map<string, EndpointCheckResult>()
+      for (const chk of checks) {
+        const prev = latestByLoc.get(chk.locationId)
+        if (!prev || chk.checkedAtMs >= prev.checkedAtMs) {
+          latestByLoc.set(chk.locationId, chk)
+        }
+      }
+      const latestLocal = Array.from(latestByLoc.values()).find((c) => c.locationKind === "local")
+      const latestExternal = Array.from(latestByLoc.values())
+        .filter((c) => c.locationKind !== "local")
+        .sort((a, b) => a.locationLabel.localeCompare(b.locationLabel))
+      const valid = checks.filter((c) => c.outcome !== "checker-offline")
+      const ok = valid.filter((c) => c.outcome === "ok" || c.outcome === "cert-expiring")
+      return {
+        endpoint: ep,
+        latestLocal,
+        latestExternal,
+        recentChecks: checks,
+        coverageRatio: valid.length > 0 ? ok.length / valid.length : 0,
+        gapCount: 0,
+      }
+    })
+  },
+
+  save_monitor_endpoint: ({ req }) => {
+    const r = req as SaveMonitorEndpointRequest
+    const ts = now()
+    const id = r.id ?? `ep_${Date.now()}`
+    const prev = mockEndpoints.get(id)
+    const ep: MonitorEndpoint = {
+      id,
+      name: r.name.trim(),
+      url: r.url.trim(),
+      assetId: r.assetId,
+      projectId: r.projectId,
+      expectedStatus: r.expectedStatus ?? 200,
+      timeoutMs: r.timeoutMs ?? 10_000,
+      intervalSecs: r.intervalSecs ?? 300,
+      locations: r.locations,
+      enabled: r.enabled,
+      createdAt: prev?.createdAt ?? ts,
+      updatedAt: ts,
+    }
+    mockEndpoints.set(id, ep)
+    return ep
+  },
+
+  delete_monitor_endpoint: ({ id }) => {
+    mockEndpoints.delete(id as string)
+    mockEndpointChecks.delete(id as string)
+    return null
+  },
+
+  run_monitor_endpoint_check: ({ id }) => {
+    const ep = mockEndpoints.get(id as string)
+    if (!ep) return fail("not-found")
+    const ts = now()
+    const nowMs = Date.parse(ts)
+    const checks: EndpointCheckResult[] = ep.locations.map((loc, idx) => ({
+      checkId: `chk_${nowMs}_${idx}`,
+      endpointId: ep.id,
+      locationId: loc.id,
+      locationKind: loc.kind,
+      locationLabel: loc.label,
+      outcome: "ok",
+      httpStatus: ep.expectedStatus,
+      latencyMs: loc.kind === "local" ? 112 : 34,
+      certExpiresAt: ep.url.startsWith("https://") ? new Date(nowMs + 72 * 86_400_000).toISOString() : undefined,
+      certDaysRemaining: ep.url.startsWith("https://") ? 72 : undefined,
+      checkedAt: ts,
+      checkedAtMs: nowMs,
+    }))
+    mockEndpointChecks.set(ep.id, [...(mockEndpointChecks.get(ep.id) ?? []), ...checks])
+    return {
+      endpoint: ep,
+      latestLocal: checks.find((c) => c.locationKind === "local"),
+      latestExternal: checks.filter((c) => c.locationKind !== "local"),
+      recentChecks: mockEndpointChecks.get(ep.id) ?? [],
+      coverageRatio: 1,
+      gapCount: 0,
+    } satisfies EndpointOverviewItem
+  },
+
+  list_monitor_hub_sync_configs: () => {
+    ensureHealthShowcaseSeed()
+    return Array.from(mockHubSync.values())
+  },
+
+  set_monitor_hub_sync: ({ req }) => {
+    const r = req as SetMonitorHubSyncRequest
+    const prev = getOrDefault(r.assetId)
+    const cfg: MonitorHubSyncConfig = {
+      assetId: r.assetId,
+      hubSyncEnabled: r.enabled,
+      lastPushedAt: r.enabled ? now() : undefined,
+      pendingCount: 0,
+      offlineVisible: r.enabled,
+    }
+    mockHubSync.set(r.assetId, cfg)
+    saveAndEmit({ ...prev, hubSyncEnabled: r.enabled, updatedAt: now() })
+    return cfg
+  },
+
+  list_monitor_cloud_links: () => {
+    ensureHealthShowcaseSeed()
+    return Array.from(mockCloudLinks.values())
+  },
+
+  confirm_monitor_cloud_link: ({ req }) => {
+    const r = req as ConfirmCloudLinkRequest
+    const ts = now()
+    const link: MonitorCloudLink = {
+      assetId: r.assetId,
+      cliAssetId: r.cliAssetId,
+      provider: "oracle",
+      account: "DEFAULT",
+      instanceId: r.instanceId,
+      instanceName: r.instanceName,
+      region: r.region,
+      shape: r.shape,
+      lifecycleState: r.lifecycleState ?? "RUNNING",
+      confirmedAt: ts,
+      lastCheckedAt: ts,
+    }
+    mockCloudLinks.set(r.assetId, link)
+    return link
+  },
+
+  remove_monitor_cloud_link: ({ assetId }) => {
+    mockCloudLinks.delete(assetId as string)
+    return null
+  },
+
+  get_monitor_event_context: ({ assetId, eventId, observedAtMs }) => {
+    const ms = Number(observedAtMs)
+    const mems = db.memoryEntries
+      .filter((m) => m.assetId === assetId || m.assetIds.includes(assetId as string))
+      .slice(0, 5)
+      .map((m) => ({ id: m.id, title: m.title, scope: m.scope, updatedAt: m.updatedAt }))
+    return {
+      assetId: assetId as string,
+      eventId: eventId as string,
+      windowFromMs: ms - 30 * 60_000,
+      windowToMs: ms + 30 * 60_000,
+      operationsCount: db.operations.filter((o) => o.assetId === assetId).length,
+      relatedMemories: mems,
+    } satisfies MonitorEventRelatedContext
   },
 }

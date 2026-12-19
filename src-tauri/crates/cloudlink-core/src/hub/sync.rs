@@ -14,7 +14,9 @@ use crate::model::memory::{MemoryEntry, MemoryLink, MemoryNodeKind, MemoryStaleR
 use crate::model::misc::IpcErrorId;
 use crate::model::task::{Task, TaskStatus};
 use crate::model::Detail;
-use crate::hub::protocol::{HubRevocationPayload, HubSyncBundle, HubSyncDelta, TaskReconcileItem};
+use crate::hub::protocol::{
+    HubMonitorAssetSync, HubMonitorSyncPayload, HubRevocationPayload, HubSyncBundle, HubSyncDelta, TaskReconcileItem,
+};
 use crate::error::AppError;
 
 /// 从桌面端构造受控同步包：只包含已授权给至少一个未撤销远程客户端或已显式开启离机访问的资源与项目，
@@ -124,6 +126,72 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
     let executors = db.list_executors()?;
     let execution_config = Some(db.get_execution_config()?);
 
+    // P15f：仅同步已授权且显式开启 Hub 同步的服务器运行状况、其关联站点检查与双端均授权的云去重关联
+    let mut synced_monitor_assets = BTreeSet::new();
+    let mut monitor_servers = Vec::new();
+    let now_ms = crate::time::now_secs() * 1000;
+    let thirty_days_ms = 30_i64 * 86_400 * 1000;
+    for asset in &assets {
+        if asset.as_server().is_none() {
+            continue;
+        }
+        let aid = asset.id();
+        let sync_cfg = db.get_monitor_hub_sync_config(aid)?;
+        let Some(status) = db.get_server_monitor(aid)? else {
+            continue;
+        };
+        if !sync_cfg.hub_sync_enabled && !status.hub_sync_enabled {
+            continue;
+        }
+        let (last_ev_ms, last_sample_ms) = db.get_monitor_hub_sync_watermarks(aid)?;
+        // 留出 60s 安全重叠窗口，离线积压完整补传，Hub 侧按主键幂等去重
+        let since_sample = if last_sample_ms > 0 {
+            last_sample_ms.saturating_sub(60_000).max(now_ms - thirty_days_ms)
+        } else {
+            now_ms - thirty_days_ms
+        };
+        let since_event = if last_ev_ms > 0 {
+            last_ev_ms.saturating_sub(60_000).max(now_ms - thirty_days_ms)
+        } else {
+            now_ms - thirty_days_ms
+        };
+        let (host_raw, host_rollups, events, gaps) =
+            db.export_monitor_asset_for_hub(aid, since_sample, since_event)?;
+        synced_monitor_assets.insert(aid.to_string());
+        monitor_servers.push(HubMonitorAssetSync {
+            asset_id: aid.to_string(),
+            status,
+            host_raw,
+            host_rollups,
+            events,
+            gaps,
+        });
+    }
+    let mut monitor_endpoints = Vec::new();
+    let mut monitor_endpoint_checks = Vec::new();
+    for ep in db.list_monitor_endpoints()? {
+        if ep
+            .asset_id
+            .as_deref()
+            .is_some_and(|aid| synced_monitor_assets.contains(aid))
+        {
+            let checks = db.list_endpoint_check_results(&ep.id, now_ms - thirty_days_ms, now_ms, 200)?;
+            monitor_endpoint_checks.extend(checks);
+            monitor_endpoints.push(ep);
+        }
+    }
+    let monitor_cloud_links = db
+        .list_monitor_cloud_links()?
+        .into_iter()
+        .filter(|l| synced_monitor_assets.contains(&l.asset_id) && allowed_assets.contains(&l.cli_asset_id))
+        .collect();
+    let monitor = Some(HubMonitorSyncPayload {
+        servers: monitor_servers,
+        endpoints: monitor_endpoints,
+        endpoint_checks: monitor_endpoint_checks,
+        cloud_links: monitor_cloud_links,
+    });
+
     Ok(HubSyncBundle {
         auth_revision,
         sync_seq: hub_cfg.last_sync_seq.saturating_add(1),
@@ -145,6 +213,7 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         executors,
         execution_config,
         pending_revocation_ids: pending_revs.into_iter().map(|r| r.id).collect(),
+        monitor,
     })
 }
 
@@ -374,6 +443,78 @@ pub fn apply_sync_bundle_on_hub(
         for ex in &bundle.executors {
             db.upsert_executor(ex)?;
         }
+
+        // P15f：应用已授权运行状况增量并立即裁剪撤权/关闭同步资产的监控残留
+        let incoming_monitor_ids: BTreeSet<&str> = bundle
+            .monitor
+            .as_ref()
+            .map(|m| {
+                m.servers
+                    .iter()
+                    .map(|s| s.asset_id.as_str())
+                    .filter(|aid| incoming_asset_ids.contains(aid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for existing_aid in db.list_hub_synced_monitor_asset_ids()? {
+            if !incoming_monitor_ids.contains(existing_aid.as_str()) {
+                db.purge_hub_monitor_for_asset(&existing_aid)?;
+            }
+        }
+        if let Some(mon) = &bundle.monitor {
+            for srv in &mon.servers {
+                if !incoming_asset_ids.contains(srv.asset_id.as_str()) {
+                    continue;
+                }
+                db.upsert_hub_monitor_asset_sync(
+                    &srv.asset_id,
+                    &srv.status,
+                    &srv.host_raw,
+                    &srv.host_rollups,
+                    &srv.events,
+                    &srv.gaps,
+                    now_iso,
+                )?;
+            }
+            let incoming_ep_ids: BTreeSet<&str> = mon.endpoints.iter().map(|e| e.id.as_str()).collect();
+            for existing_ep in db.list_monitor_endpoints()? {
+                if !incoming_ep_ids.contains(existing_ep.id.as_str()) {
+                    let _ = db.delete_monitor_endpoint(&existing_ep.id);
+                }
+            }
+            for ep in &mon.endpoints {
+                if ep
+                    .asset_id
+                    .as_deref()
+                    .is_some_and(|aid| incoming_monitor_ids.contains(aid))
+                {
+                    db.put_monitor_endpoint(ep)?;
+                }
+            }
+            for check in &mon.endpoint_checks {
+                if incoming_ep_ids.contains(check.endpoint_id.as_str()) {
+                    db.insert_endpoint_check_result(check)?;
+                }
+            }
+            for link in &mon.cloud_links {
+                if incoming_monitor_ids.contains(link.asset_id.as_str())
+                    && incoming_asset_ids.contains(link.cli_asset_id.as_str())
+                {
+                    db.put_monitor_cloud_link(link)?;
+                }
+            }
+        } else {
+            // 若旧包未携带监控子包，清理孤儿站点检查记录
+            for existing_ep in db.list_monitor_endpoints()? {
+                if existing_ep
+                    .asset_id
+                    .as_deref()
+                    .is_some_and(|aid| !incoming_asset_ids.contains(aid))
+                {
+                    let _ = db.delete_monitor_endpoint(&existing_ep.id);
+                }
+            }
+        }
     }
 
     // 3. 记忆与任务：增量合并 + 并发编辑冲突保留双方版本
@@ -488,6 +629,28 @@ pub fn apply_revocation_on_hub(
             let _ = db.revoke_tokens_for_client(&narrowed.id);
         }
     }
+    // P15f：高优先级撤权或收窄后立即裁剪不再对任何活跃客户端或离机服务可见的监控缓存
+    let mut still_allowed = BTreeSet::new();
+    for client in db.list_remote_clients()? {
+        if client.revoked {
+            continue;
+        }
+        for g in &client.asset_grants {
+            if g.has_any() {
+                still_allowed.insert(g.asset_id.clone());
+            }
+        }
+    }
+    for srv in db.list_offline_servers()? {
+        if srv.enabled {
+            still_allowed.insert(srv.asset_id);
+        }
+    }
+    for existing_aid in db.list_hub_synced_monitor_asset_ids()? {
+        if !still_allowed.contains(&existing_aid) {
+            db.purge_hub_monitor_for_asset(&existing_aid)?;
+        }
+    }
     Ok(next)
 }
 
@@ -553,6 +716,11 @@ pub fn apply_hub_delta_on_desktop(
     cfg.last_sync_seq = cfg.last_sync_seq.max(delta.sync_seq);
     cfg.last_synced_at = Some(now_iso.to_string());
     db.put_hub_config(&cfg)?;
+    for sync_cfg in db.list_monitor_hub_sync_configs()? {
+        if sync_cfg.hub_sync_enabled {
+            let _ = db.mark_monitor_hub_synced(&sync_cfg.asset_id, now_iso);
+        }
+    }
     tx.commit()?;
     Ok(conflicts)
 }

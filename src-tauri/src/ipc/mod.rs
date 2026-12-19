@@ -23,11 +23,14 @@ mod update;
 
 pub use backend::{Backend, EventSink, TauriEvents};
 pub use execution::begin_runtime;
+pub use monitor::MonitorNotifier;
 
 #[cfg(test)]
 mod p12_tests;
 #[cfg(test)]
 mod p13_tests;
+#[cfg(test)]
+mod p15_suite_tests;
 #[cfg(test)]
 mod p15a_tests;
 #[cfg(test)]

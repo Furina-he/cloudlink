@@ -38,8 +38,12 @@ use crate::model::memory::{
 };
 use crate::model::misc::{ActivityItem, ActivityQuery, DeleteResult, SaveResult, Settings, UpdateStatus};
 use crate::model::monitor::{
-    HostSample, InstallMonitorRequest, MonitorActionResult, MonitorHistoryQuery, MonitorHistoryResponse,
-    ServerMonitorStatus, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest, UpdateMonitorPolicyRequest,
+    ConfirmCloudLinkRequest, EndpointOverviewItem, HostSample, InstallMonitorRequest, MonitorActionResult,
+    MonitorAlert, MonitorAlertPrefs, MonitorCloudLink, MonitorEndpoint, MonitorEventRelatedContext,
+    MonitorHistoryQuery, MonitorHistoryResponse, MonitorHubSyncConfig, SaveMonitorEndpointRequest, ServerMonitorStatus,
+    ServiceHealthSnapshot, ServiceLogsRequest, ServiceLogsResponse, SetMonitorHubSyncRequest, SetWatchedServiceRequest,
+    SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest, UpdateDockerEventsConfigRequest,
+    UpdateMonitorAlertPrefsRequest, UpdateMonitorPolicyRequest, WatchedServiceEntry,
 };
 use crate::model::notes::AgentNote;
 use crate::model::project::{
@@ -882,6 +886,168 @@ pub async fn update_server_monitor_policy(
     req: UpdateMonitorPolicyRequest,
 ) -> Result<MonitorActionResult> {
     blocking(state, move |backend| backend.update_server_monitor_policy(req)).await
+}
+
+#[tauri::command]
+pub async fn list_monitor_alerts(
+    state: State<'_, Arc<Backend>>,
+    asset_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<MonitorAlert>> {
+    early(state, move |backend| backend.list_monitor_alerts(asset_id, limit)).await
+}
+
+#[tauri::command]
+pub async fn get_monitor_alert_prefs(state: State<'_, Arc<Backend>>) -> Result<MonitorAlertPrefs> {
+    early(state, |backend| backend.get_monitor_alert_prefs()).await
+}
+
+#[tauri::command]
+pub async fn update_monitor_alert_prefs(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateMonitorAlertPrefsRequest,
+) -> Result<MonitorAlertPrefs> {
+    blocking(state, move |backend| backend.update_monitor_alert_prefs(req)).await
+}
+
+#[tauri::command]
+pub async fn acknowledge_monitor_alert(
+    state: State<'_, Arc<Backend>>,
+    alert_id: String,
+) -> Result<Option<MonitorAlert>> {
+    blocking(state, move |backend| backend.acknowledge_monitor_alert(&alert_id)).await
+}
+
+#[tauri::command]
+pub async fn acknowledge_all_monitor_alerts(state: State<'_, Arc<Backend>>, asset_id: Option<String>) -> Result<u32> {
+    blocking(state, move |backend| backend.acknowledge_all_monitor_alerts(asset_id)).await
+}
+
+#[tauri::command]
+pub async fn locate_monitor_event(
+    state: State<'_, Arc<Backend>>,
+    asset_id: String,
+    event_id: String,
+    observed_at_ms: i64,
+) -> Result<()> {
+    early(state, move |backend| {
+        backend.locate_monitor_event(asset_id, event_id, observed_at_ms)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_server_services(
+    state: State<'_, Arc<Backend>>,
+    asset_id: String,
+    refresh_ssh: bool,
+) -> Result<Vec<ServiceHealthSnapshot>> {
+    blocking(state, move |backend| {
+        backend.inspect_server_services(&asset_id, refresh_ssh)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_watched_services(
+    state: State<'_, Arc<Backend>>,
+    asset_id: Option<String>,
+) -> Result<Vec<WatchedServiceEntry>> {
+    early(state, move |backend| backend.list_watched_services(asset_id)).await
+}
+
+#[tauri::command]
+pub async fn set_watched_service(
+    state: State<'_, Arc<Backend>>,
+    req: SetWatchedServiceRequest,
+) -> Result<WatchedServiceEntry> {
+    blocking(state, move |backend| backend.set_watched_service(req)).await
+}
+
+#[tauri::command]
+pub async fn fetch_service_logs(
+    state: State<'_, Arc<Backend>>,
+    req: ServiceLogsRequest,
+) -> Result<ServiceLogsResponse> {
+    blocking(state, move |backend| backend.fetch_service_logs(req)).await
+}
+
+#[tauri::command]
+pub async fn update_docker_events_config(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateDockerEventsConfigRequest,
+) -> Result<ServerMonitorStatus> {
+    blocking(state, move |backend| backend.update_docker_events_config(req)).await
+}
+
+#[tauri::command]
+pub async fn list_monitor_endpoints(
+    state: State<'_, Arc<Backend>>,
+    window_hours: Option<u32>,
+) -> Result<Vec<EndpointOverviewItem>> {
+    early(state, move |backend| backend.list_monitor_endpoints(window_hours)).await
+}
+
+#[tauri::command]
+pub async fn save_monitor_endpoint(
+    state: State<'_, Arc<Backend>>,
+    req: SaveMonitorEndpointRequest,
+) -> Result<MonitorEndpoint> {
+    blocking(state, move |backend| backend.save_monitor_endpoint(req)).await
+}
+
+#[tauri::command]
+pub async fn delete_monitor_endpoint(state: State<'_, Arc<Backend>>, id: String) -> Result<()> {
+    blocking(state, move |backend| backend.delete_monitor_endpoint(&id)).await
+}
+
+#[tauri::command]
+pub async fn run_monitor_endpoint_check(state: State<'_, Arc<Backend>>, id: String) -> Result<EndpointOverviewItem> {
+    blocking(state, move |backend| backend.run_monitor_endpoint_check(&id)).await
+}
+
+#[tauri::command]
+pub async fn list_monitor_hub_sync_configs(state: State<'_, Arc<Backend>>) -> Result<Vec<MonitorHubSyncConfig>> {
+    early(state, |backend| backend.list_monitor_hub_sync_configs()).await
+}
+
+#[tauri::command]
+pub async fn set_monitor_hub_sync(
+    state: State<'_, Arc<Backend>>,
+    req: SetMonitorHubSyncRequest,
+) -> Result<MonitorHubSyncConfig> {
+    blocking(state, move |backend| backend.set_monitor_hub_sync(req)).await
+}
+
+#[tauri::command]
+pub async fn list_monitor_cloud_links(state: State<'_, Arc<Backend>>) -> Result<Vec<MonitorCloudLink>> {
+    early(state, |backend| backend.list_monitor_cloud_links()).await
+}
+
+#[tauri::command]
+pub async fn confirm_monitor_cloud_link(
+    state: State<'_, Arc<Backend>>,
+    req: ConfirmCloudLinkRequest,
+) -> Result<MonitorCloudLink> {
+    blocking(state, move |backend| backend.confirm_monitor_cloud_link(req)).await
+}
+
+#[tauri::command]
+pub async fn remove_monitor_cloud_link(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<()> {
+    blocking(state, move |backend| backend.remove_monitor_cloud_link(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn get_monitor_event_context(
+    state: State<'_, Arc<Backend>>,
+    asset_id: String,
+    event_id: String,
+    observed_at_ms: i64,
+) -> Result<MonitorEventRelatedContext> {
+    early(state, move |backend| {
+        backend.get_monitor_event_context(&asset_id, &event_id, observed_at_ms)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -8,6 +8,7 @@ mod github;
 pub mod hub;
 mod memory;
 pub mod monitor;
+mod monitor_suite;
 mod p4b;
 mod p4c;
 mod projects;
@@ -163,6 +164,8 @@ const MIGRATIONS: &[&str] = &[
     monitor::MIGRATION,
     // v18: P15b desktop per-server isolated telemetry history cache and atomic sync cursors.
     monitor::HISTORY_MIGRATION,
+    // v19: P15c-g alerts, watched services, container lifecycle events, endpoints, cloud dedup links & Hub sync state.
+    monitor::HEALTH_SUITE_MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

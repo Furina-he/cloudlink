@@ -33,6 +33,14 @@ Certificates: for each site in the server's details file, run on that server
 and mark certificates that expire within 14 days.
 
 If a command is missing on a server (no docker, no systemd), skip it and say so. If a server is unreachable, report it and continue with the next one.
+
+## Continuous health history
+When continuous monitoring is enabled for a server, query cached historical metrics, anomaly events, and explicit collection gaps read-only through the same CloudLink runner (without recompiling this skill and strictly within this target's authorized resources):
+- \`<runner> monitor overview --env <env> --target <target> --window-hours 24\`
+- \`<runner> monitor history --env <env> --target <target> --asset <asset-id> --window-hours 24\`
+- \`<runner> monitor events --env <env> --target <target> --window-hours 24\`
+
+Report the returned source, observed time, coverage, and any collection gaps honestly; do not treat missing intervals as healthy.
 `
 
 const code = (s: string) => `\`${s.slice(0, 128)}\``

@@ -19,6 +19,7 @@ import type {
   CloudScopeSaveRequest,
   CompilePreview,
   CompileStatus,
+  ConfirmCloudLinkRequest,
   ConnectionTestRequest,
   CopyDirectUrlResult,
   CreateDirectUrlRequest,
@@ -30,6 +31,7 @@ import type {
   DeployHubRequest,
   DeployHubResult,
   DistributeResult,
+  EndpointOverviewItem,
   EnvId,
   Environment,
   ExecutionOverview,
@@ -43,9 +45,24 @@ import type {
   HostSample,
   InstallMonitorRequest,
   MonitorActionResult,
+  MonitorAlert,
+  MonitorAlertPrefs,
+  MonitorCloudLink,
+  MonitorEndpoint,
+  MonitorEventRelatedContext,
   MonitorHistoryQuery,
   MonitorHistoryResponse,
+  MonitorHubSyncConfig,
   RuntimeStatus,
+  SaveMonitorEndpointRequest,
+  ServiceHealthSnapshot,
+  ServiceLogsRequest,
+  ServiceLogsResponse,
+  SetMonitorHubSyncRequest,
+  SetWatchedServiceRequest,
+  UpdateDockerEventsConfigRequest,
+  UpdateMonitorAlertPrefsRequest,
+  WatchedServiceEntry,
   ImportHost,
   Inclusion,
   IpcError,
@@ -352,6 +369,48 @@ export const ipc = {
     invoke<MonitorHistoryResponse>("query_server_monitor_history", { query }),
   updateServerMonitorPolicy: (req: UpdateMonitorPolicyRequest) =>
     invoke<MonitorActionResult>("update_server_monitor_policy", { req }),
+  /** P15c–g：告警通知、只读服务详情与脱敏日志、网站检查、Hub 同步与云实例去重 */
+  listMonitorAlerts: (assetId?: string, limit?: number) =>
+    invoke<MonitorAlert[]>("list_monitor_alerts", { assetId, limit }),
+  getMonitorAlertPrefs: () => invoke<MonitorAlertPrefs>("get_monitor_alert_prefs"),
+  updateMonitorAlertPrefs: (req: UpdateMonitorAlertPrefsRequest) =>
+    invoke<MonitorAlertPrefs>("update_monitor_alert_prefs", { req }),
+  acknowledgeMonitorAlert: (alertId: string) =>
+    invoke<MonitorAlert | null>("acknowledge_monitor_alert", { alertId }),
+  acknowledgeAllMonitorAlerts: (assetId?: string) =>
+    invoke<number>("acknowledge_all_monitor_alerts", { assetId }),
+  locateMonitorEvent: (assetId: string, eventId: string, observedAtMs: number) =>
+    invoke<void>("locate_monitor_event", { assetId, eventId, observedAtMs }),
+  inspectServerServices: (assetId: string, refreshSsh = false) =>
+    invoke<ServiceHealthSnapshot[]>("inspect_server_services", { assetId, refreshSsh }),
+  listWatchedServices: (assetId?: string) =>
+    invoke<WatchedServiceEntry[]>("list_watched_services", { assetId }),
+  setWatchedService: (req: SetWatchedServiceRequest) =>
+    invoke<WatchedServiceEntry>("set_watched_service", { req }),
+  fetchServiceLogs: (req: ServiceLogsRequest) =>
+    invoke<ServiceLogsResponse>("fetch_service_logs", { req }),
+  updateDockerEventsConfig: (req: UpdateDockerEventsConfigRequest) =>
+    invoke<ServerMonitorStatus>("update_docker_events_config", { req }),
+  listMonitorEndpoints: (windowHours?: number) =>
+    invoke<EndpointOverviewItem[]>("list_monitor_endpoints", { windowHours }),
+  saveMonitorEndpoint: (req: SaveMonitorEndpointRequest) =>
+    invoke<MonitorEndpoint>("save_monitor_endpoint", { req }),
+  deleteMonitorEndpoint: (id: string) =>
+    invoke<void>("delete_monitor_endpoint", { id }),
+  runMonitorEndpointCheck: (id: string) =>
+    invoke<EndpointOverviewItem>("run_monitor_endpoint_check", { id }),
+  listMonitorHubSyncConfigs: () =>
+    invoke<MonitorHubSyncConfig[]>("list_monitor_hub_sync_configs"),
+  setMonitorHubSync: (req: SetMonitorHubSyncRequest) =>
+    invoke<MonitorHubSyncConfig>("set_monitor_hub_sync", { req }),
+  listMonitorCloudLinks: () =>
+    invoke<MonitorCloudLink[]>("list_monitor_cloud_links"),
+  confirmMonitorCloudLink: (req: ConfirmCloudLinkRequest) =>
+    invoke<MonitorCloudLink>("confirm_monitor_cloud_link", { req }),
+  removeMonitorCloudLink: (assetId: string) =>
+    invoke<void>("remove_monitor_cloud_link", { assetId }),
+  getMonitorEventContext: (assetId: string, eventId: string, observedAtMs: number) =>
+    invoke<MonitorEventRelatedContext>("get_monitor_event_context", { assetId, eventId, observedAtMs }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),
   getSettings: () => invoke<Settings>("get_settings"),

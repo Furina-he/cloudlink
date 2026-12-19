@@ -39,6 +39,8 @@ function makeStatus(overrides: Partial<ServerMonitorStatus> = {}): ServerMonitor
     budgetBytes: 128 * 1024 * 1024,
     retentionDays: 30,
     historyPreserved: false,
+    dockerEventsEnabled: false,
+    hubSyncEnabled: false,
     updatedAt: "2026-12-19T06:00:00Z",
     ...overrides,
   }

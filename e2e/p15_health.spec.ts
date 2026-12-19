@@ -1,0 +1,189 @@
+import { expect, test } from "@playwright/test"
+
+import { collectConsoleErrors, ready, shot } from "./helpers"
+
+test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详情、网站检查与云实例去重", () => {
+  test("6 项导航保持资源默认首页，运行状况总览支持浅深主题、顶栏/侧栏、紧凑窗口、OCI 双真态去重与本机/外部网站检查", async ({
+    page,
+  }) => {
+    const errors = collectConsoleErrors(page)
+    await page.setViewportSize({ width: 1000, height: 680 })
+    await ready(page, "?monitorScenario=health-showcase")
+
+    // 1. 默认首页仍是「资源」，顶栏导航完整包含 6 项且「运行状况」置于「资源」之后（且不占用信号青提示点）
+    const navLabels = await page
+      .locator("nav[aria-label='主导航'] button, header nav button")
+      .allInnerTexts()
+    const cleanLabels = navLabels.map((t) => t.replace(/\s+/g, "").trim()).filter(Boolean)
+    expect(cleanLabels).toHaveLength(6)
+    expect(cleanLabels[0]).toContain("资源")
+    expect(cleanLabels[1]).toBe("运行状况")
+    expect(cleanLabels[2]).toBe("Agent")
+    expect(cleanLabels[3]).toBe("记忆")
+    expect(cleanLabels[4]).toContain("动态")
+    expect(cleanLabels[5]).toBe("设置")
+
+    // 进入「运行状况」
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await expect(page.getByTestId("health-overview")).toBeVisible()
+
+    // 2. 离线回补告警条与定位入口可见
+    await expect(page.getByTestId("health-alerts-bar")).toBeVisible()
+    await expect(page.getByTestId("health-alert-locate-alt_mock_backfill_1")).toBeVisible()
+
+    // 3. 服务器卡片：hk-edge 运行中 + OCI RUNNING，sg-db 同时展示 SSH 失联与 OCI RUNNING 双真态（单卡去重）
+    const hkCard = page.getByTestId("health-server-card-ast_hk_edge")
+    const sgCard = page.getByTestId("health-server-card-ast_sg_db")
+    await expect(hkCard).toBeVisible()
+    await expect(sgCard).toBeVisible()
+    await expect(page.getByTestId("health-oci-strip-ast_hk_edge")).toContainText("hk-edge-arm")
+    await expect(page.getByTestId("health-oci-strip-ast_sg_db")).toContainText("sg-db-primary")
+    await expect(page.getByTestId("health-oci-strip-ast_sg_db")).toContainText("RUNNING")
+    await expect(sgCard).toContainText("SSH")
+
+    // 4. 网站与接口检查：分别呈现本机与外部结果，支持手动检查与新增目标
+    await expect(page.getByTestId("health-endpoint-ep_mock_site")).toBeVisible()
+    await expect(page.getByTestId("health-endpoint-ep_mock_api")).toBeVisible()
+    await page.getByTestId("health-check-endpoint-ep_mock_site").click()
+    await page.locator("[data-slot=toast] button").evaluateAll((els) => els.forEach((el) => (el as HTMLElement).click()))
+
+    // 新增网站检查目标
+    await page.getByTestId("health-add-endpoint-btn").click()
+    await page.locator("#ep-name").fill("状态页检查")
+    await page.locator("#ep-url").fill("https://status.example.com/ping")
+    await page.getByTestId("health-save-endpoint-btn").click()
+    await expect(page.locator("section[aria-labelledby='health-endpoints']")).toContainText("状态页检查")
+    await page.locator("[data-slot=toast] button").evaluateAll((els) => els.forEach((el) => (el as HTMLElement).click()))
+
+    // 视觉验收截图：1000×680 顶栏浅色 & 深色（滚回首屏顶部的服务器卡片与曲线）
+    await page.locator("main > div").first().evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await shot(page, "p15-health-overview-light")
+
+    await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await shot(page, "p15-health-overview-dark")
+    await page.evaluate(() => document.documentElement.classList.remove("dark"))
+
+    // 滚动到关注服务与网站检查区域截图
+    await page.locator("section[aria-labelledby='health-endpoints']").scrollIntoViewIfNeeded()
+    await shot(page, "p15-health-endpoints-light")
+
+    // 切换侧栏导航（设置 -> 外观 -> 侧栏）后复核运行状况
+    await page.locator("nav button", { hasText: "设置" }).first().click()
+    await page.getByRole("button", { name: "侧栏", exact: true }).click()
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await expect(page.getByTestId("health-overview")).toBeVisible()
+    await shot(page, "p15-health-overview-sidebar-light")
+
+    // 切回顶栏并核验 760×520 紧凑窗口无横向溢出
+    await page.locator("nav button", { hasText: "设置" }).first().click()
+    await page.getByRole("button", { name: "顶栏", exact: true }).click()
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await page.setViewportSize({ width: 760, height: 520 })
+    await expect(page.getByTestId("health-overview")).toBeVisible()
+    const overflowX = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(overflowX).toBeLessThanOrEqual(2)
+    await shot(page, "p15-health-overview-compact-light")
+
+    expect(errors).toEqual([])
+  })
+
+  test("告警定位进入详情、SVG 曲线键盘读数、事件关联动态/Wiki、服务只读关注独立于关键服务与脱敏日志、Esc 返回恢复状态", async ({
+    page,
+  }) => {
+    const errors = collectConsoleErrors(page)
+    await page.setViewportSize({ width: 1000, height: 680 })
+    await ready(page, "?monitorScenario=health-showcase")
+
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await expect(page.getByTestId("health-overview")).toBeVisible()
+
+    // 切换时间窗到 7 天，随后点击回补告警的「定位事件」
+    await page.getByTestId("health-range-group").getByRole("button", { name: "7 天" }).click()
+    await page.getByTestId("health-alert-locate-alt_mock_backfill_1").click()
+
+    // 1. 只定位进入详情并高亮对应事件（不触发任何修改操作）
+    await expect(page.getByTestId("health-detail-view")).toBeVisible()
+    await expect(page.getByTestId("health-located-event-badge")).toBeVisible()
+    await expect(page.getByTestId("health-linked-charts")).toBeVisible()
+
+    // 2. 原生 SVG 曲线键盘逐点读数（ArrowLeft / ArrowRight / Home / End）
+    const scrub = page.getByTestId("health-chart-scrub-region")
+    const readout = page.getByTestId("health-chart-readout")
+    await scrub.focus()
+    const beforeReadout = await readout.innerText()
+    await page.keyboard.press("Home")
+    const homeReadout = await readout.innerText()
+    await page.keyboard.press("End")
+    const endReadout = await readout.innerText()
+    expect(homeReadout).not.toEqual(endReadout)
+    expect(beforeReadout.length).toBeGreaterThan(10)
+
+    // 3. P15g 事件关联同窗口动态操作数与共享 Wiki 知识入口
+    await expect(page.getByTestId("health-event-related-context")).toBeVisible()
+
+    // 4. P15d 服务只读详情：无启停控制按钮、关注独立于关键服务、按需脱敏日志弹窗
+    const serviceSection = page.locator("section[aria-labelledby='health-detail-services']")
+    await expect(serviceSection).toBeVisible()
+    await expect(serviceSection.getByRole("button", { name: /^(启动|停止|重启)$/ })).toHaveCount(0)
+
+    // 切换 old-worker 的关注状态不影响 openresty 的「关键服务」标记
+    const openrestyRow = page.getByTestId("health-service-row-openresty")
+    await expect(openrestyRow).toContainText("关键服务")
+    const watchBtn = page.getByTestId("health-watch-toggle-openresty")
+    await watchBtn.click()
+    await expect(openrestyRow).toContainText("关键服务")
+    await watchBtn.click()
+
+    // 脱敏日志弹窗
+    await page.getByTestId("health-service-logs-btn-openresty").click()
+    await expect(page.getByTestId("health-service-logs-output")).toBeVisible()
+    await expect(page.getByTestId("health-service-logs-output")).toContainText("[REDACTED]")
+    await page.keyboard.press("Escape")
+    await expect(page.getByTestId("health-service-logs-output")).toHaveCount(0)
+
+    // 详情视觉截图：顶部（关联状态 + 原生 SVG 联动历史曲线）浅色/深色 + 底部（事件时间线 + 只读服务详情）
+    await page.locator("[data-slot=toast] button").evaluateAll((els) => els.forEach((el) => (el as HTMLElement).click()))
+    await page.getByTestId("health-back-btn").scrollIntoViewIfNeeded()
+    await shot(page, "p15-health-detail-light")
+
+    await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await shot(page, "p15-health-detail-dark")
+    await page.evaluate(() => document.documentElement.classList.remove("dark"))
+
+    await serviceSection.scrollIntoViewIfNeeded()
+    await shot(page, "p15-health-detail-services-light")
+
+    // 5. P15g 解除 OCI 去重关联后立即恢复独立卡片
+    await page.getByTestId("health-unlink-cloud-btn").click()
+    await expect(page.getByTestId("health-link-cloud-btn")).toBeVisible()
+
+    // 6. Esc 返回总览并保留先前选择的「7 天」时间范围
+    await page.keyboard.press("Escape")
+    await expect(page.getByTestId("health-overview")).toBeVisible()
+    await expect(
+      page.getByTestId("health-range-group").getByRole("button", { name: "7 天" })
+    ).toHaveAttribute("aria-pressed", "true")
+
+    expect(errors).toEqual([])
+  })
+
+  test("Windows 系统通知被禁用时优雅降级提示并保留应用内事件定位，卡片支持键盘进入", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await page.setViewportSize({ width: 1000, height: 680 })
+    await ready(page, "?monitorScenario=os-notify-disabled")
+
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await expect(page.getByTestId("health-os-notify-disabled-banner")).toBeVisible()
+    await expect(page.getByTestId("health-alerts-bar")).toBeVisible()
+
+    // 键盘 Enter 进入服务器卡片详情
+    const hkCard = page.getByTestId("health-server-card-ast_hk_edge")
+    await hkCard.focus()
+    await page.keyboard.press("Enter")
+    await expect(page.getByTestId("health-detail-view")).toBeVisible()
+
+    expect(errors).toEqual([])
+  })
+})

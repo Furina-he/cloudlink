@@ -453,10 +453,18 @@ pub enum MonitorEventKind {
     HostPressureRecovered,
     CollectionGap,
     SystemdWatchGap,
+    DockerEventsGap,
     BudgetTrimmed,
 }
 
 impl MonitorEventKind {
+    pub fn is_recovery(self) -> bool {
+        matches!(
+            self,
+            MonitorEventKind::ServiceRecovered | MonitorEventKind::HostPressureRecovered
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             MonitorEventKind::HostReboot => "host-reboot",
@@ -472,6 +480,7 @@ impl MonitorEventKind {
             MonitorEventKind::HostPressureRecovered => "host-pressure-recovered",
             MonitorEventKind::CollectionGap => "collection-gap",
             MonitorEventKind::SystemdWatchGap => "systemd-watch-gap",
+            MonitorEventKind::DockerEventsGap => "docker-events-gap",
             MonitorEventKind::BudgetTrimmed => "budget-trimmed",
         }
     }
@@ -491,10 +500,66 @@ impl MonitorEventKind {
             "host-pressure-recovered" => Some(MonitorEventKind::HostPressureRecovered),
             "collection-gap" => Some(MonitorEventKind::CollectionGap),
             "systemd-watch-gap" => Some(MonitorEventKind::SystemdWatchGap),
+            "docker-events-gap" => Some(MonitorEventKind::DockerEventsGap),
             "budget-trimmed" => Some(MonitorEventKind::BudgetTrimmed),
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "storage", derive(TS))]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "storage", ts(export, export_to = "monitor.ts"))]
+pub enum ContainerLifecycleEventKind {
+    Create,
+    Start,
+    Die,
+    Oom,
+    Restart,
+    HealthHealthy,
+    HealthUnhealthy,
+    Destroy,
+}
+
+impl ContainerLifecycleEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Start => "start",
+            Self::Die => "die",
+            Self::Oom => "oom",
+            Self::Restart => "restart",
+            Self::HealthHealthy => "health-healthy",
+            Self::HealthUnhealthy => "health-unhealthy",
+            Self::Destroy => "destroy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "storage", derive(TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "storage", ts(export, export_to = "monitor.ts"))]
+pub struct ContainerLifecycleEvent {
+    pub event_id: String,
+    pub container_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub container_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub image: Option<String>,
+    pub kind: ContainerLifecycleEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub health_status: Option<String>,
+    pub source: String,
+    pub observed_at: String,
+    pub observed_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

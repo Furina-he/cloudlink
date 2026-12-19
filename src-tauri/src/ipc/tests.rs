@@ -41,20 +41,20 @@ fn user_config(env: &EnvContext) -> String {
 }
 
 #[derive(Default)]
-struct RecordingEvents {
+pub(super) struct RecordingEvents {
     items: Mutex<Vec<(String, Value)>>,
 }
 
 impl RecordingEvents {
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.items.lock().unwrap().clear();
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(super) fn contains(&self, name: &str) -> bool {
         self.items.lock().unwrap().iter().any(|(event, _)| event == name)
     }
 
-    fn payloads(&self, name: &str) -> Vec<Value> {
+    pub(super) fn payloads(&self, name: &str) -> Vec<Value> {
         self.items
             .lock()
             .unwrap()
@@ -133,7 +133,7 @@ pub(super) struct Fixture {
     pub(super) backend: Arc<Backend>,
     pub(super) paths: Paths,
     credentials: Arc<MemoryCredentialStore>,
-    events: Arc<RecordingEvents>,
+    pub(super) events: Arc<RecordingEvents>,
     // Drop the backend/database before asking TempDir to remove its isolated tree on Windows.
     _temp: tempfile::TempDir,
 }

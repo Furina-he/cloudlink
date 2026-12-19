@@ -4,7 +4,7 @@ import { create } from "zustand"
 import type { CliProvider, MemoryNodeKind } from "@/bindings"
 import type { ViewId } from "@/lib/copy"
 
-export const VIEWS: ViewId[] = ["servers", "agents", "memory", "activity", "settings"]
+export const VIEWS: ViewId[] = ["servers", "health", "agents", "memory", "activity", "settings"]
 
 /** 导航位置（F-408）：顶栏或左侧栏，记在 localStorage */
 export type NavPosition = "top" | "side"
@@ -93,12 +93,27 @@ export interface MemoryReturnSnapshot {
   localFocus: MemoryNodeRef | null
 }
 
+export type HealthTimeRange = "1h" | "6h" | "24h" | "7d" | "30d"
+
+export interface HealthFocusedEvent {
+  eventId: string
+  observedAtMs: number
+}
+
 interface UIState {
   view: ViewId
   /** 本次会话中切换视图的次数，用于判断是否把焦点移到视图标题 */
   viewSwitches: number
   selectedAssetId: string | null
   selectedProjectId: string | null
+  /** P15c：运行状况选中的服务器只读详情 ID（null 表示总览卡片网格） */
+  selectedHealthAssetId: string | null
+  /** P15c：运行状况时间范围（返回时恢复） */
+  healthRange: HealthTimeRange
+  /** P15c：当前在详情曲线/时间线定位的事件 */
+  healthFocusedEvent: HealthFocusedEvent | null
+  /** P15c：从运行状况详情返回总览前保存的滚动位置 */
+  healthOverviewScroll: number
   /** P11c：动态页选中的任务详情 ID */
   selectedTaskId: string | null
   /** P14：记忆视图当前打开的独立节点详情（null 表示全画布图谱） */
@@ -148,6 +163,11 @@ interface UIState {
   goToView: (view: ViewId) => void
   selectAsset: (id: string | null, opts?: NavOptions) => void
   selectProject: (id: string | null, opts?: NavOptions) => void
+  openHealthServer: (assetId: string, overviewScroll?: number) => void
+  openHealthEvent: (assetId: string, eventId: string, observedAtMs: number) => void
+  closeHealthServer: () => void
+  setHealthRange: (range: HealthTimeRange) => void
+  setHealthFocusedEvent: (focused: HealthFocusedEvent | null) => void
   openTask: (taskId: string) => void
   closeTask: () => void
   setMemoryViewport: (viewport: MemoryViewportState) => void
@@ -201,6 +221,10 @@ export const useUIStore = create<UIState>()((set, get) => ({
       viewSwitches: 0,
       selectedAssetId: null,
       selectedProjectId: null,
+      selectedHealthAssetId: null,
+      healthRange: "24h",
+      healthFocusedEvent: null,
+      healthOverviewScroll: 0,
       selectedTaskId: null,
       memoryNode: null,
       memoryLocalFocus: null,
@@ -237,11 +261,30 @@ export const useUIStore = create<UIState>()((set, get) => ({
       },
       goToView: (view) => {
         if (get().view === view && view === "servers") get().closeInspector()
+        else if (get().view === view && view === "health") get().closeHealthServer()
         else if (get().view === view && view === "agents") get().setAgentsPage("main")
         else if (get().view === view && view === "memory") get().backToMemoryGraph()
         else if (get().view === view && view === "activity") get().closeTask()
         else get().setView(view)
       },
+      openHealthServer: (assetId, overviewScroll) =>
+        set((s) => ({
+          view: "health",
+          viewSwitches: s.view === "health" ? s.viewSwitches : s.viewSwitches + 1,
+          selectedHealthAssetId: assetId,
+          healthFocusedEvent: null,
+          healthOverviewScroll: overviewScroll ?? s.healthOverviewScroll,
+        })),
+      openHealthEvent: (assetId, eventId, observedAtMs) =>
+        set((s) => ({
+          view: "health",
+          viewSwitches: s.view === "health" ? s.viewSwitches : s.viewSwitches + 1,
+          selectedHealthAssetId: assetId,
+          healthFocusedEvent: { eventId, observedAtMs },
+        })),
+      closeHealthServer: () => set({ selectedHealthAssetId: null, healthFocusedEvent: null }),
+      setHealthRange: (healthRange) => set({ healthRange }),
+      setHealthFocusedEvent: (healthFocusedEvent) => set({ healthFocusedEvent }),
       openTask: (taskId) => {
         const stay = get().view === "activity"
         guarded({ force: stay }, () =>

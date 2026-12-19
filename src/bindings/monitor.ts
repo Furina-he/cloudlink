@@ -24,7 +24,31 @@ export type MonitorEventKind =
   | "host-pressure-recovered"
   | "collection-gap"
   | "systemd-watch-gap"
+  | "docker-events-gap"
   | "budget-trimmed"
+
+export type ContainerLifecycleEventKind =
+  | "create"
+  | "start"
+  | "die"
+  | "oom"
+  | "restart"
+  | "health-healthy"
+  | "health-unhealthy"
+  | "destroy"
+
+export interface ContainerLifecycleEvent {
+  eventId: string
+  containerId: string
+  containerName?: string
+  image?: string
+  kind: ContainerLifecycleEventKind
+  exitCode?: number
+  healthStatus?: string
+  source: string
+  observedAt: string
+  observedAtMs: number
+}
 
 export type ProbeErrorCode =
   | "manifest-fetch-failed"
@@ -290,6 +314,9 @@ export interface ServerMonitorStatus {
   sourceDbId?: string
   coverage?: MonitorCoverageInfo
   lastSyncedAt?: string
+  dockerEventsEnabled: boolean
+  dockerEventsSource?: string
+  hubSyncEnabled: boolean
   lastError?: ProbeErrorInfo
   updatedAt: string
 }
@@ -399,4 +426,243 @@ export interface UpdateMonitorPolicyRequest {
   assetId: string
   retentionDays: number
   budgetMib?: number
+}
+
+export interface MonitorAlert {
+  id: string
+  assetId: string
+  assetName: string
+  eventId: string
+  dedupKey: string
+  kind: MonitorEventKind
+  severity: MonitorEventSeverity
+  subjectType: string
+  subjectId: string
+  summary: string
+  observedAt: string
+  observedAtMs: number
+  count: number
+  isRecovery: boolean
+  isBackfillSummary: boolean
+  backfillFromMs?: number
+  backfillToMs?: number
+  notifiedOs: boolean
+  acknowledged: boolean
+  createdAt: string
+}
+
+export interface MonitorAlertPrefs {
+  enabled: boolean
+  notifyRecovery: boolean
+  backfillSummaryEnabled: boolean
+  cooldownSecs: number
+  osNotificationsAvailable: boolean
+  lastOsError?: string
+}
+
+export interface UpdateMonitorAlertPrefsRequest {
+  enabled?: boolean
+  notifyRecovery?: boolean
+  backfillSummaryEnabled?: boolean
+  cooldownSecs?: number
+}
+
+export interface MonitorAlertEvent {
+  alerts: MonitorAlert[]
+  revision: number
+}
+
+export interface MonitorLocateEvent {
+  assetId: string
+  eventId: string
+  observedAtMs: number
+}
+
+export type WatchedServiceKind = "docker" | "systemd"
+
+export interface WatchedServiceEntry {
+  assetId: string
+  kind: WatchedServiceKind
+  name: string
+  watched: boolean
+  updatedAt: string
+}
+
+export interface SetWatchedServiceRequest {
+  assetId: string
+  kind: WatchedServiceKind
+  name: string
+  watched: boolean
+}
+
+export interface ServiceHealthSnapshot {
+  assetId: string
+  name: string
+  kind: WatchedServiceKind
+  instanceId?: string
+  state: string
+  subState?: string
+  healthStatus?: string
+  exitCode?: number
+  exitReason?: string
+  restartCount?: number
+  cpuPct?: number
+  memUsedBytes?: number
+  memLimitBytes?: number
+  oomKillCount?: number
+  image?: string
+  watched: boolean
+  critical: boolean
+  source: string
+  observedAt?: string
+  metricsAvailability: ProbeCapabilityAvailability
+  unavailableReason?: string
+}
+
+export interface ServiceLogsRequest {
+  assetId: string
+  kind: WatchedServiceKind
+  name: string
+  instanceId?: string
+  tailLines?: number
+}
+
+export interface ServiceLogsResponse {
+  assetId: string
+  kind: WatchedServiceKind
+  name: string
+  lines: string[]
+  truncated: boolean
+  redactedCount: number
+  fetchedAt: string
+  source: string
+  error?: string
+}
+
+export interface UpdateDockerEventsConfigRequest {
+  assetId: string
+  enabled: boolean
+  source?: string
+}
+
+export type EndpointLocationKind = "local" | "probe" | "hub"
+
+export interface EndpointCheckLocation {
+  id: string
+  kind: EndpointLocationKind
+  label: string
+  assetId?: string
+}
+
+export interface MonitorEndpoint {
+  id: string
+  name: string
+  url: string
+  assetId?: string
+  projectId?: string
+  expectedStatus: number
+  timeoutMs: number
+  intervalSecs: number
+  locations: EndpointCheckLocation[]
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export type EndpointCheckOutcome =
+  | "ok"
+  | "target-failed"
+  | "timeout"
+  | "cert-expiring"
+  | "checker-offline"
+
+export interface EndpointCheckResult {
+  checkId: string
+  endpointId: string
+  locationId: string
+  locationKind: EndpointLocationKind
+  locationLabel: string
+  outcome: EndpointCheckOutcome
+  httpStatus?: number
+  latencyMs?: number
+  certExpiresAt?: string
+  certDaysRemaining?: number
+  error?: string
+  checkedAt: string
+  checkedAtMs: number
+}
+
+export interface SaveMonitorEndpointRequest {
+  id?: string
+  name: string
+  url: string
+  assetId?: string
+  projectId?: string
+  expectedStatus?: number
+  timeoutMs?: number
+  intervalSecs?: number
+  locations: EndpointCheckLocation[]
+  enabled: boolean
+}
+
+export interface EndpointOverviewItem {
+  endpoint: MonitorEndpoint
+  latestLocal?: EndpointCheckResult
+  latestExternal: EndpointCheckResult[]
+  recentChecks: EndpointCheckResult[]
+  coverageRatio: number
+  gapCount: number
+}
+
+export interface MonitorHubSyncConfig {
+  assetId: string
+  hubSyncEnabled: boolean
+  lastPushedAt?: string
+  pendingCount: number
+  offlineVisible: boolean
+}
+
+export interface SetMonitorHubSyncRequest {
+  assetId: string
+  enabled: boolean
+}
+
+export interface MonitorCloudLink {
+  assetId: string
+  cliAssetId: string
+  provider: string
+  account?: string
+  instanceId: string
+  instanceName: string
+  region?: string
+  shape?: string
+  lifecycleState?: string
+  confirmedAt: string
+  lastCheckedAt?: string
+}
+
+export interface ConfirmCloudLinkRequest {
+  assetId: string
+  cliAssetId: string
+  instanceId: string
+  instanceName: string
+  region?: string
+  shape?: string
+  lifecycleState?: string
+}
+
+export interface MonitorEventRelatedMemory {
+  id: string
+  title: string
+  scope: string
+  updatedAt: string
+}
+
+export interface MonitorEventRelatedContext {
+  assetId: string
+  eventId: string
+  windowFromMs: number
+  windowToMs: number
+  operationsCount: number
+  relatedMemories: MonitorEventRelatedMemory[]
 }

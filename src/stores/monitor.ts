@@ -1,18 +1,35 @@
-// P15a / P15b 持续监测探针状态与本地缓存历史 store（按服务器 ID 索引，独立于 Skill 编译与资源表单草稿）
+// P15a–P15g 持续监测探针状态、本地历史、告警、服务只读详情、网站检查、Hub 同步与云实例去重 store
 import { create } from "zustand"
 
 import type {
+  ConfirmCloudLinkRequest,
+  EndpointOverviewItem,
   HostSample,
   InstallMonitorRequest,
   IpcError,
   MonitorActionResult,
+  MonitorAlert,
+  MonitorAlertPrefs,
+  MonitorCloudLink,
+  MonitorEndpoint,
+  MonitorEventRelatedContext,
   MonitorHistoryQuery,
   MonitorHistoryResponse,
+  MonitorHubSyncConfig,
+  SaveMonitorEndpointRequest,
   ServerMonitorStatus,
+  ServiceHealthSnapshot,
+  ServiceLogsRequest,
+  ServiceLogsResponse,
+  SetMonitorHubSyncRequest,
+  SetWatchedServiceRequest,
   SyncMonitorRequest,
   SyncMonitorResult,
   UninstallMonitorRequest,
+  UpdateDockerEventsConfigRequest,
+  UpdateMonitorAlertPrefsRequest,
   UpdateMonitorPolicyRequest,
+  WatchedServiceEntry,
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import type { LoadStatus } from "./assets"
@@ -26,11 +43,21 @@ export type MonitorBusyAction =
   | "uninstall"
   | "purge"
   | "snapshot"
+  | "services"
+  | "docker-events"
+  | "hub-sync"
 
 interface MonitorState {
   byAssetId: Record<string, ServerMonitorStatus>
   historyByAssetId: Record<string, MonitorHistoryResponse>
+  servicesByAssetId: Record<string, ServiceHealthSnapshot[]>
   busyByAssetId: Record<string, MonitorBusyAction | undefined>
+  alerts: MonitorAlert[]
+  alertPrefs: MonitorAlertPrefs
+  watchedServices: WatchedServiceEntry[]
+  endpoints: EndpointOverviewItem[]
+  cloudLinksByAssetId: Record<string, MonitorCloudLink>
+  hubSyncByAssetId: Record<string, MonitorHubSyncConfig>
   status: LoadStatus
   error: IpcError | null
 
@@ -45,7 +72,38 @@ interface MonitorState {
   uninstall: (req: UninstallMonitorRequest) => Promise<MonitorActionResult>
   purgeHistory: (assetId: string) => Promise<MonitorActionResult>
   readSshSnapshot: (assetId: string) => Promise<HostSample>
+  // P15c alerts
+  loadAlerts: (assetId?: string) => Promise<MonitorAlert[]>
+  updateAlertPrefs: (req: UpdateMonitorAlertPrefsRequest) => Promise<MonitorAlertPrefs>
+  ackAlert: (alertId: string) => Promise<void>
+  ackAllAlerts: (assetId?: string) => Promise<void>
+  locateEvent: (assetId: string, eventId: string, observedAtMs: number) => Promise<void>
+  // P15d services
+  inspectServices: (assetId: string, refreshSsh?: boolean) => Promise<ServiceHealthSnapshot[]>
+  setWatchedService: (req: SetWatchedServiceRequest) => Promise<WatchedServiceEntry>
+  fetchServiceLogs: (req: ServiceLogsRequest) => Promise<ServiceLogsResponse>
+  updateDockerEventsConfig: (req: UpdateDockerEventsConfigRequest) => Promise<ServerMonitorStatus>
+  // P15e endpoints
+  loadEndpoints: (windowHours?: number) => Promise<EndpointOverviewItem[]>
+  saveEndpoint: (req: SaveMonitorEndpointRequest) => Promise<MonitorEndpoint>
+  deleteEndpoint: (id: string) => Promise<void>
+  runEndpointCheck: (id: string) => Promise<EndpointOverviewItem>
+  // P15f Hub sync
+  setHubSync: (req: SetMonitorHubSyncRequest) => Promise<MonitorHubSyncConfig>
+  // P15g cloud dedup & event context
+  confirmCloudLink: (req: ConfirmCloudLinkRequest) => Promise<MonitorCloudLink>
+  removeCloudLink: (assetId: string) => Promise<void>
+  getEventContext: (assetId: string, eventId: string, observedAtMs: number) => Promise<MonitorEventRelatedContext>
   _onChanged: (status: ServerMonitorStatus) => void
+  _onAlerts: (alerts: MonitorAlert[]) => void
+}
+
+const DEFAULT_ALERT_PREFS: MonitorAlertPrefs = {
+  enabled: true,
+  notifyRecovery: true,
+  backfillSummaryEnabled: true,
+  cooldownSecs: 300,
+  osNotificationsAvailable: true,
 }
 
 export const useMonitorStore = create<MonitorState>()((set, get) => {
@@ -65,7 +123,14 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
   return {
     byAssetId: {},
     historyByAssetId: {},
+    servicesByAssetId: {},
     busyByAssetId: {},
+    alerts: [],
+    alertPrefs: DEFAULT_ALERT_PREFS,
+    watchedServices: [],
+    endpoints: [],
+    cloudLinksByAssetId: {},
+    hubSyncByAssetId: {},
     status: "idle",
     error: null,
 
@@ -77,7 +142,39 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         for (const item of list) {
           byAssetId[item.assetId] = item
         }
-        set({ byAssetId, status: "ready", error: null })
+        const [alertsRes, prefsRes, watchedRes, endpointsRes, linksRes, hubRes] = await Promise.allSettled([
+          ipc.listMonitorAlerts(undefined, 100),
+          ipc.getMonitorAlertPrefs(),
+          ipc.listWatchedServices(),
+          ipc.listMonitorEndpoints(24),
+          ipc.listMonitorCloudLinks(),
+          ipc.listMonitorHubSyncConfigs(),
+        ])
+        const cloudLinksByAssetId: Record<string, MonitorCloudLink> = {}
+        if (linksRes.status === "fulfilled" && Array.isArray(linksRes.value)) {
+          for (const link of linksRes.value) {
+            cloudLinksByAssetId[link.assetId] = link
+          }
+        }
+        const hubSyncByAssetId: Record<string, MonitorHubSyncConfig> = {}
+        if (hubRes.status === "fulfilled" && Array.isArray(hubRes.value)) {
+          for (const cfg of hubRes.value) {
+            hubSyncByAssetId[cfg.assetId] = cfg
+          }
+        }
+        set({
+          byAssetId,
+          alerts: alertsRes.status === "fulfilled" && Array.isArray(alertsRes.value) ? alertsRes.value : [],
+          alertPrefs: prefsRes.status === "fulfilled" && prefsRes.value ? prefsRes.value : DEFAULT_ALERT_PREFS,
+          watchedServices:
+            watchedRes.status === "fulfilled" && Array.isArray(watchedRes.value) ? watchedRes.value : [],
+          endpoints:
+            endpointsRes.status === "fulfilled" && Array.isArray(endpointsRes.value) ? endpointsRes.value : [],
+          cloudLinksByAssetId,
+          hubSyncByAssetId,
+          status: "ready",
+          error: null,
+        })
       } catch (e) {
         set({ status: "error", error: toIpcError(e) })
       }
@@ -107,6 +204,7 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
       runBusy(req.assetId, "sync", async () => {
         const res = await ipc.syncServerMonitor(req)
         set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: res.status } }))
+        void get().loadAlerts().catch(() => undefined)
         return res
       }),
 
@@ -175,14 +273,158 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
               budgetBytes: 128 * 1024 * 1024,
               retentionDays: 30,
               historyPreserved: false,
+              dockerEventsEnabled: false,
+              hubSyncEnabled: false,
               updatedAt: sample.collectedAt,
             }
         set((s) => ({ byAssetId: { ...s.byAssetId, [assetId]: next } }))
         return sample
       }),
 
+    loadAlerts: async (assetId) => {
+      const list = await ipc.listMonitorAlerts(assetId, 100)
+      if (!assetId) {
+        set({ alerts: list })
+      }
+      return list
+    },
+
+    updateAlertPrefs: async (req) => {
+      const prefs = await ipc.updateMonitorAlertPrefs(req)
+      set({ alertPrefs: prefs })
+      return prefs
+    },
+
+    ackAlert: async (alertId) => {
+      await ipc.acknowledgeMonitorAlert(alertId)
+      set((s) => ({
+        alerts: s.alerts.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a)),
+      }))
+    },
+
+    ackAllAlerts: async (assetId) => {
+      await ipc.acknowledgeAllMonitorAlerts(assetId)
+      set((s) => ({
+        alerts: s.alerts.map((a) => (!assetId || a.assetId === assetId ? { ...a, acknowledged: true } : a)),
+      }))
+    },
+
+    locateEvent: async (assetId, eventId, observedAtMs) => {
+      await ipc.locateMonitorEvent(assetId, eventId, observedAtMs)
+    },
+
+    inspectServices: (assetId, refreshSsh = false) =>
+      runBusy(assetId, "services", async () => {
+        const list = await ipc.inspectServerServices(assetId, refreshSsh)
+        set((s) => ({ servicesByAssetId: { ...s.servicesByAssetId, [assetId]: list } }))
+        return list
+      }),
+
+    setWatchedService: async (req) => {
+      const entry = await ipc.setWatchedService(req)
+      set((s) => {
+        const others = s.watchedServices.filter(
+          (w) => !(w.assetId === req.assetId && w.kind === req.kind && w.name === req.name)
+        )
+        const nextWatched = entry.watched ? [...others, entry] : others
+        const prevSvcs = s.servicesByAssetId[req.assetId]
+        const nextSvcs = prevSvcs
+          ? prevSvcs.map((svc) =>
+              svc.kind === req.kind && svc.name === req.name ? { ...svc, watched: entry.watched } : svc
+            )
+          : prevSvcs
+        return {
+          watchedServices: nextWatched,
+          servicesByAssetId: nextSvcs
+            ? { ...s.servicesByAssetId, [req.assetId]: nextSvcs }
+            : s.servicesByAssetId,
+        }
+      })
+      return entry
+    },
+
+    fetchServiceLogs: (req) => ipc.fetchServiceLogs(req),
+
+    updateDockerEventsConfig: (req) =>
+      runBusy(req.assetId, "docker-events", async () => {
+        const next = await ipc.updateDockerEventsConfig(req)
+        set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: next } }))
+        return next
+      }),
+
+    loadEndpoints: async (windowHours = 24) => {
+      const endpoints = await ipc.listMonitorEndpoints(windowHours)
+      set({ endpoints })
+      return endpoints
+    },
+
+    saveEndpoint: async (req) => {
+      const ep = await ipc.saveMonitorEndpoint(req)
+      await get().loadEndpoints()
+      return ep
+    },
+
+    deleteEndpoint: async (id) => {
+      await ipc.deleteMonitorEndpoint(id)
+      set((s) => ({ endpoints: s.endpoints.filter((item) => item.endpoint.id !== id) }))
+    },
+
+    runEndpointCheck: async (id) => {
+      const updated = await ipc.runMonitorEndpointCheck(id)
+      set((s) => ({
+        endpoints: s.endpoints.map((item) => (item.endpoint.id === id ? updated : item)),
+      }))
+      return updated
+    },
+
+    setHubSync: (req) =>
+      runBusy(req.assetId, "hub-sync", async () => {
+        const cfg = await ipc.setMonitorHubSync(req)
+        set((s) => {
+          const prev = s.byAssetId[req.assetId]
+          return {
+            hubSyncByAssetId: { ...s.hubSyncByAssetId, [req.assetId]: cfg },
+            byAssetId: prev
+              ? { ...s.byAssetId, [req.assetId]: { ...prev, hubSyncEnabled: cfg.hubSyncEnabled } }
+              : s.byAssetId,
+          }
+        })
+        return cfg
+      }),
+
+    confirmCloudLink: async (req) => {
+      const link = await ipc.confirmMonitorCloudLink(req)
+      set((s) => ({
+        cloudLinksByAssetId: { ...s.cloudLinksByAssetId, [link.assetId]: link },
+      }))
+      return link
+    },
+
+    removeCloudLink: async (assetId) => {
+      await ipc.removeMonitorCloudLink(assetId)
+      set((s) => {
+        const next = { ...s.cloudLinksByAssetId }
+        delete next[assetId]
+        return { cloudLinksByAssetId: next }
+      })
+    },
+
+    getEventContext: (assetId, eventId, observedAtMs) =>
+      ipc.getMonitorEventContext(assetId, eventId, observedAtMs),
+
     _onChanged: (status) => {
       set((s) => ({ byAssetId: { ...s.byAssetId, [status.assetId]: status } }))
+    },
+
+    _onAlerts: (incoming) => {
+      set((s) => {
+        const map = new Map(s.alerts.map((a) => [a.id, a]))
+        for (const a of incoming) {
+          map.set(a.id, a)
+        }
+        const merged = Array.from(map.values()).sort((a, b) => b.observedAtMs - a.observedAtMs)
+        return { alerts: merged.slice(0, 100) }
+      })
     },
   }
 })

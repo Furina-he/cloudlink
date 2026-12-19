@@ -105,7 +105,7 @@ fn run() -> i32 {
     if arguments == ["desktop-consent-stdio"] {
         return runner::consent::serve_desktop(root_dir().as_deref());
     }
-    if matches!(arguments.first().map(String::as_str), Some("memory" | "handoff")) {
+    if matches!(arguments.first().map(String::as_str), Some("memory" | "handoff" | "monitor")) {
         return memory_cli::run(&arguments, root_dir().as_deref());
     }
     if arguments.first().is_some_and(|arg| !arg.starts_with('-')) {

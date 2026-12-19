@@ -10,30 +10,57 @@ use serde_json::json;
 
 use super::Backend;
 use crate::error::{AppError, Result};
-use crate::model::asset::ServerAsset;
+use crate::model::asset::{Asset, ServerAsset};
+use crate::model::guard::OperationQuery;
+use crate::model::memory::MemoryStatus;
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::monitor::{
-    HostSample, InstallMonitorRequest, MonitorActionResult, MonitorChangedEvent, MonitorHistoryQuery,
-    MonitorHistoryResponse, PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_RETENTION_DAYS, ProbeErrorCode, ProbeErrorInfo,
-    ProbeLifecycleState, ServerMonitorStatus, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest,
-    UpdateMonitorPolicyRequest,
+    ConfirmCloudLinkRequest, EndpointLocationKind, EndpointOverviewItem, HostSample, InstallMonitorRequest,
+    MonitorActionResult, MonitorAlert, MonitorAlertEvent, MonitorAlertPrefs, MonitorChangedEvent, MonitorCloudLink,
+    MonitorEndpoint, MonitorEventRelatedContext, MonitorEventRelatedMemory, MonitorHistoryQuery,
+    MonitorHistoryResponse, MonitorHubSyncConfig, MonitorLocateEvent, PROBE_DEFAULT_BUDGET_MIB,
+    PROBE_DEFAULT_RETENTION_DAYS, ProbeErrorCode, ProbeErrorInfo, ProbeLifecycleState, SaveMonitorEndpointRequest,
+    ServerMonitorStatus, ServiceHealthSnapshot, ServiceLogsRequest, ServiceLogsResponse, SetMonitorHubSyncRequest,
+    SetWatchedServiceRequest, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest,
+    UpdateDockerEventsConfigRequest, UpdateMonitorAlertPrefsRequest, UpdateMonitorPolicyRequest, WatchedServiceEntry,
 };
 use crate::monitor::TRUSTED_RELEASE_PUBKEY_B64;
+use crate::monitor::alerts::{DesktopNotificationMessage, LIVE_EVENT_GRACE_MS, evaluate_monitor_alerts};
 use crate::monitor::cache::{HttpReleaseArtifactSource, ProbeArtifactCache, ProbeArtifactSource};
+use crate::monitor::endpoint::{
+    EndpointChecker, SystemEndpointChecker, build_endpoint_overview, is_valid_endpoint_url,
+};
 use crate::monitor::lifecycle::{
     ProbeSshTransport, RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe, read_on_demand_ssh_snapshot,
     stop_remote_probe, uninstall_remote_probe, update_remote_monitor_policy, verify_remote_probe,
 };
+use crate::monitor::services::{fetch_readonly_service_logs, inspect_server_services, is_allowed_docker_events_source};
 use crate::monitor::sync::sync_remote_monitor_with_db_provider;
 use crate::params;
+
+/// 可注入的桌面系统通知派发器：实机由 `tauri-plugin-notification` 派发，单测注入录制桩绝不触碰真实系统通知中心。
+pub trait MonitorNotifier: Send + Sync {
+    fn notify(&self, msg: &DesktopNotificationMessage) -> std::result::Result<(), String>;
+}
+
+struct NoopMonitorNotifier;
+impl MonitorNotifier for NoopMonitorNotifier {
+    fn notify(&self, _msg: &DesktopNotificationMessage) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
 
 pub(super) struct MonitorService {
     in_flight: Mutex<HashSet<String>>,
     revision: AtomicU64,
+    alert_revision: AtomicU64,
+    started_at_ms: i64,
     transport: Mutex<Arc<dyn ProbeSshTransport>>,
     source: Mutex<Arc<dyn ProbeArtifactSource>>,
     pubkey: Mutex<String>,
     target_version: Mutex<String>,
+    notifier: Mutex<Arc<dyn MonitorNotifier>>,
+    endpoint_checker: Mutex<Arc<dyn EndpointChecker>>,
 }
 
 impl MonitorService {
@@ -41,11 +68,26 @@ impl MonitorService {
         Self {
             in_flight: Mutex::new(HashSet::new()),
             revision: AtomicU64::new(1),
+            alert_revision: AtomicU64::new(1),
+            started_at_ms: crate::time::now_secs() * 1000,
             transport: Mutex::new(Arc::new(SystemSshTransport)),
             source: Mutex::new(Arc::new(HttpReleaseArtifactSource::default())),
             pubkey: Mutex::new(TRUSTED_RELEASE_PUBKEY_B64.to_string()),
             target_version: Mutex::new(env!("CARGO_PKG_VERSION").to_string()),
+            notifier: Mutex::new(Arc::new(NoopMonitorNotifier)),
+            endpoint_checker: Mutex::new(Arc::new(SystemEndpointChecker)),
         }
+    }
+
+    pub(super) fn set_notifier(&self, notifier: Arc<dyn MonitorNotifier>) {
+        if let Ok(mut guard) = self.notifier.lock() {
+            *guard = notifier;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_endpoint_checker(&self, checker: Arc<dyn EndpointChecker>) {
+        *self.endpoint_checker.lock().unwrap() = checker;
     }
 
     fn acquire(&self, asset_id: &str) -> Result<InFlightGuard<'_>> {
@@ -94,6 +136,15 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl Backend {
+    pub fn set_monitor_notifier(&self, notifier: Arc<dyn MonitorNotifier>) {
+        self.monitor.set_notifier(notifier);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_monitor_endpoint_checker(&self, checker: Arc<dyn EndpointChecker>) {
+        self.monitor.set_endpoint_checker(checker);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_monitor_harness(
         &self,
@@ -425,6 +476,10 @@ impl Backend {
         ) {
             Ok(result) => {
                 self.emit_monitor_changed(&result.status);
+                // Evaluate newly synced anomaly/recovery events for deduplicated alerts & Windows notifications
+                if let Err(err) = self.process_synced_alerts(&server) {
+                    log::warn!("monitor alert evaluation skipped for {}: {err:?}", server.id);
+                }
                 self.activity(
                     ActivityKind::Monitor,
                     ActivityMessageId::MonitorSynced,
@@ -507,5 +562,478 @@ impl Backend {
             ok,
         )?;
         Ok(result)
+    }
+
+    // ---- P15c: Alerts & Windows desktop notifications ----
+
+    fn emit_monitor_alerts(&self, alerts: Vec<MonitorAlert>) {
+        if alerts.is_empty() {
+            return;
+        }
+        let revision = self.monitor.alert_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        self.emit("monitor://alert", &json!(MonitorAlertEvent { alerts, revision }));
+    }
+
+    fn process_synced_alerts(&self, server: &ServerAsset) -> Result<()> {
+        let now_ms = crate::time::now_secs() * 1000;
+        let now_rfc = crate::time::now_rfc3339();
+        let lookback_ms = now_ms - 30 * 86_400_000;
+        let outcome = {
+            let db = self.database()?;
+            let hist = db.query_monitor_history(&MonitorHistoryQuery {
+                asset_id: server.id.clone(),
+                from_ms: lookback_ms,
+                to_ms: now_ms + 60_000,
+                include_containers: false,
+                include_services: false,
+                include_events: true,
+            })?;
+            let live_cutoff_ms = self.monitor.started_at_ms.saturating_sub(LIVE_EVENT_GRACE_MS);
+            evaluate_monitor_alerts(&db, &server.id, &server.name, &hist.events, live_cutoff_ms, &now_rfc)?
+        };
+
+        if outcome.created_or_updated.is_empty() {
+            return Ok(());
+        }
+
+        let notifier = self
+            .monitor
+            .notifier
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .map_err(|_| AppError::internal("monitor notifier lock unavailable"))?;
+
+        let mut updated_alerts = outcome.created_or_updated;
+        if !outcome.notifications.is_empty() {
+            let mut os_failed_reason: Option<String> = None;
+            let mut notified_ids = HashSet::new();
+            for msg in &outcome.notifications {
+                match notifier.notify(msg) {
+                    Ok(()) => {
+                        notified_ids.insert(msg.alert_id.clone());
+                    }
+                    Err(e) => {
+                        os_failed_reason = Some(e);
+                    }
+                }
+            }
+            let db = self.database()?;
+            for alert in &mut updated_alerts {
+                if notified_ids.contains(&alert.id) {
+                    alert.notified_os = true;
+                    let _ = db.upsert_monitor_alert(alert);
+                }
+            }
+            let mut prefs = db.get_monitor_alert_prefs()?;
+            if let Some(reason) = os_failed_reason {
+                prefs.os_notifications_available = false;
+                prefs.last_os_error = Some(reason);
+                let _ = db.put_monitor_alert_prefs(&prefs);
+            } else if !prefs.os_notifications_available || prefs.last_os_error.is_some() {
+                prefs.os_notifications_available = true;
+                prefs.last_os_error = None;
+                let _ = db.put_monitor_alert_prefs(&prefs);
+            }
+        }
+
+        self.emit_monitor_alerts(updated_alerts);
+        Ok(())
+    }
+
+    pub fn list_monitor_alerts(&self, asset_id: Option<String>, limit: Option<u32>) -> Result<Vec<MonitorAlert>> {
+        let db = self.database()?;
+        db.list_monitor_alerts(asset_id.as_deref(), limit.unwrap_or(100) as usize)
+    }
+
+    pub fn get_monitor_alert_prefs(&self) -> Result<MonitorAlertPrefs> {
+        self.database()?.get_monitor_alert_prefs()
+    }
+
+    pub fn update_monitor_alert_prefs(&self, req: UpdateMonitorAlertPrefsRequest) -> Result<MonitorAlertPrefs> {
+        let db = self.database()?;
+        let mut prefs = db.get_monitor_alert_prefs()?;
+        if let Some(enabled) = req.enabled {
+            prefs.enabled = enabled;
+        }
+        if let Some(notify_recovery) = req.notify_recovery {
+            prefs.notify_recovery = notify_recovery;
+        }
+        if let Some(backfill) = req.backfill_summary_enabled {
+            prefs.backfill_summary_enabled = backfill;
+        }
+        if let Some(cooldown) = req.cooldown_secs {
+            prefs.cooldown_secs = cooldown.clamp(30, 86_400);
+        }
+        db.put_monitor_alert_prefs(&prefs)?;
+        Ok(prefs)
+    }
+
+    pub fn acknowledge_monitor_alert(&self, alert_id: &str) -> Result<Option<MonitorAlert>> {
+        self.database()?.acknowledge_monitor_alert(alert_id)
+    }
+
+    pub fn acknowledge_all_monitor_alerts(&self, asset_id: Option<String>) -> Result<u32> {
+        let count = self.database()?.acknowledge_all_monitor_alerts(asset_id.as_deref())?;
+        Ok(count as u32)
+    }
+
+    /// 通知点击或事件定位入口：只定位不执行任何修改。
+    pub fn locate_monitor_event(&self, asset_id: String, event_id: String, observed_at_ms: i64) -> Result<()> {
+        let _ = self.require_server(&asset_id)?;
+        self.emit(
+            "monitor://locate-event",
+            &json!(MonitorLocateEvent {
+                asset_id,
+                event_id,
+                observed_at_ms,
+            }),
+        );
+        Ok(())
+    }
+
+    // ---- P15d: Read-only service details, watched services & bounded redacted logs ----
+
+    pub fn inspect_server_services(&self, asset_id: &str, refresh_ssh: bool) -> Result<Vec<ServiceHealthSnapshot>> {
+        let server = self.require_server(asset_id)?;
+        let verified = server.connection.verified.as_ref().is_some_and(|v| v.ok);
+        let (transport, target) = if refresh_ssh && verified {
+            (
+                Some(self.monitor_transport()?),
+                self.remote_target_for_server(&server).ok(),
+            )
+        } else {
+            (None, None)
+        };
+        let db = self.database()?;
+        Ok(inspect_server_services(
+            &db,
+            &server,
+            transport.as_deref(),
+            target.as_ref(),
+            refresh_ssh && verified,
+        ))
+    }
+
+    pub fn list_watched_services(&self, asset_id: Option<String>) -> Result<Vec<WatchedServiceEntry>> {
+        self.database()?.list_watched_services(asset_id.as_deref())
+    }
+
+    /// 关注服务严格独立于资源「关键服务」标记，绝不修改 `ServerAsset.services[].critical`。
+    pub fn set_watched_service(&self, req: SetWatchedServiceRequest) -> Result<WatchedServiceEntry> {
+        let server = self.require_server(&req.asset_id)?;
+        let trimmed = req.name.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        let entry = WatchedServiceEntry {
+            asset_id: server.id,
+            kind: req.kind,
+            name: trimmed.to_string(),
+            watched: req.watched,
+            updated_at: crate::time::now_rfc3339(),
+        };
+        self.database()?.set_watched_service(&entry)?;
+        Ok(entry)
+    }
+
+    pub fn fetch_service_logs(&self, req: ServiceLogsRequest) -> Result<ServiceLogsResponse> {
+        let server = self.require_verified_server(&req.asset_id)?;
+        let target = self.remote_target_for_server(&server)?;
+        let transport = self.monitor_transport()?;
+        Ok(fetch_readonly_service_logs(transport.as_ref(), &target, &req))
+    }
+
+    pub fn update_docker_events_config(&self, req: UpdateDockerEventsConfigRequest) -> Result<ServerMonitorStatus> {
+        let server = self.require_server(&req.asset_id)?;
+        if req.enabled {
+            let source = req.source.as_deref().unwrap_or("journald");
+            if !is_allowed_docker_events_source(source) {
+                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            }
+        }
+        let db = self.database()?;
+        let mut status = db
+            .get_server_monitor(&server.id)?
+            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        status.docker_events_enabled = req.enabled;
+        status.docker_events_source = if req.enabled {
+            Some(req.source.unwrap_or_else(|| "journald".into()))
+        } else {
+            None
+        };
+        status.updated_at = crate::time::now_rfc3339();
+        db.put_server_monitor(&status)?;
+        self.emit_monitor_changed(&status);
+        Ok(status)
+    }
+
+    // ---- P15e: Website & API endpoint checks ----
+
+    pub fn list_monitor_endpoints(&self, window_hours: Option<u32>) -> Result<Vec<EndpointOverviewItem>> {
+        let now_ms = crate::time::now_secs() * 1000;
+        let hours = i64::from(window_hours.unwrap_or(24).clamp(1, 24 * 90));
+        let from_ms = now_ms - hours * 3_600_000;
+        let db = self.database()?;
+        let endpoints = db.list_monitor_endpoints()?;
+        let mut out = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            out.push(build_endpoint_overview(&db, ep, from_ms, now_ms)?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_monitor_endpoint(&self, req: SaveMonitorEndpointRequest) -> Result<MonitorEndpoint> {
+        let name = req.name.trim();
+        let url = req.url.trim();
+        if name.is_empty() || name.len() > 80 || !is_valid_endpoint_url(url) || req.locations.is_empty() {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        let now = crate::time::now_rfc3339();
+        let db = self.database()?;
+        let existing = req
+            .id
+            .as_deref()
+            .map(|id| db.get_monitor_endpoint(id))
+            .transpose()?
+            .flatten();
+        let ep = MonitorEndpoint {
+            id: existing
+                .as_ref()
+                .map(|e| e.id.clone())
+                .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::new())),
+            name: name.to_string(),
+            url: url.to_string(),
+            asset_id: req.asset_id,
+            project_id: req.project_id,
+            expected_status: req.expected_status.unwrap_or(200).clamp(100, 599),
+            timeout_ms: req.timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000),
+            interval_secs: req.interval_secs.unwrap_or(300).clamp(30, 3_600),
+            locations: req.locations,
+            enabled: req.enabled,
+            created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        db.put_monitor_endpoint(&ep)?;
+        self.activity(
+            ActivityKind::Monitor,
+            ActivityMessageId::MonitorEndpointSaved,
+            ep.asset_id.as_deref(),
+            params! {"name" => ep.name.clone()},
+            true,
+        )?;
+        Ok(ep)
+    }
+
+    pub fn delete_monitor_endpoint(&self, id: &str) -> Result<()> {
+        let db = self.database()?;
+        let existing = db.get_monitor_endpoint(id)?;
+        if !db.delete_monitor_endpoint(id)? {
+            return Err(AppError::ipc(IpcErrorId::NotFound));
+        }
+        if let Some(ep) = existing {
+            self.activity(
+                ActivityKind::Monitor,
+                ActivityMessageId::MonitorEndpointDeleted,
+                ep.asset_id.as_deref(),
+                params! {"name" => ep.name},
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn run_monitor_endpoint_check(&self, id: &str) -> Result<EndpointOverviewItem> {
+        let ep = self
+            .database()?
+            .get_monitor_endpoint(id)?
+            .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+        let checker = self
+            .monitor
+            .endpoint_checker
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .map_err(|_| AppError::internal("endpoint checker lock unavailable"))?;
+        let transport = self.monitor_transport()?;
+
+        for loc in &ep.locations {
+            let res = match loc.kind {
+                EndpointLocationKind::Local => checker.check_local(&ep, loc),
+                EndpointLocationKind::Probe | EndpointLocationKind::Hub => {
+                    if let Some(aid) = loc.asset_id.as_deref()
+                        && let Ok(srv) = self.require_verified_server(aid)
+                        && let Ok(target) = self.remote_target_for_server(&srv)
+                    {
+                        checker.check_probe_ssh(&ep, loc, transport.as_ref(), &target)
+                    } else {
+                        crate::model::monitor::EndpointCheckResult {
+                            check_id: format!("chk_{}", ulid::Ulid::new()),
+                            endpoint_id: ep.id.clone(),
+                            location_id: loc.id.clone(),
+                            location_kind: loc.kind,
+                            location_label: loc.label.clone(),
+                            outcome: crate::model::monitor::EndpointCheckOutcome::CheckerOffline,
+                            http_status: None,
+                            latency_ms: None,
+                            cert_expires_at: None,
+                            cert_days_remaining: None,
+                            error: Some("checker-server-unavailable".into()),
+                            checked_at: crate::time::now_rfc3339(),
+                            checked_at_ms: crate::time::now_secs() * 1000,
+                        }
+                    }
+                }
+            };
+            self.database()?.insert_endpoint_check_result(&res)?;
+        }
+
+        let now_ms = crate::time::now_secs() * 1000;
+        let db = self.database()?;
+        build_endpoint_overview(&db, ep, now_ms - 86_400_000, now_ms + 60_000)
+    }
+
+    // ---- P15f: Hub monitor sync config ----
+
+    pub fn list_monitor_hub_sync_configs(&self) -> Result<Vec<MonitorHubSyncConfig>> {
+        self.database()?.list_monitor_hub_sync_configs()
+    }
+
+    pub fn set_monitor_hub_sync(&self, req: SetMonitorHubSyncRequest) -> Result<MonitorHubSyncConfig> {
+        let server = self.require_server(&req.asset_id)?;
+        let db = self.database()?;
+        let mut status = db
+            .get_server_monitor(&server.id)?
+            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        status.hub_sync_enabled = req.enabled;
+        status.updated_at = crate::time::now_rfc3339();
+        db.put_server_monitor(&status)?;
+
+        let mut cfg = db.get_monitor_hub_sync_config(&server.id)?;
+        let (ev_wm, r_wm) = db.get_monitor_hub_sync_watermarks(&server.id)?;
+        cfg.hub_sync_enabled = req.enabled;
+        cfg.offline_visible = req.enabled;
+        db.put_monitor_hub_sync_config(&cfg, ev_wm, r_wm)?;
+        self.emit_monitor_changed(&status);
+        self.activity(
+            ActivityKind::Monitor,
+            ActivityMessageId::MonitorHubSyncUpdated,
+            Some(&server.id),
+            params! {"name" => server.name},
+            true,
+        )?;
+        Ok(cfg)
+    }
+
+    // ---- P15g: Cloud instance deduplication & event-to-knowledge links ----
+
+    pub fn list_monitor_cloud_links(&self) -> Result<Vec<MonitorCloudLink>> {
+        self.database()?.list_monitor_cloud_links()
+    }
+
+    pub fn confirm_monitor_cloud_link(&self, req: ConfirmCloudLinkRequest) -> Result<MonitorCloudLink> {
+        let server = self.require_server(&req.asset_id)?;
+        let db = self.database()?;
+        let cli_asset = db.require_asset(&req.cli_asset_id)?;
+        let Asset::Cli(cli) = cli_asset else {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        };
+        let now = crate::time::now_rfc3339();
+        let link = MonitorCloudLink {
+            asset_id: server.id.clone(),
+            cli_asset_id: cli.id.clone(),
+            provider: cli.cli_provider.as_str().to_string(),
+            account: cli.account.clone(),
+            instance_id: req.instance_id.trim().to_string(),
+            instance_name: req.instance_name.trim().to_string(),
+            region: req.region,
+            shape: req.shape,
+            lifecycle_state: req.lifecycle_state,
+            confirmed_at: now.clone(),
+            last_checked_at: Some(now),
+        };
+        if link.instance_id.is_empty() || link.instance_name.is_empty() {
+            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        }
+        db.put_monitor_cloud_link(&link)?;
+        self.activity(
+            ActivityKind::Monitor,
+            ActivityMessageId::MonitorCloudLinked,
+            Some(&server.id),
+            params! {"name" => server.name, "instance" => link.instance_name.clone()},
+            true,
+        )?;
+        Ok(link)
+    }
+
+    pub fn remove_monitor_cloud_link(&self, asset_id: &str) -> Result<()> {
+        let server = self.require_server(asset_id)?;
+        let db = self.database()?;
+        let _ = db.delete_monitor_cloud_link(&server.id)?;
+        self.activity(
+            ActivityKind::Monitor,
+            ActivityMessageId::MonitorCloudUnlinked,
+            Some(&server.id),
+            params! {"name" => server.name},
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// 定位事件前后窗口内的操作记录数量及与该服务器相关的共享 Wiki 知识页面（只读，绝不自动写入 Wiki）。
+    pub fn get_monitor_event_context(
+        &self,
+        asset_id: &str,
+        event_id: &str,
+        observed_at_ms: i64,
+    ) -> Result<MonitorEventRelatedContext> {
+        let server = self.require_server(asset_id)?;
+        let window_from_ms = observed_at_ms - 30 * 60_000;
+        let window_to_ms = observed_at_ms + 30 * 60_000;
+        let from_iso = crate::time::format_rfc3339(window_from_ms / 1000);
+        let to_iso = crate::time::format_rfc3339(window_to_ms / 1000);
+
+        let db = self.database()?;
+        let ops = db.list_operations(&OperationQuery {
+            before: None,
+            asset_id: Some(server.id.clone()),
+            limit: 100,
+        })?;
+        let operations_count = ops.iter().filter(|op| op.at >= from_iso && op.at <= to_iso).count() as u32;
+
+        // Gather related project IDs for this server so project-scoped Wiki entries are discoverable too
+        let related_project_ids: HashSet<String> = db
+            .list_projects()?
+            .into_iter()
+            .filter(|p| p.links.iter().any(|l| l.asset_id == server.id))
+            .map(|p| p.id)
+            .collect();
+
+        let related_memories: Vec<MonitorEventRelatedMemory> = db
+            .list_memory_entries()?
+            .into_iter()
+            .filter(|m| {
+                m.status != MemoryStatus::Archived
+                    && (m.asset_id.as_deref() == Some(server.id.as_str())
+                        || m.asset_ids.iter().any(|id| id == &server.id)
+                        || m.project_id
+                            .as_ref()
+                            .is_some_and(|pid| related_project_ids.contains(pid)))
+            })
+            .take(8)
+            .map(|m| MonitorEventRelatedMemory {
+                id: m.id,
+                title: m.title,
+                scope: m.scope.as_str().to_string(),
+                updated_at: m.updated_at,
+            })
+            .collect();
+
+        Ok(MonitorEventRelatedContext {
+            asset_id: server.id,
+            event_id: event_id.to_string(),
+            window_from_ms,
+            window_to_ms,
+            operations_count,
+            related_memories,
+        })
     }
 }

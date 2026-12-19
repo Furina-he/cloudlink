@@ -182,7 +182,7 @@ pub fn managed_runner_args(command: &str, installed: &str) -> Option<Vec<String>
     ((program == installed || wsl.as_ref() == Some(&program))
         && simple.words.get(i + 1).is_some_and(|word| {
             [
-                "query", "auto", "exec", "danger", "put", "get", "discover", "status", "memory", "handoff",
+                "query", "auto", "exec", "danger", "put", "get", "discover", "status", "memory", "handoff", "monitor",
             ]
             .contains(&word.as_str())
         }))

@@ -2,9 +2,25 @@
 
 export type CollectionGap = { gapId: string, seq: number, startMs: number, endMs: number, durationSecs: number, reason: string, source: string, };
 
+export type ConfirmCloudLinkRequest = { assetId: string, cliAssetId: string, instanceId: string, instanceName: string, region?: string, shape?: string, lifecycleState?: string, };
+
+export type ContainerLifecycleEvent = { eventId: string, containerId: string, containerName?: string, image?: string, kind: ContainerLifecycleEventKind, exitCode?: number, healthStatus?: string, source: string, observedAt: string, observedAtMs: number, };
+
+export type ContainerLifecycleEventKind = "create" | "start" | "die" | "oom" | "restart" | "health-healthy" | "health-unhealthy" | "destroy";
+
 export type ContainerRollupSample = { layer: MetricLayer, containerId: string, bucketStartMs: number, bucketEndMs: number, rollupRevision: number, sampleCount: number, expectedCount: number, coverageRatio: number, cpuAvgPct?: number, cpuMaxPct?: number, memUsedAvgBytes: number, memUsedMaxBytes: number, memLimitBytes?: number, oomKillDelta: number, };
 
 export type ContainerSample = { sampleId: string, containerId: string, cgroupPath: string, source: string, collectedAt: string, collectedAtMs: number, cpuUsagePct?: number, memUsedBytes: number, memLimitBytes?: number, oomKillCount: number, ioReadBytesPerSec?: number, ioWriteBytesPerSec?: number, counterReset: boolean, };
+
+export type EndpointCheckLocation = { id: string, kind: EndpointLocationKind, label: string, assetId?: string, };
+
+export type EndpointCheckOutcome = "ok" | "target-failed" | "timeout" | "cert-expiring" | "checker-offline";
+
+export type EndpointCheckResult = { checkId: string, endpointId: string, locationId: string, locationKind: EndpointLocationKind, locationLabel: string, outcome: EndpointCheckOutcome, httpStatus?: number, latencyMs?: number, certExpiresAt?: string, certDaysRemaining?: number, error?: string, checkedAt: string, checkedAtMs: number, };
+
+export type EndpointLocationKind = "local" | "probe" | "hub";
+
+export type EndpointOverviewItem = { endpoint: MonitorEndpoint, latestLocal?: EndpointCheckResult, latestExternal: Array<EndpointCheckResult>, recentChecks: Array<EndpointCheckResult>, coverageRatio: number, gapCount: number, };
 
 export type HostRollupSample = { layer: MetricLayer, bucketStartMs: number, bucketEndMs: number, rollupRevision: number, sampleCount: number, expectedCount: number, coverageRatio: number, cpuAvgPct?: number, cpuMinPct?: number, cpuMaxPct?: number, load1mAvg: number, load1mMax: number, memUsedAvgBytes: number, memUsedMinBytes: number, memUsedMaxBytes: number, memTotalBytes: number, swapUsedMaxBytes: number, swapTotalBytes: number, diskRootUsedAvgBytes: number, diskRootUsedMaxBytes: number, diskRootTotalBytes: number, diskReadAvgBps?: number, diskReadMaxBps?: number, diskWriteAvgBps?: number, diskWriteMaxBps?: number, netRxAvgBps?: number, netRxMaxBps?: number, netTxAvgBps?: number, netTxMaxBps?: number, clockJumped: boolean, counterReset: boolean, };
 
@@ -16,19 +32,37 @@ export type MetricLayer = "raw" | "1m" | "5m";
 
 export type MonitorActionResult = { status: ServerMonitorStatus, steps: Array<MonitorStepRecord>, };
 
+export type MonitorAlert = { id: string, assetId: string, assetName: string, eventId: string, dedupKey: string, kind: MonitorEventKind, severity: MonitorEventSeverity, subjectType: string, subjectId: string, summary: string, observedAt: string, observedAtMs: number, count: number, isRecovery: boolean, isBackfillSummary: boolean, backfillFromMs?: number, backfillToMs?: number, notifiedOs: boolean, acknowledged: boolean, createdAt: string, };
+
+export type MonitorAlertEvent = { alerts: Array<MonitorAlert>, revision: number, };
+
+export type MonitorAlertPrefs = { enabled: boolean, notifyRecovery: boolean, backfillSummaryEnabled: boolean, cooldownSecs: number, osNotificationsAvailable: boolean, lastOsError?: string, };
+
 export type MonitorChangedEvent = { assetId: string, status: ServerMonitorStatus, revision: number, };
+
+export type MonitorCloudLink = { assetId: string, cliAssetId: string, provider: string, account?: string, instanceId: string, instanceName: string, region?: string, shape?: string, lifecycleState?: string, confirmedAt: string, lastCheckedAt?: string, };
 
 export type MonitorCoverageInfo = { sourceDbId: string, hostIdentity: string, rollupRevision: number, retentionDays: number, budgetBytes: number, storageBytes: number, earliestAvailableMs?: number, latestAvailableMs?: number, hostRawStartMs?: number, host1mStartMs?: number, host5mStartMs?: number, containerStartMs?: number, eventsStartMs?: number, trimmedByBudget: boolean, trimmedReason?: string, lastPrunedAtMs?: number, };
 
+export type MonitorEndpoint = { id: string, name: string, url: string, assetId?: string, projectId?: string, expectedStatus: number, timeoutMs: number, intervalSecs: number, locations: Array<EndpointCheckLocation>, enabled: boolean, createdAt: string, updatedAt: string, };
+
 export type MonitorEvent = { eventId: string, seq: number, kind: MonitorEventKind, severity: MonitorEventSeverity, subjectType: string, subjectId: string, source: string, observedAt: string, observedAtMs: number, summary: string, detail?: string, value?: number, threshold?: number, resolvedAtMs?: number, };
 
-export type MonitorEventKind = "host-reboot" | "host-oom" | "container-oom" | "service-failed" | "service-restarted" | "service-stopped" | "service-recovered" | "host-cpu-high" | "host-memory-high" | "host-disk-high" | "host-pressure-recovered" | "collection-gap" | "systemd-watch-gap" | "budget-trimmed";
+export type MonitorEventKind = "host-reboot" | "host-oom" | "container-oom" | "service-failed" | "service-restarted" | "service-stopped" | "service-recovered" | "host-cpu-high" | "host-memory-high" | "host-disk-high" | "host-pressure-recovered" | "collection-gap" | "systemd-watch-gap" | "docker-events-gap" | "budget-trimmed";
+
+export type MonitorEventRelatedContext = { assetId: string, eventId: string, windowFromMs: number, windowToMs: number, operationsCount: number, relatedMemories: Array<MonitorEventRelatedMemory>, };
+
+export type MonitorEventRelatedMemory = { id: string, title: string, scope: string, updatedAt: string, };
 
 export type MonitorEventSeverity = "info" | "warning" | "critical";
 
 export type MonitorHistoryQuery = { assetId: string, fromMs: number, toMs: number, includeContainers: boolean, includeServices: boolean, includeEvents: boolean, };
 
 export type MonitorHistoryResponse = { assetId: string, fromMs: number, toMs: number, sourceCacheUpdatedAt?: string, coverage?: MonitorCoverageInfo, hostSeries: Array<TieredHostPoint>, containers: Array<ContainerRollupSample>, services: Array<ServiceStateRecord>, events: Array<MonitorEvent>, gaps: Array<CollectionGap>, overallCoverageRatio: number, };
+
+export type MonitorHubSyncConfig = { assetId: string, hubSyncEnabled: boolean, lastPushedAt?: string, pendingCount: number, offlineVisible: boolean, };
+
+export type MonitorLocateEvent = { assetId: string, eventId: string, observedAtMs: number, };
 
 export type MonitorStepRecord = { step: string, ok: boolean, code?: ProbeErrorCode, ms: number, };
 
@@ -60,9 +94,21 @@ export type ProbeServiceScope = "system" | "user" | "none";
 
 export type ProbeVersionInfo = { name: string, version: string, protocolVersion: number, platform: string, arch: ProbeArch, };
 
-export type ServerMonitorStatus = { assetId: string, enabled: boolean, state: ProbeLifecycleState, serviceScope: ProbeServiceScope, persistence: ProbePersistenceStatus, installedVersion?: string, targetVersion?: string, arch?: ProbeArch, runningUser?: string, lastVerifiedAt?: string, lastSampleAt?: string, lastSample?: HostSample, capabilities?: ProbeCapabilities, storageBytes?: number, budgetBytes: number, retentionDays: number, historyPreserved: boolean, hostFingerprint?: string, sourceDbId?: string, coverage?: MonitorCoverageInfo, lastSyncedAt?: string, lastError?: ProbeErrorInfo, updatedAt: string, };
+export type SaveMonitorEndpointRequest = { id?: string, name: string, url: string, assetId?: string, projectId?: string, expectedStatus?: number, timeoutMs?: number, intervalSecs?: number, locations: Array<EndpointCheckLocation>, enabled: boolean, };
+
+export type ServerMonitorStatus = { assetId: string, enabled: boolean, state: ProbeLifecycleState, serviceScope: ProbeServiceScope, persistence: ProbePersistenceStatus, installedVersion?: string, targetVersion?: string, arch?: ProbeArch, runningUser?: string, lastVerifiedAt?: string, lastSampleAt?: string, lastSample?: HostSample, capabilities?: ProbeCapabilities, storageBytes?: number, budgetBytes: number, retentionDays: number, historyPreserved: boolean, hostFingerprint?: string, sourceDbId?: string, coverage?: MonitorCoverageInfo, lastSyncedAt?: string, dockerEventsEnabled: boolean, dockerEventsSource?: string, hubSyncEnabled: boolean, lastError?: ProbeErrorInfo, updatedAt: string, };
+
+export type ServiceHealthSnapshot = { assetId: string, name: string, kind: WatchedServiceKind, instanceId?: string, state: string, subState?: string, healthStatus?: string, exitCode?: number, exitReason?: string, restartCount?: number, cpuPct?: number, memUsedBytes?: number, memLimitBytes?: number, oomKillCount?: number, image?: string, watched: boolean, critical: boolean, source: string, observedAt?: string, metricsAvailability: ProbeCapabilityAvailability, unavailableReason?: string, };
+
+export type ServiceLogsRequest = { assetId: string, kind: WatchedServiceKind, name: string, instanceId?: string, tailLines?: number, };
+
+export type ServiceLogsResponse = { assetId: string, kind: WatchedServiceKind, name: string, lines: Array<string>, truncated: boolean, redactedCount: number, fetchedAt: string, source: string, error?: string, };
 
 export type ServiceStateRecord = { recordId: string, unitName: string, source: string, observedAt: string, observedAtMs: number, activeState: string, subState: string, loadState: string, result?: string, execMainStatus?: number, nRestarts?: number, isCheckpoint: boolean, };
+
+export type SetMonitorHubSyncRequest = { assetId: string, enabled: boolean, };
+
+export type SetWatchedServiceRequest = { assetId: string, kind: WatchedServiceKind, name: string, watched: boolean, };
 
 export type SyncMonitorRequest = { assetId: string, mode: MonitorSyncMode, windowHours?: number, chunkSize?: number, };
 
@@ -72,4 +118,12 @@ export type TieredHostPoint = { layer: MetricLayer, bucketStartMs: number, bucke
 
 export type UninstallMonitorRequest = { assetId: string, purgeHistory: boolean, };
 
+export type UpdateDockerEventsConfigRequest = { assetId: string, enabled: boolean, source?: string, };
+
+export type UpdateMonitorAlertPrefsRequest = { enabled?: boolean, notifyRecovery?: boolean, backfillSummaryEnabled?: boolean, cooldownSecs?: number, };
+
 export type UpdateMonitorPolicyRequest = { assetId: string, retentionDays: number, budgetMib?: number, };
+
+export type WatchedServiceEntry = { assetId: string, kind: WatchedServiceKind, name: string, watched: boolean, updatedAt: string, };
+
+export type WatchedServiceKind = "docker" | "systemd";

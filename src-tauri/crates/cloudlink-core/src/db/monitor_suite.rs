@@ -1,0 +1,703 @@
+//! SQLite v19 迁移与 P15c–P15g 持久化：
+//! - `monitor_alerts` & `monitor_alert_prefs`（P15c 异常去重、冷却合并、离线补传汇总与 Windows 通知记录）
+//! - `monitor_watched_services` & `monitor_service_lifecycle`（P15d 关注服务与受限 Docker 生命周期事件）
+//! - `monitor_endpoints` & `monitor_endpoint_checks`（P15e 网站与接口检查配置及多位置历史）
+//! - `monitor_cloud_links`（P15g 用户显式确认的 VPS ↔ 云实例去重关联）
+//! - `monitor_hub_sync_state`（P15f 可选 Hub 增量同步游标与待补传状态）
+
+use rusqlite::{OptionalExtension, params};
+
+use super::{Db, from_json, to_json};
+use crate::error::Result;
+use crate::model::monitor::{
+    CollectionGap, ContainerLifecycleEvent, EndpointCheckResult, HostRollupSample, HostSample, MonitorAlert,
+    MonitorAlertPrefs, MonitorCloudLink, MonitorEndpoint, MonitorEvent, MonitorHubSyncConfig, ServerMonitorStatus,
+    WatchedServiceEntry, WatchedServiceKind,
+};
+
+const KEY_MONITOR_ALERT_PREFS: &str = "monitor_alert_prefs";
+
+pub const HEALTH_SUITE_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS monitor_alerts (
+    id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_monitor_alerts_event
+    ON monitor_alerts (asset_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_monitor_alerts_dedup
+    ON monitor_alerts (asset_id, dedup_key, observed_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS monitor_watched_services (
+    asset_id TEXT NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    watched INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (asset_id, kind, name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS monitor_service_lifecycle (
+    asset_id TEXT NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    observed_at_ms INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    container_id TEXT NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (asset_id, observed_at_ms, event_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_monitor_service_lifecycle_cid
+    ON monitor_service_lifecycle (asset_id, container_id, observed_at_ms);
+
+CREATE TABLE IF NOT EXISTS monitor_endpoints (
+    id TEXT PRIMARY KEY,
+    asset_id TEXT REFERENCES assets (id) ON DELETE SET NULL,
+    project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS monitor_endpoint_checks (
+    endpoint_id TEXT NOT NULL REFERENCES monitor_endpoints (id) ON DELETE CASCADE,
+    location_id TEXT NOT NULL,
+    checked_at_ms INTEGER NOT NULL,
+    check_id TEXT NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (endpoint_id, location_id, checked_at_ms, check_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS monitor_cloud_links (
+    asset_id TEXT PRIMARY KEY REFERENCES assets (id) ON DELETE CASCADE,
+    cli_asset_id TEXT NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    json TEXT NOT NULL,
+    UNIQUE (cli_asset_id, instance_id)
+);
+
+CREATE TABLE IF NOT EXISTS monitor_hub_sync_state (
+    asset_id TEXT PRIMARY KEY REFERENCES assets (id) ON DELETE CASCADE,
+    hub_sync_enabled INTEGER NOT NULL DEFAULT 0,
+    last_pushed_at TEXT,
+    last_event_ts_ms INTEGER NOT NULL DEFAULT 0,
+    last_rollup_ts_ms INTEGER NOT NULL DEFAULT 0,
+    pending_count INTEGER NOT NULL DEFAULT 0,
+    json TEXT NOT NULL
+);
+"#;
+
+impl Db {
+    // ---- P15c Alerts & Notification Prefs ----
+
+    pub fn get_monitor_alert_prefs(&self) -> Result<MonitorAlertPrefs> {
+        Ok(self.get_kv(KEY_MONITOR_ALERT_PREFS)?.unwrap_or_default())
+    }
+
+    pub fn put_monitor_alert_prefs(&self, prefs: &MonitorAlertPrefs) -> Result<()> {
+        self.put_kv(KEY_MONITOR_ALERT_PREFS, prefs)
+    }
+
+    pub fn has_monitor_alert_for_event(&self, asset_id: &str, event_id: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM monitor_alerts WHERE asset_id = ?1 AND event_id = ?2",
+            params![asset_id, event_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn find_recent_alert_by_dedup_key(
+        &self,
+        asset_id: &str,
+        dedup_key: &str,
+        since_ms: i64,
+    ) -> Result<Option<MonitorAlert>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM monitor_alerts WHERE asset_id = ?1 AND dedup_key = ?2 AND observed_at_ms >= ?3 ORDER BY observed_at_ms DESC LIMIT 1",
+                params![asset_id, dedup_key, since_ms],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| from_json(&s)).transpose()
+    }
+
+    pub fn upsert_monitor_alert(&self, alert: &MonitorAlert) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO monitor_alerts(id, asset_id, event_id, dedup_key, observed_at_ms, acknowledged, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                alert.id,
+                alert.asset_id,
+                alert.event_id,
+                alert.dedup_key,
+                alert.observed_at_ms,
+                i32::from(alert.acknowledged),
+                to_json(alert)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_monitor_alerts(&self, asset_id: Option<&str>, limit: usize) -> Result<Vec<MonitorAlert>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let mut out = Vec::new();
+        if let Some(aid) = asset_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT json FROM monitor_alerts WHERE asset_id = ?1 ORDER BY observed_at_ms DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![aid, limit], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(from_json(&r?)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT json FROM monitor_alerts ORDER BY observed_at_ms DESC LIMIT ?1")?;
+            let rows = stmt.query_map(params![limit], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(from_json(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn acknowledge_monitor_alert(&self, alert_id: &str) -> Result<Option<MonitorAlert>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT json FROM monitor_alerts WHERE id = ?1", params![alert_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(s) = raw else {
+            return Ok(None);
+        };
+        let mut alert: MonitorAlert = from_json(&s)?;
+        alert.acknowledged = true;
+        self.upsert_monitor_alert(&alert)?;
+        Ok(Some(alert))
+    }
+
+    pub fn acknowledge_all_monitor_alerts(&self, asset_id: Option<&str>) -> Result<usize> {
+        let alerts = self.list_monitor_alerts(asset_id, 500)?;
+        let mut updated = 0usize;
+        for mut alert in alerts {
+            if !alert.acknowledged {
+                alert.acknowledged = true;
+                self.upsert_monitor_alert(&alert)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    // ---- P15d Watched Services & Container Lifecycle Events ----
+
+    pub fn list_watched_services(&self, asset_id: Option<&str>) -> Result<Vec<WatchedServiceEntry>> {
+        let mut out = Vec::new();
+        if let Some(aid) = asset_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT json FROM monitor_watched_services WHERE asset_id = ?1 AND watched = 1 ORDER BY kind ASC, name ASC",
+            )?;
+            let rows = stmt.query_map(params![aid], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(from_json(&r?)?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT json FROM monitor_watched_services WHERE watched = 1 ORDER BY asset_id ASC, kind ASC, name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(from_json(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_watched_service(&self, entry: &WatchedServiceEntry) -> Result<()> {
+        if entry.watched {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO monitor_watched_services(asset_id, kind, name, watched, updated_at, json) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                params![
+                    entry.asset_id,
+                    entry.kind.as_str(),
+                    entry.name,
+                    entry.updated_at,
+                    to_json(entry)?
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM monitor_watched_services WHERE asset_id = ?1 AND kind = ?2 AND name = ?3",
+                params![entry.asset_id, entry.kind.as_str(), entry.name],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn is_service_watched(&self, asset_id: &str, kind: WatchedServiceKind, name: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM monitor_watched_services WHERE asset_id = ?1 AND kind = ?2 AND name = ?3 AND watched = 1",
+            params![asset_id, kind.as_str(), name],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn insert_container_lifecycle_events(&self, asset_id: &str, events: &[ContainerLifecycleEvent]) -> Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut inserted = 0usize;
+        for ev in events {
+            inserted += tx.execute(
+                "INSERT OR IGNORE INTO monitor_service_lifecycle(asset_id, observed_at_ms, event_id, container_id, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![asset_id, ev.observed_at_ms, ev.event_id, ev.container_id, to_json(ev)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_container_lifecycle_events(
+        &self,
+        asset_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+        container_id: Option<&str>,
+    ) -> Result<Vec<ContainerLifecycleEvent>> {
+        let mut out = Vec::new();
+        if let Some(cid) = container_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT json FROM monitor_service_lifecycle WHERE asset_id = ?1 AND container_id = ?2 AND observed_at_ms >= ?3 AND observed_at_ms <= ?4 ORDER BY observed_at_ms ASC, event_id ASC",
+            )?;
+            let rows = stmt.query_map(params![asset_id, cid, from_ms, to_ms], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(from_json(&r?)?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT json FROM monitor_service_lifecycle WHERE asset_id = ?1 AND observed_at_ms >= ?2 AND observed_at_ms <= ?3 ORDER BY observed_at_ms ASC, event_id ASC",
+            )?;
+            let rows = stmt.query_map(params![asset_id, from_ms, to_ms], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(from_json(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- P15e Endpoints & Checks ----
+
+    pub fn list_monitor_endpoints(&self) -> Result<Vec<MonitorEndpoint>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM monitor_endpoints ORDER BY lower(name) ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_json(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_monitor_endpoint(&self, id: &str) -> Result<Option<MonitorEndpoint>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT json FROM monitor_endpoints WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        raw.map(|s| from_json(&s)).transpose()
+    }
+
+    pub fn put_monitor_endpoint(&self, ep: &MonitorEndpoint) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO monitor_endpoints(id, asset_id, project_id, name, url, enabled, updated_at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ep.id,
+                ep.asset_id,
+                ep.project_id,
+                ep.name,
+                ep.url,
+                i32::from(ep.enabled),
+                ep.updated_at,
+                to_json(ep)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_monitor_endpoint(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM monitor_endpoints WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    pub fn insert_endpoint_check_result(&self, check: &EndpointCheckResult) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO monitor_endpoint_checks(endpoint_id, location_id, checked_at_ms, check_id, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                check.endpoint_id,
+                check.location_id,
+                check.checked_at_ms,
+                check.check_id,
+                to_json(check)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_endpoint_check_results(
+        &self,
+        endpoint_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<EndpointCheckResult>> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM monitor_endpoint_checks WHERE endpoint_id = ?1 AND checked_at_ms >= ?2 AND checked_at_ms <= ?3 ORDER BY checked_at_ms DESC, check_id DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![endpoint_id, from_ms, to_ms, limit], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_json(&r?)?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    // ---- P15g Cloud Instance Links ----
+
+    pub fn list_monitor_cloud_links(&self) -> Result<Vec<MonitorCloudLink>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM monitor_cloud_links ORDER BY asset_id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_json(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_monitor_cloud_link(&self, asset_id: &str) -> Result<Option<MonitorCloudLink>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM monitor_cloud_links WHERE asset_id = ?1",
+                params![asset_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| from_json(&s)).transpose()
+    }
+
+    pub fn put_monitor_cloud_link(&self, link: &MonitorCloudLink) -> Result<()> {
+        // Ensure uniqueness on (cli_asset_id, instance_id) without silently colliding across accounts
+        self.conn.execute(
+            "DELETE FROM monitor_cloud_links WHERE cli_asset_id = ?1 AND instance_id = ?2 AND asset_id != ?3",
+            params![link.cli_asset_id, link.instance_id, link.asset_id],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO monitor_cloud_links(asset_id, cli_asset_id, instance_id, confirmed_at, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                link.asset_id,
+                link.cli_asset_id,
+                link.instance_id,
+                link.confirmed_at,
+                to_json(link)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_monitor_cloud_link(&self, asset_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM monitor_cloud_links WHERE asset_id = ?1", params![asset_id])?
+            > 0)
+    }
+
+    // ---- P15f Hub Monitor Sync Watermarks ----
+
+    pub fn get_monitor_hub_sync_config(&self, asset_id: &str) -> Result<MonitorHubSyncConfig> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM monitor_hub_sync_state WHERE asset_id = ?1",
+                params![asset_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => from_json(&s),
+            None => Ok(MonitorHubSyncConfig {
+                asset_id: asset_id.to_string(),
+                hub_sync_enabled: false,
+                last_pushed_at: None,
+                pending_count: 0,
+                offline_visible: false,
+            }),
+        }
+    }
+
+    pub fn put_monitor_hub_sync_config(
+        &self,
+        cfg: &MonitorHubSyncConfig,
+        last_event_ts_ms: i64,
+        last_rollup_ts_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO monitor_hub_sync_state(asset_id, hub_sync_enabled, last_pushed_at, last_event_ts_ms, last_rollup_ts_ms, pending_count, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                cfg.asset_id,
+                i32::from(cfg.hub_sync_enabled),
+                cfg.last_pushed_at,
+                last_event_ts_ms,
+                last_rollup_ts_ms,
+                cfg.pending_count as i64,
+                to_json(cfg)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_monitor_hub_sync_watermarks(&self, asset_id: &str) -> Result<(i64, i64)> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT last_event_ts_ms, last_rollup_ts_ms FROM monitor_hub_sync_state WHERE asset_id = ?1",
+                params![asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or((0, 0)))
+    }
+
+    pub fn list_monitor_hub_sync_configs(&self) -> Result<Vec<MonitorHubSyncConfig>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM monitor_hub_sync_state ORDER BY asset_id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_json(&r?)?);
+        }
+        Ok(out)
+    }
+
+    /// 桌面端为 Hub 增量同步导出指定资产的监控样本、分层聚合、事件与缺口（受限于有界窗口，避免巨包）。
+    #[allow(clippy::type_complexity)]
+    pub fn export_monitor_asset_for_hub(
+        &self,
+        asset_id: &str,
+        since_sample_ms: i64,
+        since_event_ms: i64,
+    ) -> Result<(
+        Vec<HostSample>,
+        Vec<HostRollupSample>,
+        Vec<MonitorEvent>,
+        Vec<CollectionGap>,
+    )> {
+        let mut raw_stmt = self.conn.prepare(
+            "SELECT json FROM monitor_host_raw WHERE asset_id = ?1 AND collected_at_ms >= ?2 ORDER BY collected_at_ms DESC, sample_id DESC LIMIT 1500",
+        )?;
+        let mut host_raw = Vec::new();
+        for row in raw_stmt.query_map(params![asset_id, since_sample_ms], |r| r.get::<_, String>(0))? {
+            host_raw.push(from_json(&row?)?);
+        }
+        host_raw.reverse();
+
+        let mut rollup_stmt = self.conn.prepare(
+            "SELECT json FROM monitor_host_rollups WHERE asset_id = ?1 AND bucket_start_ms >= ?2 ORDER BY bucket_start_ms DESC, layer ASC LIMIT 2000",
+        )?;
+        let mut host_rollups = Vec::new();
+        for row in rollup_stmt.query_map(params![asset_id, since_sample_ms], |r| r.get::<_, String>(0))? {
+            host_rollups.push(from_json(&row?)?);
+        }
+        host_rollups.reverse();
+
+        let mut ev_stmt = self.conn.prepare(
+            "SELECT json FROM monitor_events WHERE asset_id = ?1 AND observed_at_ms >= ?2 ORDER BY observed_at_ms DESC, event_id DESC LIMIT 500",
+        )?;
+        let mut events = Vec::new();
+        for row in ev_stmt.query_map(params![asset_id, since_event_ms], |r| r.get::<_, String>(0))? {
+            events.push(from_json(&row?)?);
+        }
+        events.reverse();
+
+        let mut gap_stmt = self.conn.prepare(
+            "SELECT json FROM monitor_gaps WHERE asset_id = ?1 AND end_ms >= ?2 ORDER BY start_ms DESC, gap_id DESC LIMIT 200",
+        )?;
+        let mut gaps = Vec::new();
+        for row in gap_stmt.query_map(params![asset_id, since_event_ms], |r| r.get::<_, String>(0))? {
+            gaps.push(from_json(&row?)?);
+        }
+        gaps.reverse();
+
+        Ok((host_raw, host_rollups, events, gaps))
+    }
+
+    /// Hub 侧幂等写入来自桌面端的已授权监控数据（可直接在外层事务中调用，绝不开启嵌套事务）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_hub_monitor_asset_sync(
+        &self,
+        asset_id: &str,
+        status: &ServerMonitorStatus,
+        host_raw: &[HostSample],
+        host_rollups: &[HostRollupSample],
+        events: &[MonitorEvent],
+        gaps: &[CollectionGap],
+        now_iso: &str,
+    ) -> Result<()> {
+        self.put_server_monitor(status)?;
+        for s in host_raw {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO monitor_host_raw(asset_id, collected_at_ms, sample_id, json) VALUES (?1, ?2, ?3, ?4)",
+                params![asset_id, s.collected_at_ms, s.sample_id, to_json(s)?],
+            )?;
+        }
+        for r in host_rollups {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO monitor_host_rollups(asset_id, layer, bucket_start_ms, rollup_revision, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    asset_id,
+                    r.layer.as_str(),
+                    r.bucket_start_ms,
+                    r.rollup_revision as i64,
+                    to_json(r)?
+                ],
+            )?;
+        }
+        for ev in events {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO monitor_events(asset_id, observed_at_ms, event_id, seq, kind, severity, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    asset_id,
+                    ev.observed_at_ms,
+                    ev.event_id,
+                    ev.seq as i64,
+                    ev.kind.as_str(),
+                    ev.severity.as_str(),
+                    to_json(ev)?
+                ],
+            )?;
+        }
+        for gap in gaps {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO monitor_gaps(asset_id, start_ms, end_ms, gap_id, seq, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    asset_id,
+                    gap.start_ms,
+                    gap.end_ms,
+                    gap.gap_id,
+                    gap.seq as i64,
+                    to_json(gap)?
+                ],
+            )?;
+        }
+        let coverage_json = status.coverage.as_ref().map(to_json).transpose()?;
+        let synced_at = status.last_sample_at.as_deref().unwrap_or(now_iso);
+        self.conn.execute(
+            r#"
+            INSERT INTO monitor_sync_state (
+                asset_id, source_db_id, host_identity, rollup_revision,
+                coverage_json, last_synced_at, last_realigned_reason, updated_at
+            ) VALUES (?1, NULL, NULL, 1, ?2, ?3, NULL, ?4)
+            ON CONFLICT (asset_id) DO UPDATE SET
+                coverage_json = COALESCE(excluded.coverage_json, monitor_sync_state.coverage_json),
+                last_synced_at = excluded.last_synced_at,
+                updated_at = excluded.updated_at
+            "#,
+            params![asset_id, coverage_json, synced_at, now_iso],
+        )?;
+        Ok(())
+    }
+
+    /// 列出当前数据库中已有运行状况状态或历史缓存的全部资产 ID（用于 Hub 侧授权收窄裁剪）。
+    pub fn list_hub_synced_monitor_asset_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT DISTINCT asset_id FROM server_monitors
+            UNION SELECT DISTINCT asset_id FROM monitor_host_raw
+            UNION SELECT DISTINCT asset_id FROM monitor_host_rollups
+            UNION SELECT DISTINCT asset_id FROM monitor_events
+            UNION SELECT DISTINCT asset_id FROM monitor_gaps
+            UNION SELECT DISTINCT asset_id FROM monitor_cloud_links
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 授权收窄、撤权或关闭 Hub 同步时，立即彻底清理 Hub 上该资产的全部运行状况缓存与关联（可安全在外层事务内调用）。
+    pub fn purge_hub_monitor_for_asset(&self, asset_id: &str) -> Result<()> {
+        for sql in [
+            "DELETE FROM server_monitors WHERE asset_id = ?1",
+            "DELETE FROM monitor_sync_state WHERE asset_id = ?1",
+            "DELETE FROM monitor_sync_cursors WHERE asset_id = ?1",
+            "DELETE FROM monitor_host_raw WHERE asset_id = ?1",
+            "DELETE FROM monitor_host_rollups WHERE asset_id = ?1",
+            "DELETE FROM monitor_container_raw WHERE asset_id = ?1",
+            "DELETE FROM monitor_container_rollups WHERE asset_id = ?1",
+            "DELETE FROM monitor_service_states WHERE asset_id = ?1",
+            "DELETE FROM monitor_events WHERE asset_id = ?1",
+            "DELETE FROM monitor_gaps WHERE asset_id = ?1",
+            "DELETE FROM monitor_alerts WHERE asset_id = ?1",
+            "DELETE FROM monitor_watched_services WHERE asset_id = ?1",
+            "DELETE FROM monitor_service_lifecycle WHERE asset_id = ?1",
+            "DELETE FROM monitor_cloud_links WHERE asset_id = ?1 OR cli_asset_id = ?1",
+            "DELETE FROM monitor_hub_sync_state WHERE asset_id = ?1",
+            "DELETE FROM monitor_endpoints WHERE asset_id = ?1",
+        ] {
+            self.conn.execute(sql, params![asset_id])?;
+        }
+        Ok(())
+    }
+
+    /// 桌面端收到 Hub 同步回执后推进该资产的监控增量水位，并清零待补传计数。
+    pub fn mark_monitor_hub_synced(&self, asset_id: &str, now_iso: &str) -> Result<()> {
+        let mut cfg = self.get_monitor_hub_sync_config(asset_id)?;
+        if !cfg.hub_sync_enabled {
+            return Ok(());
+        }
+        let max_raw: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(collected_at_ms), 0) FROM monitor_host_raw WHERE asset_id = ?1",
+            params![asset_id],
+            |r| r.get(0),
+        )?;
+        let max_rollup: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(bucket_start_ms), 0) FROM monitor_host_rollups WHERE asset_id = ?1",
+            params![asset_id],
+            |r| r.get(0),
+        )?;
+        let max_ev: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(observed_at_ms), 0) FROM monitor_events WHERE asset_id = ?1",
+            params![asset_id],
+            |r| r.get(0),
+        )?;
+        cfg.last_pushed_at = Some(now_iso.to_string());
+        cfg.pending_count = 0;
+        cfg.offline_visible = true;
+        self.put_monitor_hub_sync_config(&cfg, max_ev, max_raw.max(max_rollup))?;
+        Ok(())
+    }
+}

@@ -10,7 +10,9 @@ import type {
   Delivery,
   GuardStatus,
   Inclusion,
+  MonitorAlertEvent,
   MonitorChangedEvent,
+  MonitorLocateEvent,
   ProbeFinishedEvent,
   ProbeProgressEvent,
   TrayConfirmMode,
@@ -34,6 +36,7 @@ import { useProjectStore } from "@/stores/projects"
 import { useRemoteStore } from "@/stores/remote"
 import { useSkillStore } from "@/stores/skills"
 import { useTaskStore } from "@/stores/tasks"
+import { useUIStore } from "@/stores/ui"
 import { useUpdateStore } from "@/stores/update"
 
 export async function subscribeBackendEvents(): Promise<UnlistenFn> {
@@ -91,6 +94,14 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
       if (newer(`monitor/${payload.assetId}`, payload.revision)) {
         useMonitorStore.getState()._onChanged(payload.status)
       }
+    }),
+    listen<MonitorAlertEvent>("monitor://alert", ({ payload }) => {
+      if (newer("monitor/alerts", payload.revision)) {
+        useMonitorStore.getState()._onAlerts(payload.alerts)
+      }
+    }),
+    listen<MonitorLocateEvent>("monitor://locate-event", ({ payload }) => {
+      useUIStore.getState().openHealthEvent(payload.assetId, payload.eventId, payload.observedAtMs)
     }),
     listen<{ revision: number }>("executors://changed", ({ payload }) => {
       if (newer("executors", payload.revision)) void useDelegationStore.getState().refresh()

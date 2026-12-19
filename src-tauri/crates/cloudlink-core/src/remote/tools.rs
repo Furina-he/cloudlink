@@ -428,6 +428,52 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
     let can_danger = client.asset_grants.iter().any(|g| g.allow_dangerous);
     if can_query {
         tools.push(tool_def(
+            "monitor_overview",
+            "Read-only health overview of authorized servers and endpoints (source, observed time, coverage, anomalies, and confirmed cloud links).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "windowHours": {"type": "integer", "minimum": 1, "maximum": 2160},
+                    "fromMs": {"type": "integer"},
+                    "toMs": {"type": "integer"}
+                }
+            }),
+            true,
+            false,
+        ));
+        tools.push(tool_def(
+            "monitor_history",
+            "Read-only tiered metric history, events, and explicit collection gaps for one authorized server within a time window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "assetId": {"type": "string"},
+                    "fromMs": {"type": "integer"},
+                    "toMs": {"type": "integer"},
+                    "windowHours": {"type": "integer", "minimum": 1, "maximum": 2160}
+                },
+                "required": ["assetId"]
+            }),
+            true,
+            false,
+        ));
+        tools.push(tool_def(
+            "monitor_events",
+            "Read-only timeline of health anomalies, recoveries, and explicit collection gaps for authorized servers within a time window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "assetId": {"type": "string"},
+                    "fromMs": {"type": "integer"},
+                    "toMs": {"type": "integer"},
+                    "windowHours": {"type": "integer", "minimum": 1, "maximum": 2160},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }
+            }),
+            true,
+            false,
+        ));
+        tools.push(tool_def(
             "infra_query",
             "Run a read-only inspection query on an authorized SSH server or cloud CLI resource.",
             json!({
@@ -918,6 +964,146 @@ pub fn dispatch_tool_call(
     let handoff_scope = client_handoff_visibility(&client);
 
     match name {
+        "monitor_overview" => {
+            let allowed_set: std::collections::HashSet<String> = client
+                .asset_grants
+                .iter()
+                .filter(|g| g.allow_query)
+                .map(|g| g.asset_id.clone())
+                .collect();
+            let window_hours = args
+                .get("windowHours")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(1, 24 * 90) as i64;
+            let to_ms = args
+                .get("toMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(now_secs * 1000);
+            let from_ms = args
+                .get("fromMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(to_ms - window_hours * 3_600_000);
+            match crate::monitor::query::query_authorized_monitor_overview_at(
+                &db_guard,
+                Some(&allowed_set),
+                from_ms,
+                to_ms,
+            ) {
+                Ok(ov) => {
+                    let mut payload = serde_json::to_value(ov).unwrap_or_else(|_| json!({}));
+                    if let Some(bridge) = &ctx.desktop_bridge {
+                        payload["hubMode"] = json!(true);
+                        payload["desktopOnline"] = json!(bridge.is_desktop_online());
+                    }
+                    ok_result(payload)
+                }
+                Err(e) => err_result("internal_error", &e.to_string(), None),
+            }
+        }
+        "monitor_history" => {
+            let Some(asset_id) = args.get("assetId").and_then(Value::as_str) else {
+                return err_result("invalid_params", "assetId is required", None);
+            };
+            if client.asset_grant(asset_id).is_none_or(|g| !g.allow_query) {
+                return err_result(
+                    "remote_scope_restricted",
+                    "Resource is not authorized for read-only monitor queries",
+                    None,
+                );
+            }
+            let allowed_set: std::collections::HashSet<String> = client
+                .asset_grants
+                .iter()
+                .filter(|g| g.allow_query)
+                .map(|g| g.asset_id.clone())
+                .collect();
+            let window_hours = args
+                .get("windowHours")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(1, 24 * 90) as i64;
+            let to_ms = args
+                .get("toMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(now_secs * 1000);
+            let from_ms = args
+                .get("fromMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(to_ms - window_hours * 3_600_000);
+            match crate::monitor::query::query_authorized_monitor_history(
+                &db_guard,
+                Some(&allowed_set),
+                asset_id,
+                from_ms,
+                to_ms,
+            ) {
+                Ok(Some(win)) => {
+                    let mut payload = serde_json::to_value(win).unwrap_or_else(|_| json!({}));
+                    if let Some(bridge) = &ctx.desktop_bridge {
+                        payload["hubMode"] = json!(true);
+                        payload["desktopOnline"] = json!(bridge.is_desktop_online());
+                    }
+                    ok_result(payload)
+                }
+                Ok(None) => err_result("not_found", "Server monitor history not found", None),
+                Err(e) => err_result("internal_error", &e.to_string(), None),
+            }
+        }
+        "monitor_events" => {
+            let filter_asset = args.get("assetId").and_then(Value::as_str);
+            if let Some(aid) = filter_asset
+                && client.asset_grant(aid).is_none_or(|g| !g.allow_query)
+            {
+                return err_result(
+                    "remote_scope_restricted",
+                    "Resource is not authorized for read-only monitor queries",
+                    None,
+                );
+            }
+            let allowed_set: std::collections::HashSet<String> = client
+                .asset_grants
+                .iter()
+                .filter(|g| g.allow_query)
+                .map(|g| g.asset_id.clone())
+                .collect();
+            let window_hours = args
+                .get("windowHours")
+                .and_then(Value::as_u64)
+                .unwrap_or(24)
+                .clamp(1, 24 * 90) as i64;
+            let to_ms = args
+                .get("toMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(now_secs * 1000);
+            let from_ms = args
+                .get("fromMs")
+                .and_then(Value::as_i64)
+                .unwrap_or(to_ms - window_hours * 3_600_000);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(1, 500) as usize;
+            match crate::monitor::query::query_authorized_monitor_events(
+                &db_guard,
+                Some(&allowed_set),
+                filter_asset,
+                from_ms,
+                to_ms,
+                limit,
+            ) {
+                Ok(win) => {
+                    let mut payload = serde_json::to_value(win).unwrap_or_else(|_| json!({}));
+                    if let Some(bridge) = &ctx.desktop_bridge {
+                        payload["hubMode"] = json!(true);
+                        payload["desktopOnline"] = json!(bridge.is_desktop_online());
+                    }
+                    ok_result(payload)
+                }
+                Err(e) => err_result("internal_error", &e.to_string(), None),
+            }
+        }
         "infra_overview" => {
             let assets = db_guard.list_assets().unwrap_or_default();
             let projects = db_guard.list_projects().unwrap_or_default();

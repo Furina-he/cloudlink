@@ -5,6 +5,7 @@
 pub mod anomaly;
 pub mod cgroup;
 pub mod collector;
+pub mod docker_events;
 pub mod rollup;
 pub mod storage;
 pub mod systemd;

@@ -19,6 +19,30 @@ mod window_chrome;
 pub use cloudlink_core::testkit;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+struct TauriMonitorNotifier {
+    app: tauri::AppHandle,
+    isolated: bool,
+}
+
+impl ipc::MonitorNotifier for TauriMonitorNotifier {
+    fn notify(
+        &self,
+        msg: &cloudlink_core::monitor::alerts::DesktopNotificationMessage,
+    ) -> std::result::Result<(), String> {
+        if self.isolated {
+            return Ok(());
+        }
+        use tauri_plugin_notification::NotificationExt;
+        self.app
+            .notification()
+            .builder()
+            .title(&msg.title)
+            .body(&msg.body)
+            .show()
+            .map_err(|e| e.to_string())
+    }
+}
+
 pub fn run() {
     use std::sync::Arc;
     use tauri::Manager;
@@ -86,6 +110,10 @@ pub fn run() {
                 &app.package_info().version.to_string(),
                 Arc::new(update::PluginSource::new(app.handle().clone(), isolated)),
             );
+            backend.set_monitor_notifier(Arc::new(TauriMonitorNotifier {
+                app: app.handle().clone(),
+                isolated,
+            }));
             if !isolated {
                 use tauri_plugin_autostart::ManagerExt;
                 let handle = app.handle().clone();
@@ -223,6 +251,27 @@ pub fn run() {
             ipc::commands::sync_server_monitor,
             ipc::commands::query_server_monitor_history,
             ipc::commands::update_server_monitor_policy,
+            ipc::commands::list_monitor_alerts,
+            ipc::commands::get_monitor_alert_prefs,
+            ipc::commands::update_monitor_alert_prefs,
+            ipc::commands::acknowledge_monitor_alert,
+            ipc::commands::acknowledge_all_monitor_alerts,
+            ipc::commands::locate_monitor_event,
+            ipc::commands::inspect_server_services,
+            ipc::commands::list_watched_services,
+            ipc::commands::set_watched_service,
+            ipc::commands::fetch_service_logs,
+            ipc::commands::update_docker_events_config,
+            ipc::commands::list_monitor_endpoints,
+            ipc::commands::save_monitor_endpoint,
+            ipc::commands::delete_monitor_endpoint,
+            ipc::commands::run_monitor_endpoint_check,
+            ipc::commands::list_monitor_hub_sync_configs,
+            ipc::commands::set_monitor_hub_sync,
+            ipc::commands::list_monitor_cloud_links,
+            ipc::commands::confirm_monitor_cloud_link,
+            ipc::commands::remove_monitor_cloud_link,
+            ipc::commands::get_monitor_event_context,
             ipc::commands::list_activity,
             ipc::commands::get_settings,
             ipc::commands::update_settings,

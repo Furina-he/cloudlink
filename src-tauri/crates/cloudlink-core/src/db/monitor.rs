@@ -15,6 +15,8 @@ use crate::model::monitor::{
     ServerMonitorStatus, ServiceStateRecord, SyncCursor, SyncStreamKind, TieredHostPoint,
 };
 
+pub use super::monitor_suite::HEALTH_SUITE_MIGRATION;
+
 /// SQLite v17 迁移：P15a 服务器持续监测探针状态表。
 pub const MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS server_monitors (

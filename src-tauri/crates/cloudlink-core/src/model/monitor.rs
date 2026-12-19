@@ -4,16 +4,17 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub use crate::monitor_contract::{
-    CollectionGap, ContainerRollupSample, ContainerSample, HostRollupSample, HostSample, MetricLayer,
-    MonitorCoverageInfo, MonitorEvent, MonitorEventKind, MonitorEventSeverity, PROBE_1M_BUCKET_MS,
-    PROBE_1M_RETENTION_MS, PROBE_5M_BUCKET_MS, PROBE_ARTIFACT_KIND, PROBE_BUDGET_SOFT_PCT,
-    PROBE_BUDGET_TARGET_PCT, PROBE_DEFAULT_BUDGET_BYTES, PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_FLUSH_SECS,
-    PROBE_DEFAULT_INTERVAL_SECS, PROBE_DEFAULT_RETENTION_DAYS, PROBE_DEFAULT_SYNC_CHUNK_SIZE, PROBE_MANAGED_BY,
-    PROBE_MAX_RETENTION_DAYS, PROBE_MAX_SYNC_CHUNK_SIZE, PROBE_MIN_RETENTION_DAYS, PROBE_PROTOCOL_VERSION,
-    PROBE_RAW_RETENTION_MS, ProbeArch, ProbeArtifactEntry, ProbeArtifactManifest, ProbeCapabilities,
-    ProbeCapabilityAvailability, ProbeErrorCode, ProbeErrorInfo, ProbeHealthReport, ProbeLifecycleState,
-    ProbeOwnershipMarker, ProbePersistenceStatus, ProbeServicePreference, ProbeServiceScope, ProbeVersionInfo,
-    ServiceStateRecord, SyncCursor, SyncNdjsonFrame, SyncRequest, SyncStreamKind, SyncStreamRequest,
+    CollectionGap, ContainerLifecycleEvent, ContainerLifecycleEventKind, ContainerRollupSample, ContainerSample,
+    HostRollupSample, HostSample, MetricLayer, MonitorCoverageInfo, MonitorEvent, MonitorEventKind,
+    MonitorEventSeverity, PROBE_1M_BUCKET_MS, PROBE_1M_RETENTION_MS, PROBE_5M_BUCKET_MS, PROBE_ARTIFACT_KIND,
+    PROBE_BUDGET_SOFT_PCT, PROBE_BUDGET_TARGET_PCT, PROBE_DEFAULT_BUDGET_BYTES, PROBE_DEFAULT_BUDGET_MIB,
+    PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS, PROBE_DEFAULT_RETENTION_DAYS,
+    PROBE_DEFAULT_SYNC_CHUNK_SIZE, PROBE_MANAGED_BY, PROBE_MAX_RETENTION_DAYS, PROBE_MAX_SYNC_CHUNK_SIZE,
+    PROBE_MIN_RETENTION_DAYS, PROBE_PROTOCOL_VERSION, PROBE_RAW_RETENTION_MS, ProbeArch, ProbeArtifactEntry,
+    ProbeArtifactManifest, ProbeCapabilities, ProbeCapabilityAvailability, ProbeErrorCode, ProbeErrorInfo,
+    ProbeHealthReport, ProbeLifecycleState, ProbeOwnershipMarker, ProbePersistenceStatus, ProbeServicePreference,
+    ProbeServiceScope, ProbeVersionInfo, ServiceStateRecord, SyncCursor, SyncNdjsonFrame, SyncRequest, SyncStreamKind,
+    SyncStreamRequest,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -67,6 +68,13 @@ pub struct ServerMonitorStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_synced_at: Option<String>,
+    #[serde(default)]
+    pub docker_events_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub docker_events_source: Option<String>,
+    #[serde(default)]
+    pub hub_sync_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_error: Option<ProbeErrorInfo>,
@@ -97,6 +105,9 @@ impl ServerMonitorStatus {
             source_db_id: None,
             coverage: None,
             last_synced_at: None,
+            docker_events_enabled: false,
+            docker_events_source: None,
+            hub_sync_enabled: false,
             last_error: None,
             updated_at: now,
         }
@@ -291,4 +302,454 @@ pub struct UpdateMonitorPolicyRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub budget_mib: Option<u32>,
+}
+
+// ---- P15c: Alerts & Windows desktop notifications ----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorAlert {
+    pub id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub event_id: String,
+    pub dedup_key: String,
+    pub kind: MonitorEventKind,
+    pub severity: MonitorEventSeverity,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub summary: String,
+    pub observed_at: String,
+    pub observed_at_ms: i64,
+    pub count: u32,
+    pub is_recovery: bool,
+    pub is_backfill_summary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub backfill_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub backfill_to_ms: Option<i64>,
+    pub notified_os: bool,
+    pub acknowledged: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorAlertPrefs {
+    pub enabled: bool,
+    pub notify_recovery: bool,
+    pub backfill_summary_enabled: bool,
+    pub cooldown_secs: u64,
+    pub os_notifications_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_os_error: Option<String>,
+}
+
+impl Default for MonitorAlertPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notify_recovery: true,
+            backfill_summary_enabled: true,
+            cooldown_secs: 300,
+            os_notifications_available: true,
+            last_os_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct UpdateMonitorAlertPrefsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notify_recovery: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub backfill_summary_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cooldown_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorAlertEvent {
+    pub alerts: Vec<MonitorAlert>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorLocateEvent {
+    pub asset_id: String,
+    pub event_id: String,
+    pub observed_at_ms: i64,
+}
+
+// ---- P15d: Read-only service details, watched services & optional Docker event enhancement ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "monitor.ts")]
+pub enum WatchedServiceKind {
+    Docker,
+    Systemd,
+}
+
+impl WatchedServiceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Systemd => "systemd",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct WatchedServiceEntry {
+    pub asset_id: String,
+    pub kind: WatchedServiceKind,
+    pub name: String,
+    pub watched: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct SetWatchedServiceRequest {
+    pub asset_id: String,
+    pub kind: WatchedServiceKind,
+    pub name: String,
+    pub watched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct ServiceHealthSnapshot {
+    pub asset_id: String,
+    pub name: String,
+    pub kind: WatchedServiceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instance_id: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sub_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub health_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub restart_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mem_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mem_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub oom_kill_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image: Option<String>,
+    pub watched: bool,
+    pub critical: bool,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub observed_at: Option<String>,
+    pub metrics_availability: ProbeCapabilityAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unavailable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct ServiceLogsRequest {
+    pub asset_id: String,
+    pub kind: WatchedServiceKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tail_lines: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct ServiceLogsResponse {
+    pub asset_id: String,
+    pub kind: WatchedServiceKind,
+    pub name: String,
+    pub lines: Vec<String>,
+    pub truncated: bool,
+    pub redacted_count: u32,
+    pub fetched_at: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct UpdateDockerEventsConfigRequest {
+    pub asset_id: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<String>,
+}
+
+// ---- P15e: Website & API endpoint checks ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "monitor.ts")]
+pub enum EndpointLocationKind {
+    Local,
+    Probe,
+    Hub,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct EndpointCheckLocation {
+    pub id: String,
+    pub kind: EndpointLocationKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorEndpoint {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    pub expected_status: u16,
+    pub timeout_ms: u32,
+    pub interval_secs: u32,
+    pub locations: Vec<EndpointCheckLocation>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "monitor.ts")]
+pub enum EndpointCheckOutcome {
+    Ok,
+    TargetFailed,
+    Timeout,
+    CertExpiring,
+    CheckerOffline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct EndpointCheckResult {
+    pub check_id: String,
+    pub endpoint_id: String,
+    pub location_id: String,
+    pub location_kind: EndpointLocationKind,
+    pub location_label: String,
+    pub outcome: EndpointCheckOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cert_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cert_days_remaining: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    pub checked_at: String,
+    pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct SaveMonitorEndpointRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interval_secs: Option<u32>,
+    pub locations: Vec<EndpointCheckLocation>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct EndpointOverviewItem {
+    pub endpoint: MonitorEndpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latest_local: Option<EndpointCheckResult>,
+    pub latest_external: Vec<EndpointCheckResult>,
+    pub recent_checks: Vec<EndpointCheckResult>,
+    pub coverage_ratio: f64,
+    pub gap_count: u32,
+}
+
+// ---- P15f: Hub sync config & Agent read-only query DTOs ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorHubSyncConfig {
+    pub asset_id: String,
+    pub hub_sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_pushed_at: Option<String>,
+    pub pending_count: u32,
+    pub offline_visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct SetMonitorHubSyncRequest {
+    pub asset_id: String,
+    pub enabled: bool,
+}
+
+// ---- P15g: Cloud instance deduplication & event-to-knowledge links ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorCloudLink {
+    pub asset_id: String,
+    pub cli_asset_id: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account: Option<String>,
+    pub instance_id: String,
+    pub instance_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lifecycle_state: Option<String>,
+    pub confirmed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_checked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct ConfirmCloudLinkRequest {
+    pub asset_id: String,
+    pub cli_asset_id: String,
+    pub instance_id: String,
+    pub instance_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lifecycle_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorEventRelatedMemory {
+    pub id: String,
+    pub title: String,
+    pub scope: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorEventRelatedContext {
+    pub asset_id: String,
+    pub event_id: String,
+    pub window_from_ms: i64,
+    pub window_to_ms: i64,
+    pub operations_count: u32,
+    pub related_memories: Vec<MonitorEventRelatedMemory>,
 }

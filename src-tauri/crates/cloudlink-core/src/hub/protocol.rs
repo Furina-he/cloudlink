@@ -11,6 +11,10 @@ use crate::model::hub::{
     HubSyncConflict, OfflineCloudAdapterConfig, OfflineServerAccess,
 };
 use crate::model::memory::{MemoryEntry, MemoryLink, MemoryRevision};
+use crate::model::monitor::{
+    CollectionGap, EndpointCheckResult, HostRollupSample, HostSample, MonitorCloudLink, MonitorEndpoint,
+    MonitorEvent, ServerMonitorStatus,
+};
 use crate::model::project::Project;
 use crate::model::remote::RemoteClient;
 use crate::model::task::{HandoffRevision, Task};
@@ -65,6 +69,39 @@ pub struct HubSyncBundle {
     pub execution_config: Option<GlobalExecutionConfig>,
     #[serde(default)]
     pub pending_revocation_ids: Vec<String>,
+    /// P15f：可选运行状况同步包（仅包含已授权且显式开启 `hub_sync_enabled` 的资产）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<HubMonitorSyncPayload>,
+}
+
+/// P15f：单台已授权且开启 Hub 同步服务器的增量运行状况数据
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubMonitorAssetSync {
+    pub asset_id: String,
+    pub status: ServerMonitorStatus,
+    #[serde(default)]
+    pub host_raw: Vec<HostSample>,
+    #[serde(default)]
+    pub host_rollups: Vec<HostRollupSample>,
+    #[serde(default)]
+    pub events: Vec<MonitorEvent>,
+    #[serde(default)]
+    pub gaps: Vec<CollectionGap>,
+}
+
+/// P15f：随 `HubSyncBundle` 增量同步到 Hub 的受控只读运行状况子包
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubMonitorSyncPayload {
+    #[serde(default)]
+    pub servers: Vec<HubMonitorAssetSync>,
+    #[serde(default)]
+    pub endpoints: Vec<MonitorEndpoint>,
+    #[serde(default)]
+    pub endpoint_checks: Vec<EndpointCheckResult>,
+    #[serde(default)]
+    pub cloud_links: Vec<MonitorCloudLink>,
 }
 
 /// Hub 传回桌面端的离机增量更新（只含记忆、任务、交接与脱敏操作记录，绝不含授权覆盖）

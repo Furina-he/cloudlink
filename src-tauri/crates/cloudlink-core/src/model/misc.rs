@@ -130,6 +130,11 @@ pub enum ActivityMessageId {
     MonitorVerified,
     MonitorSynced,
     MonitorPolicyUpdated,
+    MonitorEndpointSaved,
+    MonitorEndpointDeleted,
+    MonitorCloudLinked,
+    MonitorCloudUnlinked,
+    MonitorHubSyncUpdated,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

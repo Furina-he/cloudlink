@@ -1,0 +1,668 @@
+// P15c / P15d / P15f / P15g 服务器运行状况只读详情：
+// - 联动原生 SVG 历史曲线 + 键盘游标 + 缺口标注 + 事件时间线定位
+// - 同时间段操作记录与相关 Wiki 知识入口（连续采样不触发 Skill 重编译或自动写 Wiki）
+// - P15d 只读服务详情（关注独立于关键服务、权限不足明示、按需限量脱敏日志、无启停按钮、可选受限 Docker 事件源）
+// - P15f 可选 Hub 同步开关、P15g 云实例去重关联确认/解除
+import {
+  ActivityIcon,
+  AlertTriangleIcon,
+  BookOpenIcon,
+  ChevronLeftIcon,
+  CloudIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FileTextIcon,
+  InfoIcon,
+  Link2Icon,
+  RefreshCwIcon,
+  ServerIcon,
+  Settings2Icon,
+  Unlink2Icon,
+} from "lucide-react"
+import { useEffect, useMemo, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
+
+import type {
+  CliAsset,
+  MonitorEvent,
+  MonitorEventRelatedContext,
+  ServerAsset,
+  ServiceHealthSnapshot,
+  ServiceLogsResponse,
+} from "@/bindings"
+import { ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
+import { StatusDot } from "@/components/app/StatusDot"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import { Spinner } from "@/components/ui/spinner"
+import { Switch } from "@/components/ui/switch"
+import { toast } from "@/components/ui/toast"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { toastError } from "@/features/servers/actions"
+import { copy } from "@/lib/copy"
+import { formatBytes, formatDateTime, formatRelative, formatTime } from "@/lib/format"
+import { cn } from "@/lib/utils"
+import { useAssetStore } from "@/stores/assets"
+import { useMonitorStore } from "@/stores/monitor"
+import { useUIStore, type HealthTimeRange } from "@/stores/ui"
+import { CloudLinkDialog } from "./CloudLinkDialog"
+import {
+  deriveServerHealthStatus,
+  HEALTH_RANGES,
+  rangeWindowMs,
+  sourceDisplayText,
+} from "./formatters"
+import { LinkedHealthCharts } from "./HealthChart"
+
+export function HealthDetailView({ asset }: { asset: ServerAsset }) {
+  const monitor = useMonitorStore((s) => s.byAssetId[asset.id])
+  const history = useMonitorStore((s) => s.historyByAssetId[asset.id])
+  const services = useMonitorStore((s) => s.servicesByAssetId[asset.id])
+  const busy = useMonitorStore((s) => s.busyByAssetId[asset.id])
+  const cloudLink = useMonitorStore((s) => s.cloudLinksByAssetId[asset.id])
+  const cliAssets = useAssetStore(
+    useShallow((s) =>
+      s.ids
+        .map((id) => s.byId[id])
+        .filter((a): a is CliAsset => a?.type === "cli")
+    )
+  )
+
+  const range = useUIStore((s) => s.healthRange)
+  const focusedEvent = useUIStore((s) => s.healthFocusedEvent)
+
+  const [serviceFilter, setServiceFilter] = useState<"all" | "watched" | "abnormal">("all")
+  const [logsDialog, setLogsDialog] = useState<{ svc: ServiceHealthSnapshot; data: ServiceLogsResponse | null; loading: boolean } | null>(null)
+  const [eventContext, setEventContext] = useState<MonitorEventRelatedContext | null>(null)
+  const [cloudDialogOpen, setCloudDialogOpen] = useState(false)
+
+  const windowBounds = useMemo(() => rangeWindowMs(range), [range])
+
+  // Load cached history & cached services immediately (zero SSH on first paint!)
+  useEffect(() => {
+    void useMonitorStore
+      .getState()
+      .loadHistory({
+        assetId: asset.id,
+        fromMs: windowBounds.fromMs,
+        toMs: windowBounds.toMs,
+        includeContainers: true,
+        includeServices: true,
+        includeEvents: true,
+      })
+      .catch(() => undefined)
+    void useMonitorStore
+      .getState()
+      .inspectServices(asset.id, false)
+      .catch(() => undefined)
+  }, [asset.id, windowBounds.fromMs, windowBounds.toMs])
+
+  // Load related operations & Wiki context when an event is focused
+  useEffect(() => {
+    if (!focusedEvent) return
+    let cancelled = false
+    void useMonitorStore
+      .getState()
+      .getEventContext(asset.id, focusedEvent.eventId, focusedEvent.observedAtMs)
+      .then((ctx) => {
+        if (!cancelled) setEventContext(ctx)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [asset.id, focusedEvent])
+
+  const st = deriveServerHealthStatus(monitor)
+  const verified = Boolean(asset.connection.verified?.ok)
+  const hCopy = copy.health
+  const sCopy = hCopy.services
+
+  const runSync = async () => {
+    try {
+      const res = await useMonitorStore.getState().sync({ assetId: asset.id, mode: "incremental" })
+      await useMonitorStore.getState().loadHistory({
+        assetId: asset.id,
+        fromMs: windowBounds.fromMs,
+        toMs: windowBounds.toMs,
+        includeContainers: true,
+        includeServices: true,
+        includeEvents: true,
+      })
+      toast.add({ title: copy.monitor.toast.synced(asset.name, res.recordsApplied), type: "success" })
+    } catch (e) {
+      toastError(e)
+    }
+  }
+
+  const refreshServicesSsh = async () => {
+    try {
+      await useMonitorStore.getState().inspectServices(asset.id, true)
+      toast.add({ title: "已刷新只读服务元数据", type: "success" })
+    } catch (e) {
+      toastError(e)
+    }
+  }
+
+  const toggleWatch = async (svc: ServiceHealthSnapshot) => {
+    try {
+      await useMonitorStore.getState().setWatchedService({
+        assetId: asset.id,
+        kind: svc.kind,
+        name: svc.name,
+        watched: !svc.watched,
+      })
+    } catch (e) {
+      toastError(e)
+    }
+  }
+
+  const openLogs = async (svc: ServiceHealthSnapshot) => {
+    setLogsDialog({ svc, data: null, loading: true })
+    try {
+      const data = await useMonitorStore.getState().fetchServiceLogs({
+        assetId: asset.id,
+        kind: svc.kind,
+        name: svc.name,
+        instanceId: svc.instanceId,
+        tailLines: 100,
+      })
+      setLogsDialog({ svc, data, loading: false })
+    } catch (e) {
+      setLogsDialog(null)
+      toastError(e)
+    }
+  }
+
+  const selectEvent = (ev: MonitorEvent) => {
+    useUIStore.getState().setHealthFocusedEvent({ eventId: ev.eventId, observedAtMs: ev.observedAtMs })
+  }
+
+  const filteredServices = useMemo(() => {
+    const list = services ?? []
+    if (serviceFilter === "watched") return list.filter((s) => s.watched)
+    if (serviceFilter === "abnormal") {
+      return list.filter(
+        (s) =>
+          ["failed", "exited", "restarting", "dead"].includes(s.state) ||
+          s.healthStatus === "unhealthy"
+      )
+    }
+    return list
+  }, [services, serviceFilter])
+
+  const coverage = monitor?.coverage ?? history?.coverage
+  const events = history?.events ?? []
+  const gaps = history?.gaps ?? []
+
+  return (
+    <ScrollArea className="min-h-0 flex-1">
+      <div className="mx-auto max-w-4xl space-y-4 px-4 pt-4 pb-10" data-testid="health-detail-view">
+        {/* Top back & action bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => useUIStore.getState().closeHealthServer()}
+            data-testid="health-back-btn"
+          >
+            <ChevronLeftIcon data-icon="inline-start" />
+            {hCopy.backToOverview}
+          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ToggleGroup
+              variant="outline"
+              size="sm"
+              spacing={0}
+              aria-label="时间范围"
+              value={[range]}
+              onValueChange={(next) => {
+                if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
+              }}
+            >
+              {HEALTH_RANGES.map((r) => (
+                <ToggleGroupItem key={r} value={r} className="px-2.5 text-xs">
+                  {hCopy.ranges[r]}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!verified || busy === "sync"}
+              onClick={() => void runSync()}
+              data-testid="health-detail-sync-btn"
+            >
+              {busy === "sync" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+              {hCopy.syncNow}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => useUIStore.getState().openAssetDetail(asset.id)}
+              data-testid="health-manage-resource-btn"
+            >
+              <Settings2Icon data-icon="inline-start" />
+              {hCopy.manageInResources}
+            </Button>
+          </div>
+        </div>
+
+        {/* Title & Source Status Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="grid size-10 shrink-0 place-items-center rounded-[10px] bg-pill text-fg-2">
+              <ServerIcon className="size-5" aria-hidden />
+            </div>
+            <div>
+              <h1 id="view-title" tabIndex={-1} className="text-lg font-semibold leading-snug outline-none">
+                {asset.name}
+              </h1>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+                <StatusDot tone={st.tone} />
+                <span>{st.label}</span>
+                <span>·</span>
+                <span>{sourceDisplayText(monitor, history?.sourceCacheUpdatedAt)}</span>
+                {monitor?.lastSampleAt && (
+                  <>
+                    <span>·</span>
+                    <span>{hCopy.card.observed(formatRelative(monitor.lastSampleAt))}</span>
+                  </>
+                )}
+                {history?.sourceCacheUpdatedAt && (
+                  <>
+                    <span>·</span>
+                    <span>{hCopy.card.cacheUpdated(formatRelative(history.sourceCacheUpdatedAt))}</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {cloudLink ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void useMonitorStore.getState().removeCloudLink(asset.id)}
+                data-testid="health-unlink-cloud-btn"
+              >
+                <Unlink2Icon data-icon="inline-start" />
+                {hCopy.cloud.unlinkBtn}
+              </Button>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setCloudDialogOpen(true)}
+                data-testid="health-link-cloud-btn"
+              >
+                <Link2Icon data-icon="inline-start" />
+                {hCopy.cloud.linkBtn}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {/* Confirmed OCI Cloud Instance dual-truth status card */}
+        {cloudLink && (
+          <ListGroup id="health-detail-cloud-link" title={hCopy.cloud.sectionTitle}>
+            <PrefRow
+              warn={st.isUnreachable && cloudLink.lifecycleState?.toUpperCase() === "RUNNING"}
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <CloudIcon className="size-3.5 text-muted-foreground" aria-hidden />
+                  <span>{cloudLink.instanceName}</span>
+                </span>
+              }
+              hint={
+                st.isUnreachable && cloudLink.lifecycleState?.toUpperCase() === "RUNNING"
+                  ? hCopy.card.ociRunningWhileSshDown
+                  : hCopy.cloud.linkedSummary(
+                      cloudLink.account ?? cloudLink.provider,
+                      cloudLink.lifecycleState ?? "UNKNOWN",
+                      cloudLink.region,
+                      cloudLink.shape
+                    )
+              }
+            >
+              <Badge variant={cloudLink.lifecycleState?.toUpperCase() === "RUNNING" ? "success" : "secondary"}>
+                {cloudLink.lifecycleState ?? "UNKNOWN"}
+              </Badge>
+            </PrefRow>
+          </ListGroup>
+        )}
+
+        {/* Linked SVG Multi-Metric Charts */}
+        <LinkedHealthCharts
+          series={history?.hostSeries ?? []}
+          gaps={gaps}
+          events={events}
+          fromMs={windowBounds.fromMs}
+          toMs={windowBounds.toMs}
+          focusedEvent={focusedEvent}
+          onSelectEvent={selectEvent}
+          onClearFocus={() => useUIStore.getState().setHealthFocusedEvent(null)}
+        />
+
+        {/* Coverage, Budget & Optional Hub Sync */}
+        <ListGroup id="health-detail-coverage" title={hCopy.charts.coverageRow}>
+          <PrefRow
+            label="实际覆盖区间"
+            hint={
+              coverage?.earliestAvailableMs != null && coverage?.latestAvailableMs != null
+                ? `${formatDateTime(new Date(coverage.earliestAvailableMs).toISOString())} — ${formatDateTime(new Date(coverage.latestAvailableMs).toISOString())}`
+                : "尚无本地历史覆盖记录"
+            }
+          >
+            <span className="text-xs text-fg-2 tabular-nums">
+              {history ? hCopy.charts.coverageRatio(history.overallCoverageRatio) : "—"}
+              {coverage ? ` · 保留 ${coverage.retentionDays} 天` : ""}
+            </span>
+          </PrefRow>
+          {coverage?.trimmedByBudget && (
+            <PrefRow
+              warn
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden />
+                  <span>{copy.monitor.budgetTrimmedNotice}</span>
+                </span>
+              }
+            />
+          )}
+          <PrefRow
+            label={hCopy.cloud.hubSyncLabel}
+            labelFor="health-hub-sync-switch"
+            hint={hCopy.cloud.hubSyncHint}
+          >
+            <Switch
+              id="health-hub-sync-switch"
+              checked={Boolean(monitor?.hubSyncEnabled)}
+              disabled={busy === "hub-sync"}
+              onCheckedChange={(enabled) =>
+                void useMonitorStore.getState().setHubSync({ assetId: asset.id, enabled }).catch(toastError)
+              }
+              data-testid="health-hub-sync-switch"
+            />
+          </PrefRow>
+        </ListGroup>
+
+        {/* Event & Gap Timeline + Activity & Wiki Knowledge Context (P15c + P15g) */}
+        <ListGroup id="health-detail-timeline" title={hCopy.timeline.title} count={events.length + gaps.length}>
+          {events.length === 0 && gaps.length === 0 ? (
+            <PrefRow label={hCopy.timeline.empty} />
+          ) : (
+            <>
+              {events.map((ev) => {
+                const isFocused = focusedEvent?.eventId === ev.eventId
+                return (
+                  <div
+                    key={ev.eventId}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => selectEvent(ev)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault()
+                        selectEvent(ev)
+                      }
+                    }}
+                    data-testid={`health-timeline-event-${ev.eventId}`}
+                    className={cn(
+                      "px-3.5 py-2.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      isFocused ? "bg-signal-soft" : "hover:bg-card-2"
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-foreground">
+                        <StatusDot
+                          tone={ev.severity === "critical" ? "err" : ev.severity === "warning" ? "warn" : "ok"}
+                        />
+                        <span>{copy.monitor.eventKindLabel[ev.kind]}</span>
+                        <span className="font-mono text-xs text-fg-2">{ev.subjectId}</span>
+                      </div>
+                      <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                        {formatTime(ev.observedAt)} · {ev.source}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-muted-foreground">
+                      {ev.summary}
+                      {ev.detail ? `（${ev.detail}）` : ""}
+                    </div>
+
+                    {/* Related Activity Ops & Wiki Knowledge links when focused (P15g) */}
+                    {isFocused && eventContext && eventContext.eventId === ev.eventId && (
+                      <div
+                        className="mt-2 flex flex-wrap items-center gap-2 border-t border-line-2 pt-2"
+                        onClick={(e) => e.stopPropagation()}
+                        data-testid="health-event-related-context"
+                      >
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => useUIStore.getState().setView("activity")}
+                        >
+                          <ActivityIcon data-icon="inline-start" />
+                          {hCopy.timeline.viewOps(eventContext.operationsCount)}
+                        </Button>
+                        {eventContext.relatedMemories.length > 0 ? (
+                          eventContext.relatedMemories.map((mem) => (
+                            <Button
+                              key={mem.id}
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => useUIStore.getState().openMemoryEntry(mem.id)}
+                              data-testid={`health-event-wiki-link-${mem.id}`}
+                            >
+                              <BookOpenIcon data-icon="inline-start" />
+                              {mem.title}
+                            </Button>
+                          ))
+                        ) : (
+                          <span className="text-xs text-muted-foreground">{hCopy.timeline.noRelatedWiki}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+              {gaps.map((gap) => (
+                <PrefRow
+                  key={gap.gapId}
+                  warn
+                  label={`${hCopy.timeline.gapTitle} · ${gap.reason}`}
+                  hint={`${formatDateTime(new Date(gap.startMs).toISOString())} — ${formatDateTime(new Date(gap.endMs).toISOString())} · 来源 ${gap.source}`}
+                >
+                  <span className="font-mono text-xs text-warning tabular-nums">{gap.durationSecs}s</span>
+                </PrefRow>
+              ))}
+            </>
+          )}
+        </ListGroup>
+
+        {/* P15d Read-Only Service Details (NO start/stop controls!) */}
+        <ListGroup
+          id="health-detail-services"
+          title={sCopy.detailTitle}
+          count={filteredServices.length}
+          action={
+            <div className="flex items-center gap-1.5">
+              <ToggleGroup
+                variant="outline"
+                size="sm"
+                spacing={0}
+                value={[serviceFilter]}
+                onValueChange={(next) => {
+                  if (next[0]) setServiceFilter(next[0] as "all" | "watched" | "abnormal")
+                }}
+              >
+                <ToggleGroupItem value="all" className="px-2 text-xs">{sCopy.filterAll}</ToggleGroupItem>
+                <ToggleGroupItem value="watched" className="px-2 text-xs">{sCopy.filterWatched}</ToggleGroupItem>
+                <ToggleGroupItem value="abnormal" className="px-2 text-xs">{sCopy.filterAbnormal}</ToggleGroupItem>
+              </ToggleGroup>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={!verified || busy === "services"}
+                onClick={() => void refreshServicesSsh()}
+                data-testid="health-refresh-services-btn"
+              >
+                {busy === "services" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+                {sCopy.refreshMeta}
+              </Button>
+            </div>
+          }
+        >
+          <PrefRow
+            label={sCopy.dockerEventsTitle}
+            labelFor="health-docker-events-switch"
+            hint={sCopy.dockerEventsHint}
+          >
+            <Switch
+              id="health-docker-events-switch"
+              checked={Boolean(monitor?.dockerEventsEnabled)}
+              disabled={busy === "docker-events"}
+              onCheckedChange={(enabled) =>
+                void useMonitorStore
+                  .getState()
+                  .updateDockerEventsConfig({
+                    assetId: asset.id,
+                    enabled,
+                    source: enabled ? "journald" : undefined,
+                  })
+                  .catch(toastError)
+              }
+              data-testid="health-docker-events-switch"
+            />
+          </PrefRow>
+
+          {filteredServices.length === 0 ? (
+            <PrefRow label="当前筛选条件下暂无服务记录" />
+          ) : (
+            filteredServices.map((svc) => {
+              const abnormal =
+                ["failed", "exited", "restarting", "dead"].includes(svc.state) ||
+                svc.healthStatus === "unhealthy"
+              return (
+                <PrefRow
+                  key={`${svc.kind}:${svc.name}:${svc.instanceId ?? ""}`}
+                  warn={abnormal}
+                  label={
+                    <span className="inline-flex flex-wrap items-center gap-1.5" data-testid={`health-service-row-${svc.name}`}>
+                      <StatusDot tone={abnormal ? "err" : svc.state === "running" || svc.state === "active" ? "ok" : "off"} />
+                      <span>{svc.name}</span>
+                      <Badge variant="secondary">{svc.kind}</Badge>
+                      {svc.critical && <Badge variant="warning">{sCopy.criticalBadge}</Badge>}
+                      {svc.healthStatus && svc.healthStatus !== "none" && (
+                        <Badge variant={svc.healthStatus === "healthy" ? "success" : "warning"}>
+                          {svc.healthStatus}
+                        </Badge>
+                      )}
+                    </span>
+                  }
+                  hint={
+                    <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                      <span>
+                        状态：{svc.state}
+                        {svc.subState ? ` (${svc.subState})` : ""}
+                      </span>
+                      {svc.restartCount != null && <span>· 重启 {svc.restartCount} 次</span>}
+                      {svc.exitReason && <span>· 退出原因：{svc.exitReason}</span>}
+                      {svc.metricsAvailability === "available" && svc.memUsedBytes != null ? (
+                        <span>
+                          · CPU {svc.cpuPct != null ? `${svc.cpuPct.toFixed(1)}%` : "—"} · 内存{" "}
+                          {formatBytes(svc.memUsedBytes)}
+                        </span>
+                      ) : svc.metricsAvailability !== "available" ? (
+                        <span className="text-warning">· {sCopy.unavailableMetric(svc.unavailableReason)}</span>
+                      ) : null}
+                      <span>· 来源 {svc.source}</span>
+                    </span>
+                  }
+                >
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      variant={svc.watched ? "secondary" : "ghost"}
+                      size="sm"
+                      onClick={() => void toggleWatch(svc)}
+                      data-testid={`health-watch-toggle-${svc.name}`}
+                    >
+                      {svc.watched ? <EyeOffIcon data-icon="inline-start" /> : <EyeIcon data-icon="inline-start" />}
+                      {svc.watched ? sCopy.unwatch : sCopy.watch}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={!verified}
+                      onClick={() => void openLogs(svc)}
+                      data-testid={`health-service-logs-btn-${svc.name}`}
+                    >
+                      <FileTextIcon data-icon="inline-start" />
+                      {sCopy.logsBtn}
+                    </Button>
+                  </div>
+                </PrefRow>
+              )
+            })
+          )}
+          <ListNote icon={<InfoIcon aria-hidden />}>{sCopy.readonlyNote}</ListNote>
+        </ListGroup>
+      </div>
+
+      {/* Bounded Redacted Service Logs Dialog (P15d) */}
+      <Dialog open={Boolean(logsDialog)} onOpenChange={(o) => !o && setLogsDialog(null)}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{logsDialog ? sCopy.logsTitle(logsDialog.svc.name) : ""}</DialogTitle>
+            <DialogDescription>
+              {logsDialog?.data && (
+                <span className="flex flex-wrap items-center gap-2 text-xs">
+                  <span>来源：{logsDialog.data.source}</span>
+                  {logsDialog.data.redactedCount > 0 && (
+                    <Badge variant="warning">{sCopy.logsRedacted(logsDialog.data.redactedCount)}</Badge>
+                  )}
+                  {logsDialog.data.truncated && <Badge variant="secondary">{sCopy.logsTruncated}</Badge>}
+                </span>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          {logsDialog?.loading ? (
+            <div className="flex items-center justify-center py-8 text-xs text-muted-foreground">
+              <Spinner className="mr-2" aria-hidden />
+              正在按需读取并脱敏日志…
+            </div>
+          ) : logsDialog?.data?.error ? (
+            <div className="rounded-control border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+              读取失败：{logsDialog.data.error}
+            </div>
+          ) : (
+            <ScrollArea className="max-h-80 rounded-control border border-line bg-card-2 p-3">
+              <pre
+                className="font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg-2 select-text"
+                data-testid="health-service-logs-output"
+              >
+                {logsDialog?.data?.lines.length ? logsDialog.data.lines.join("\n") : sCopy.logsEmpty}
+              </pre>
+            </ScrollArea>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <CloudLinkDialog
+        open={cloudDialogOpen}
+        onOpenChange={setCloudDialogOpen}
+        server={asset}
+        cliAssets={cliAssets}
+      />
+    </ScrollArea>
+  )
+}

@@ -122,6 +122,11 @@ export type ActivityMessageId =
   | "monitor-verified"
   | "monitor-synced"
   | "monitor-policy-updated"
+  | "monitor-endpoint-saved"
+  | "monitor-endpoint-deleted"
+  | "monitor-cloud-linked"
+  | "monitor-cloud-unlinked"
+  | "monitor-hub-sync-updated"
 
 export interface ActivityItem {
   id: string

@@ -7,6 +7,7 @@ import {
   FolderGit2Icon,
   FolderMinusIcon,
   FolderSyncIcon,
+  HeartPulseIcon,
   NetworkIcon,
   PackageIcon,
   PlugIcon,
@@ -40,6 +41,7 @@ import { ProviderMark } from "./ProviderMark"
 
 const VIEW_ICON: Record<ViewId, LucideIcon> = {
   servers: ServerIcon,
+  health: HeartPulseIcon,
   agents: BotIcon,
   memory: NetworkIcon,
   activity: ActivityIcon,

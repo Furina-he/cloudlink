@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button"
 import { ActivityView } from "@/features/activity/ActivityView"
 import { AgentsView } from "@/features/agents/AgentsView"
 import { GuardDialogs } from "@/features/agents/GuardDialogs"
+import { HealthView } from "@/features/health/HealthView"
 import { MemoryView } from "@/features/memory/MemoryView"
 import { serverActions } from "@/features/servers/actions"
 import { HostKeyDialog } from "@/features/servers/HostKeyDialog"
@@ -31,6 +32,7 @@ import { togglePreview, useUIStore } from "@/stores/ui"
 
 const VIEW_COMPONENT: Record<ViewId, ComponentType<{ focusTitle: boolean }>> = {
   servers: ServersView,
+  health: HealthView,
   agents: AgentsView,
   memory: MemoryView,
   activity: ActivityView,
@@ -142,6 +144,7 @@ function useGlobalHotkeys() {
     () => {
       if (isModalOpen()) return
       if (ui().view === "servers") ui().closeInspector()
+      else if (ui().view === "health" && ui().selectedHealthAssetId) ui().closeHealthServer()
       else if (ui().view === "memory" && ui().memoryNode) ui().backToMemoryGraph()
       else if (ui().view === "activity" && ui().selectedTaskId) ui().closeTask()
     },
