@@ -331,6 +331,14 @@ fn p15a_default_off_install_lifecycle_rollback_snapshot_and_concurrency() {
     assert_eq!(kept.status.state, ProbeLifecycleState::Disabled);
     assert!(kept.status.history_preserved);
 
+    {
+        let mut st = transport.state.lock().unwrap();
+        st.env_stdout = st.env_stdout.replace("SYS_INFO=0 0 0", "SYS_INFO=0 0 1");
+    }
+    let verified = f.backend.verify_server_monitor(&asset_id).unwrap();
+    assert!(verified.status.history_preserved);
+    assert_eq!(verified.status.service_scope, ProbeServiceScope::System);
+    assert!(verified.status.installed_version.is_none());
     let purged = f.backend.purge_server_monitor_history(&asset_id).unwrap();
     assert_eq!(purged.status.state, ProbeLifecycleState::Disabled);
     assert!(!purged.status.history_preserved);

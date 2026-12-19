@@ -298,9 +298,11 @@ impl Db {
         Ok(out)
     }
 
-    /// 清除某台服务器的全部本地历史缓存与游标（用于显式清空历史或重对齐全量重建）。
-    pub fn clear_monitor_cache(&self, asset_id: &str) -> Result<()> {
+    /// 将已清理的远端状态和本地历史、告警、游标一起提交，失败时保留上次可重试的状态。
+    pub fn save_monitor_purge(&self, status: &mut ServerMonitorStatus) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        self.save_monitor_readback(status)?;
+        let asset_id = &status.asset_id;
         for sql in [
             "DELETE FROM monitor_sync_cursors WHERE asset_id = ?1",
             "DELETE FROM monitor_host_raw WHERE asset_id = ?1",
@@ -310,6 +312,7 @@ impl Db {
             "DELETE FROM monitor_service_states WHERE asset_id = ?1",
             "DELETE FROM monitor_service_lifecycle WHERE asset_id = ?1",
             "DELETE FROM monitor_events WHERE asset_id = ?1",
+            "DELETE FROM monitor_alerts WHERE asset_id = ?1",
             "DELETE FROM monitor_gaps WHERE asset_id = ?1",
             "DELETE FROM monitor_sync_state WHERE asset_id = ?1",
         ] {
@@ -373,6 +376,7 @@ impl Db {
                 }
                 SyncStreamKind::Events => {
                     tx.execute("DELETE FROM monitor_service_lifecycle WHERE asset_id = ?1", [asset_id])?;
+                    tx.execute("DELETE FROM monitor_alerts WHERE asset_id = ?1", [asset_id])?;
                     tx.execute("DELETE FROM monitor_events WHERE asset_id = ?1", params![asset_id])?;
                 }
                 SyncStreamKind::Gaps => {
@@ -431,6 +435,7 @@ impl Db {
         }
         if let Some(ev_start) = coverage.events_start_ms {
             tx.execute("DELETE FROM monitor_service_lifecycle WHERE asset_id=?1 AND observed_at_ms < ?2", params![asset_id,ev_start])?;
+            tx.execute("DELETE FROM monitor_alerts WHERE asset_id=?1 AND observed_at_ms < ?2", params![asset_id,ev_start])?;
             removed += tx.execute(
                 "DELETE FROM monitor_events WHERE asset_id = ?1 AND observed_at_ms < ?2",
                 params![asset_id, ev_start],

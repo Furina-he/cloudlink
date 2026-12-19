@@ -199,7 +199,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
     setConfirmPurge(false)
     try {
       const res = await useMonitorStore.getState().purgeHistory(asset.id)
-      if (!res.status.historyPreserved) {
+      if (res.status.state === "disabled" && !res.status.historyPreserved) {
         toast.add({ title: m.toast.purged(asset.name), type: "success" })
       }
     } catch (e) {

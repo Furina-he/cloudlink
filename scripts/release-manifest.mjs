@@ -2,7 +2,7 @@
 //
 // 正式发布：
 //   node scripts/release-manifest.mjs --notes-file notes.txt
-// 会核对三处版本号一致、tauri.conf.json 里已写入公钥、安装包和 .sig 都在，并像已安装的 CloudLink 一样
+// 会核对桌面、Hub 和探针的版本号一致、tauri.conf.json 里已写入公钥、安装包和 .sig 都在，并像已安装的 CloudLink 一样
 // 用公钥校验签名、确认签名绑定了这个版本号，然后把 latest.json 写到安装包旁边。
 //
 // 本地更新实测（EXECUTION-PLAN P6 第 8 项），安装包地址指向本地 HTTP 服务：
@@ -24,10 +24,12 @@ function fail(message) {
 
 const readJson = (path) => JSON.parse(readFileSync(join(ROOT, path), "utf8"))
 
-/** 三处版本号必须一致（EXECUTION-PLAN P6 第 6 项），否则已安装的版本比较出来的结果是错的 */
+/** 安装包、Hub 与探针共用同一个发布标签。 */
 function releaseVersion(conf) {
-  const cargo = /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(ROOT, "src-tauri/Cargo.toml"), "utf8"))?.[1]
-  const versions = { "tauri.conf.json": conf.version, "src-tauri/Cargo.toml": cargo, "package.json": readJson("package.json").version }
+  const versions = { "tauri.conf.json": conf.version, "package.json": readJson("package.json").version }
+  for (const path of ["src-tauri/Cargo.toml", "src-tauri/crates/cloudlink-hub/Cargo.toml", "src-tauri/crates/cloudlink-probe/Cargo.toml"]) {
+    versions[path] = /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(ROOT, path), "utf8"))?.[1]
+  }
   if (new Set(Object.values(versions)).size !== 1) fail(`版本号不一致：${JSON.stringify(versions)}`)
   return conf.version
 }

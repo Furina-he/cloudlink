@@ -1320,9 +1320,19 @@ pub fn verify_remote_probe(
         let now = crate::time::now_rfc3339();
         status.enabled = false;
         status.state = ProbeLifecycleState::Disabled;
-        status.service_scope = ProbeServiceScope::None;
+        // Remember the verified scope for a later explicit purge after removal.
+        status.service_scope = match current.service_scope {
+            ProbeServiceScope::System if env.system_history_exists => ProbeServiceScope::System,
+            ProbeServiceScope::User if env.user_history_exists => ProbeServiceScope::User,
+            _ => ProbeServiceScope::None,
+        };
+        status.history_preserved = status.service_scope != ProbeServiceScope::None;
         status.persistence = ProbePersistenceStatus::Unknown;
-        status.history_preserved = env.system_history_exists || env.user_history_exists;
+        status.installed_version = None;
+        status.running_user = None;
+        status.capabilities = None;
+        status.docker_events_enabled = false;
+        status.docker_events_source = None;
         status.last_verified_at = Some(now.clone());
         status.updated_at = now;
         status.last_error = None;
@@ -1361,6 +1371,10 @@ pub fn verify_remote_probe(
     status.service_scope = scope;
     status.persistence = persistence_for(scope, &env);
     status.arch = Some(env.arch);
+    if !active {
+        status.docker_events_enabled = false;
+        status.docker_events_source = None;
+    }
     status.last_verified_at = Some(now.clone());
     status.updated_at = now;
 

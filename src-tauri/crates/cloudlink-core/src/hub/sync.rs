@@ -595,11 +595,14 @@ pub fn apply_revocation_on_hub(
     delivery_id: &str,
     now_iso: &str,
 ) -> Result<u64> {
+    // Only record a successful delivery once revocation and all affected monitor projections commit.
+    let tx = db.memory_transaction()?;
     let current = db.get_hub_auth_revision()?;
     if !db.claim_hub_delivery(delivery_id, now_iso)? {
         return Ok(current);
     }
     if payload.auth_revision < current {
+        tx.commit()?;
         return Ok(current);
     }
     let next = db.advance_hub_auth_revision(payload.auth_revision)?;
@@ -665,6 +668,7 @@ pub fn apply_revocation_on_hub(
     for link in db.list_monitor_cloud_links()? {
         if !still_allowed.contains(&link.asset_id) || !still_allowed.contains(&link.cli_asset_id) { db.delete_monitor_cloud_link(&link.asset_id)?; }
     }
+    tx.commit()?;
     Ok(next)
 }
 

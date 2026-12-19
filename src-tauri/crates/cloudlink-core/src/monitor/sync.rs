@@ -148,6 +148,7 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
     let mut status = current.clone();
     let mut latest_coverage: Option<MonitorCoverageInfo> = current.coverage.clone();
     let mut latest_source_db_id = expected_db_id;
+    let mut preview_rotated_db = false;
     let mut latest_host_identity = pinned_identity.clone();
     let mut latest_rollup_revision = expected_rollup_revision.unwrap_or(0);
     let mut realigned = false;
@@ -206,7 +207,12 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
                         effective_reason = Some("source-db-rotated".to_string());
                     }
                     if snapshot_only {
-                        latest_coverage = Some(coverage);
+                        // Keep the cached history's identity and coverage together until a stream realigns it.
+                        preview_rotated_db = latest_source_db_id.as_ref().is_some_and(|id| *id != source_db_id);
+                        if !preview_rotated_db {
+                            latest_source_db_id = Some(source_db_id);
+                            latest_coverage = Some(coverage);
+                        }
                         return Ok(());
                     }
 
@@ -262,12 +268,7 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
                     }
                     {
                         let db = acquire_db()?;
-                        let rotated = snapshot_only
-                            && latest_source_db_id
-                                .as_ref()
-                                .zip(report.source_db_id.as_ref())
-                                .is_some_and(|(a, b)| a != b);
-                        if !rotated {
+                        if !preview_rotated_db {
                             db.apply_monitor_sync_snapshot(
                                 &asset_id,
                                 &report,
@@ -291,13 +292,11 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
                         status.docker_events_source = status.docker_events_enabled.then(|| "journald".into());
                         status.capabilities = Some(report.capabilities);
                         status.storage_bytes = Some(report.db_bytes);
-                        if let Some(db_id) = report.source_db_id.or_else(|| latest_source_db_id.clone()) {
-                            status.source_db_id = Some(db_id);
-                        }
+                        status.source_db_id.clone_from(&latest_source_db_id);
                         if let Some(id) = report.host_identity.or_else(|| latest_host_identity.clone()) {
                             status.host_fingerprint = Some(id);
                         }
-                        if let Some(cov) = report.coverage.or_else(|| latest_coverage.clone()) {
+                        if !preview_rotated_db && let Some(cov) = report.coverage.or_else(|| latest_coverage.clone()) {
                             status.retention_days = cov.retention_days;
                             status.budget_bytes = cov.budget_bytes;
                             status.storage_bytes = Some(cov.storage_bytes);
@@ -361,7 +360,9 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
     }
 
     let synced_at = crate::time::now_rfc3339();
-    status.last_synced_at = Some(synced_at.clone());
+    if !snapshot_only {
+        status.last_synced_at = Some(synced_at.clone());
+    }
     status.updated_at = synced_at.clone();
     if let Some(ref cov) = latest_coverage {
         status.coverage = Some(cov.clone());

@@ -185,6 +185,11 @@ describe("useMonitorStore (P15a / P15b)", () => {
     await useMonitorStore.getState().updatePolicy({ assetId: "ast_hk_edge", retentionDays: 60 })
     expect(useMonitorStore.getState().byAssetId.ast_hk_edge?.retentionDays).toBe(60)
 
+    const failed = makeStatus({ state: "unverified", historyPreserved: true })
+    ipcMock.purgeServerMonitorHistory.mockResolvedValueOnce({ status: failed, steps: [] })
+    await useMonitorStore.getState().purgeHistory("ast_hk_edge")
+    expect(useMonitorStore.getState().historyByAssetId.ast_hk_edge).toEqual(hist)
+
     const purged = makeStatus({ state: "disabled", enabled: false, historyPreserved: false })
     ipcMock.purgeServerMonitorHistory.mockResolvedValue({ status: purged, steps: [] })
     await useMonitorStore.getState().purgeHistory("ast_hk_edge")

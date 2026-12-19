@@ -153,12 +153,13 @@ impl Db {
         asset_id: &str,
         dedup_key: &str,
         since_ms: i64,
+        through_ms: i64,
     ) -> Result<Option<MonitorAlert>> {
         let raw: Option<String> = self
             .conn
             .query_row(
-                "SELECT json FROM monitor_alerts WHERE asset_id = ?1 AND dedup_key = ?2 AND observed_at_ms >= ?3 ORDER BY observed_at_ms DESC LIMIT 1",
-                params![asset_id, dedup_key, since_ms],
+                "SELECT json FROM monitor_alerts WHERE asset_id = ?1 AND dedup_key = ?2 AND observed_at_ms BETWEEN ?3 AND ?4 ORDER BY observed_at_ms DESC LIMIT 1",
+                params![asset_id, dedup_key, since_ms, through_ms],
                 |r| r.get(0),
             )
             .optional()?;
@@ -183,25 +184,21 @@ impl Db {
 
     pub fn list_monitor_alerts(&self, asset_id: Option<&str>, limit: usize) -> Result<Vec<MonitorAlert>> {
         let limit = limit.clamp(1, 500) as i64;
-        let mut out = Vec::new();
-        if let Some(aid) = asset_id {
-            let mut stmt = self.conn.prepare(
-                "SELECT json FROM monitor_alerts WHERE asset_id = ?1 ORDER BY observed_at_ms DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![aid, limit], |r| r.get::<_, String>(0))?;
-            for r in rows {
-                out.push(from_json(&r?)?);
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT json FROM monitor_alerts ORDER BY observed_at_ms DESC LIMIT ?1")?;
-            let rows = stmt.query_map(params![limit], |r| r.get::<_, String>(0))?;
-            for r in rows {
-                out.push(from_json(&r?)?);
-            }
-        }
-        Ok(out)
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM monitor_alerts WHERE (?1 IS NULL OR asset_id=?1)
+             ORDER BY acknowledged, observed_at_ms DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![asset_id, limit], |r| r.get::<_, String>(0))?;
+        rows.map(|row| from_json(&row?)).collect()
+    }
+
+    pub fn mark_monitor_notified(&self, alert_id: &str) -> Result<Option<MonitorAlert>> {
+        let updated: Option<String> = self.conn.query_row(
+            "UPDATE monitor_alerts SET json=json_set(json, '$.notifiedOs', json('true')) WHERE id=?1 RETURNING json",
+            [alert_id],
+            |r| r.get(0),
+        ).optional()?;
+        updated.map(|raw| from_json(&raw)).transpose()
     }
 
     pub fn acknowledge_monitor_alert(&self, alert_id: &str) -> Result<Option<MonitorAlert>> {
@@ -221,16 +218,11 @@ impl Db {
     }
 
     pub fn acknowledge_all_monitor_alerts(&self, asset_id: Option<&str>) -> Result<usize> {
-        let alerts = self.list_monitor_alerts(asset_id, 500)?;
-        let mut updated = 0usize;
-        for mut alert in alerts {
-            if !alert.acknowledged {
-                alert.acknowledged = true;
-                self.upsert_monitor_alert(&alert)?;
-                updated += 1;
-            }
-        }
-        Ok(updated)
+        Ok(self.conn.execute(
+            "UPDATE monitor_alerts SET acknowledged=1, json=json_set(json, '$.acknowledged', json('true'))
+             WHERE acknowledged=0 AND (?1 IS NULL OR asset_id=?1)",
+            [asset_id],
+        )?)
     }
 
     // ---- P15d Watched Services & Container Lifecycle Events ----

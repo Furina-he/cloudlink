@@ -111,12 +111,13 @@ pub fn evaluate_monitor_alerts(
     live_cutoff_ms: i64,
     now_rfc3339: &str,
 ) -> Result<AlertEvaluationOutcome> {
-    let prefs = db.get_monitor_alert_prefs()?;
     let mut outcome = AlertEvaluationOutcome::default();
     if events.is_empty() {
         return Ok(outcome);
     }
 
+    let tx = db.memory_transaction()?;
+    let prefs = db.get_monitor_alert_prefs()?;
     let mut unseen: Vec<&MonitorEvent> = Vec::new();
     for ev in events {
         if !is_alertable_event(ev, &prefs) {
@@ -195,7 +196,7 @@ pub fn evaluate_monitor_alerts(
                     asset_id: asset_id.to_string(),
                     asset_name: asset_name.to_string(),
                     event_id: ev.event_id.clone(),
-                    dedup_key: dedup_key_for(ev),
+                    dedup_key: format!("backfill-marker:{}", ev.event_id),
                     kind: ev.kind,
                     severity: ev.severity,
                     subject_type: ev.subject_type.clone(),
@@ -230,11 +231,9 @@ pub fn evaluate_monitor_alerts(
     for ev in live_batch {
         let dedup_key = dedup_key_for(ev);
         let since_ms = ev.observed_at_ms.saturating_sub(cooldown_ms);
-        if let Some(mut existing) = db.find_recent_alert_by_dedup_key(asset_id, &dedup_key, since_ms)? {
+        if let Some(mut existing) = db.find_recent_alert_by_dedup_key(asset_id, &dedup_key, since_ms, ev.observed_at_ms)? {
+            // Keep the original event ID, time and summary paired with the toast. Count within that fixed window.
             existing.count = existing.count.saturating_add(1);
-            existing.observed_at = ev.observed_at.clone();
-            existing.observed_at_ms = ev.observed_at_ms;
-            existing.summary = ev.summary.clone();
             db.upsert_monitor_alert(&existing)?;
             // 仍登记当前 event_id 的去重记录（静默，不再次推送桌面通知）
             if ev.event_id != existing.event_id {
@@ -300,6 +299,7 @@ pub fn evaluate_monitor_alerts(
         outcome.created_or_updated.push(alert);
     }
 
+    tx.commit()?;
     Ok(outcome)
 }
 
@@ -374,6 +374,16 @@ mod tests {
         assert!(res2.notifications[1].is_recovery);
         assert_eq!(res2.notifications[0].event_id, "live-1");
         assert_eq!(res2.notifications[1].event_id, "live-3");
+        let grouped = &res2.created_or_updated[0];
+        assert_eq!(grouped.observed_at_ms, live[0].observed_at_ms);
+        assert_eq!(grouped.count, 2);
+        let unread = db.list_monitor_alerts(None, 3).unwrap();
+        assert!(unread.iter().all(|alert| !alert.acknowledged));
+        db.acknowledge_monitor_alert(&grouped.id).unwrap();
+        let notified = db.mark_monitor_notified(&grouped.id).unwrap().unwrap();
+        assert!(notified.acknowledged && notified.notified_os);
+        assert_eq!(db.acknowledge_all_monitor_alerts(None).unwrap(), 2);
+        assert!(db.list_monitor_alerts(None, 5).unwrap().iter().all(|a| a.acknowledged));
     }
 
     #[test]

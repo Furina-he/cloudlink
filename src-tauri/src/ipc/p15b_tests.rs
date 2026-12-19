@@ -966,6 +966,33 @@ fn p15b_same_timestamp_multi_records_disconnect_resume_and_realignment() {
             gaps: vec![],
         },
     );
+    let preview = f
+        .backend
+        .sync_server_monitor(SyncMonitorRequest {
+            asset_id: asset_id.clone(),
+            mode: MonitorSyncMode::SnapshotOnly,
+            window_hours: None,
+            chunk_size: None,
+        })
+        .unwrap();
+    assert!(!preview.realigned);
+    assert_eq!(preview.status.source_db_id.as_deref(), Some("pdb-rev-1"));
+    assert_eq!(preview.status.last_synced_at, rev_res.status.last_synced_at);
+    assert_eq!(preview.status.last_sample.unwrap().sample_id, "newdb:1");
+    let still_cached = f
+        .backend
+        .query_server_monitor_history(MonitorHistoryQuery {
+            asset_id: asset_id.clone(),
+            from_ms: same_ts - 300_000,
+            to_ms: same_ts + 60_000,
+            include_containers: false,
+            include_services: false,
+            include_events: true,
+        })
+        .unwrap();
+    assert_eq!(still_cached.host_series, hist_v2.host_series);
+    assert_eq!(still_cached.events, hist_v2.events);
+
     let rot_res = f
         .backend
         .sync_server_monitor(SyncMonitorRequest {

@@ -568,10 +568,14 @@ impl Backend {
         let transport = self.monitor_transport()?;
         let mut result = uninstall_remote_probe(transport.as_ref(), &target, &current, req.purge_history);
 
-        self.database()?.save_monitor_readback(&mut result.status)?;
         let ok = result.status.state == ProbeLifecycleState::Disabled;
         if req.purge_history && ok {
-            let _ = self.database()?.clear_monitor_cache(&server.id);
+            self.database()?.save_monitor_purge(&mut result.status)?;
+        } else {
+            self.database()?.save_monitor_readback(&mut result.status)?;
+        }
+        if ok && result.status.hub_sync_enabled {
+            self.request_hub_sync();
         }
         self.emit_monitor_changed(&result.status);
         let msg = if req.purge_history {
@@ -808,9 +812,10 @@ impl Backend {
             }
             let db = self.database()?;
             for alert in &mut updated_alerts {
-                if notified_ids.contains(&alert.id) {
-                    alert.notified_os = true;
-                    let _ = db.upsert_monitor_alert(alert);
+                if notified_ids.contains(&alert.id)
+                    && let Some(updated) = db.mark_monitor_notified(&alert.id)?
+                {
+                    *alert = updated;
                 }
             }
             let mut prefs = db.get_monitor_alert_prefs()?;

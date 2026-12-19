@@ -933,6 +933,9 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     const preserved = !r.purgeHistory && Boolean(prev.installedVersion || prev.historyPreserved || prev.storageBytes)
     if (r.purgeHistory) {
       db.monitorHistoryCache.delete(server.id)
+      for (let i = mockAlerts.length - 1; i >= 0; i -= 1) {
+        if (mockAlerts[i].assetId === server.id) mockAlerts.splice(i, 1)
+      }
     }
     const next: ServerMonitorStatus = {
       ...prev,

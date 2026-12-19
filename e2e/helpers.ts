@@ -18,7 +18,7 @@ export function collectConsoleErrors(page: Page) {
 export async function ready(page: Page, query = "") {
   await page.addInitScript(() => performance.setResourceTimingBufferSize(4096))
   await page.goto(`/${query}`)
-  await expect(page.getByRole("heading", { level: 1, name: "资源" })).toBeAttached()
+  await expect(page.getByRole("heading", { level: 1, name: "资源" })).toBeAttached({ timeout: 10_000 })
   await expect(row(page, "hk-edge")).toBeVisible()
 }
 

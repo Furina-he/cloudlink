@@ -109,6 +109,21 @@ const DEFAULT_ALERT_PREFS: MonitorAlertPrefs = {
 
 export const useMonitorStore = create<MonitorState>()((set, get) => {
   const historyRequests = new Map<string, MonitorHistoryQuery>()
+  const applyRemoval = (res: MonitorActionResult, purge: boolean) => {
+    const { assetId, state } = res.status
+    set((s) => {
+      const byAssetId = { ...s.byAssetId, [assetId]: res.status }
+      if (!purge || state !== "disabled" || res.status.historyPreserved) return { byAssetId }
+      historyRequests.delete(assetId)
+      const historyByAssetId = { ...s.historyByAssetId }
+      const servicesByAssetId = { ...s.servicesByAssetId }
+      delete historyByAssetId[assetId]
+      delete servicesByAssetId[assetId]
+      return { byAssetId, historyByAssetId, servicesByAssetId, alerts: s.alerts.filter((a) => a.assetId !== assetId) }
+    })
+    return res
+  }
+
   const runBusy = async <T,>(assetId: string, action: MonitorBusyAction, work: () => Promise<T>): Promise<T> => {
     set((s) => ({ busyByAssetId: { ...s.busyByAssetId, [assetId]: action } }))
     try {
@@ -235,36 +250,12 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
       }),
 
     uninstall: (req) =>
-      runBusy(req.assetId, "uninstall", async () => {
-        const res = await ipc.uninstallServerMonitor(req)
-        set((s) => {
-          const nextHistory = { ...s.historyByAssetId }
-          if (req.purgeHistory) {
-            historyRequests.delete(req.assetId)
-            delete nextHistory[req.assetId]
-          }
-          return {
-            byAssetId: { ...s.byAssetId, [req.assetId]: res.status },
-            historyByAssetId: nextHistory,
-          }
-        })
-        return res
-      }),
+      runBusy(req.assetId, "uninstall", async () =>
+        applyRemoval(await ipc.uninstallServerMonitor(req), req.purgeHistory),
+      ),
 
     purgeHistory: (assetId) =>
-      runBusy(assetId, "purge", async () => {
-        const res = await ipc.purgeServerMonitorHistory(assetId)
-        set((s) => {
-          const nextHistory = { ...s.historyByAssetId }
-          historyRequests.delete(assetId)
-          delete nextHistory[assetId]
-          return {
-            byAssetId: { ...s.byAssetId, [assetId]: res.status },
-            historyByAssetId: nextHistory,
-          }
-        })
-        return res
-      }),
+      runBusy(assetId, "purge", async () => applyRemoval(await ipc.purgeServerMonitorHistory(assetId), true)),
 
     readSshSnapshot: (assetId) =>
       runBusy(assetId, "snapshot", async () => {
@@ -442,7 +433,9 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         for (const a of incoming) {
           map.set(a.id, a)
         }
-        const merged = Array.from(map.values()).sort((a, b) => b.observedAtMs - a.observedAtMs)
+        const merged = Array.from(map.values()).sort((a, b) =>
+          Number(a.acknowledged) - Number(b.acknowledged) || b.observedAtMs - a.observedAtMs,
+        )
         return { alerts: merged.slice(0, 100) }
       })
     },
