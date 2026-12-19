@@ -181,6 +181,7 @@ impl SystemdTracker {
                 p.active_state != curr_tracked.active_state
                     || p.sub_state != curr_tracked.sub_state
                     || p.result != curr_tracked.result
+                    || p.exec_main_status != curr_tracked.exec_main_status
                     || p.n_restarts != curr_tracked.n_restarts
                     || p.load_state != curr_tracked.load_state
             }

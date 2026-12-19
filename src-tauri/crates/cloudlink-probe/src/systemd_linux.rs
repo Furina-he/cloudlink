@@ -9,8 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::{Connection, MatchRule, MessageStream, OwnedMatchRule};
+use zbus::{Connection, MatchRule, MessageStream, OwnedMatchRule, OwnedObjectPath, OwnedVariant};
 
 use super::{RawUnitSnapshot, SystemdTracker, SystemdWatchBatch};
 
@@ -72,7 +71,7 @@ async fn fetch_service_details(
     else {
         return (None, None, None);
     };
-    let Ok(mut props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
+    let Ok(mut props) = reply.body().deserialize::<HashMap<String, OwnedVariant>>() else {
         return (None, None, None);
     };
     let result = props
@@ -99,7 +98,7 @@ async fn fetch_unit_snapshot_by_path(conn: &Connection, unit_path: &str) -> Opti
         )
         .await
         .ok()?;
-    let mut unit_props = reply.body().deserialize::<HashMap<String, OwnedValue>>().ok()?;
+    let mut unit_props = reply.body().deserialize::<HashMap<String, OwnedVariant>>().ok()?;
     let unit_name = unit_props.remove("Id").and_then(|v| String::try_from(v).ok())?;
     if !SystemdTracker::should_track_unit(&unit_name) {
         return None;
@@ -288,7 +287,7 @@ async fn run_watcher_loop(scope: BusScope, tx: mpsc::Sender<SystemdWatchBatch>, 
                         && path.starts_with("/org/freedesktop/systemd1/unit/")
                     {
                         if let Ok((iface, _changed, _invalidated)) =
-                            msg.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                            msg.body().deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
                             && (iface == "org.freedesktop.systemd1.Unit"
                                 || iface == "org.freedesktop.systemd1.Service")
                         {
