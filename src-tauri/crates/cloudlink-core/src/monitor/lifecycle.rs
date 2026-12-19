@@ -203,6 +203,9 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   SYSTEMD_SYSTEM=1
 fi
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_VAL}"
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 SYSTEMD_USER=0
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   SYSTEMD_USER=1
@@ -563,6 +566,8 @@ cat > "$UNIT.new" <<'CLOUDLINK_UNIT_EOF'
 [Unit]
 Description=CloudLink Low-Privilege Telemetry Probe
 After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -587,6 +592,7 @@ chmod 0644 "$UNIT.new"
 mv -f "$UNIT.new" "$UNIT"
 
 systemctl daemon-reload
+systemctl reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
 systemctl enable cloudlink-probe.service >/dev/null 2>&1
 systemctl restart cloudlink-probe.service
 
@@ -614,6 +620,7 @@ if [ "$HAS_PREV" = "1" ] && [ -f "$PREV_BIN" ]; then
   if [ -f "$PREV_MARKER" ]; then mv -f "$PREV_MARKER" "$MARKER"; fi
   if [ -f "$PREV_UNIT" ]; then mv -f "$PREV_UNIT" "$UNIT"; fi
   systemctl daemon-reload
+  systemctl reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
   systemctl restart cloudlink-probe.service || true
   RB_OK=0
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -651,6 +658,9 @@ STAGE_DIR='{staged_dir}'
 STAGE_BIN='{staged_bin}'
 trap 'rm -rf -- "$STAGE_DIR"' EXIT
 export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
+if [ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 BASE="${{HOME}}/.local/share/cloudlink-probe"
 BIN_DIR="$BASE/bin"
 BIN="$BIN_DIR/cloudlink-probe"
@@ -713,6 +723,8 @@ cat > "$UNIT.new" <<CLOUDLINK_UNIT_EOF
 [Unit]
 Description=CloudLink Low-Privilege Telemetry Probe (User Service)
 After=default.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -728,6 +740,7 @@ chmod 0644 "$UNIT.new"
 mv -f "$UNIT.new" "$UNIT"
 
 systemctl --user daemon-reload
+systemctl --user reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
 systemctl --user enable cloudlink-probe.service >/dev/null 2>&1
 systemctl --user restart cloudlink-probe.service
 
@@ -754,6 +767,7 @@ if [ "$HAS_PREV" = "1" ] && [ -f "$PREV_BIN" ]; then
   if [ -f "$PREV_MARKER" ]; then mv -f "$PREV_MARKER" "$MARKER"; fi
   if [ -f "$PREV_UNIT" ]; then mv -f "$PREV_UNIT" "$UNIT"; fi
   systemctl --user daemon-reload
+  systemctl --user reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
   systemctl --user restart cloudlink-probe.service || true
   RB_OK=0
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -844,6 +858,9 @@ CLOUDLINK_SYS_STOP
 "#),
         ProbeServiceScope::User => Ok(r#"set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 MARKER="${HOME}/.local/share/cloudlink-probe/.cloudlink.json"
 UNIT="${HOME}/.config/systemd/user/cloudlink-probe.service"
 if [ -L "$MARKER" ] || [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
@@ -923,6 +940,9 @@ CLOUDLINK_SYS_UNINSTALL
         ProbeServiceScope::User => Ok(format!(
             r#"set -eu
 export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
+if [ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 BASE="${{HOME}}/.local/share/cloudlink-probe"
 MARKER="$BASE/.cloudlink.json"
 UNIT="${{HOME}}/.config/systemd/user/cloudlink-probe.service"

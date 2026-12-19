@@ -351,13 +351,32 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     );
 
     // 11. User-level service lifecycle (non-sudo account `cluser`) with linger enabled
-    // Enable linger for cluser on the disposable runner so systemd --user manager is active & survives SSH exit
+    // Enable linger for cluser on the disposable runner and ensure user@<uid>.service is active
+    // so systemd --user manager is ready and survives SSH session exit.
+    let cluser_uid = String::from_utf8_lossy(
+        &Command::new("id")
+            .args(["-u", "cluser"])
+            .output()
+            .expect("id -u cluser")
+            .stdout,
+    )
+    .trim()
+    .to_string();
     let linger_ok = Command::new("sudo")
         .args(["loginctl", "enable-linger", "cluser"])
         .status()
         .is_ok_and(|s| s.success());
-    if linger_ok {
-        std::thread::sleep(Duration::from_secs(2));
+    if linger_ok && !cluser_uid.is_empty() {
+        let _ = Command::new("sudo")
+            .args(["systemctl", "start", &format!("user@{cluser_uid}.service")])
+            .status();
+        let runtime_sock = PathBuf::from(format!("/run/user/{cluser_uid}/systemd/private"));
+        for _ in 0..20 {
+            if runtime_sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
         let user_install = install_or_upgrade_probe(
             &transport,
             &nosudo_target,
