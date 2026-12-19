@@ -480,7 +480,7 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
             f.paths.data_dir.clone(),
         )),
         String::new(),
-        "0.9.0".into(),
+        "0.9.0",
     );
 
     // Bounded redacted logs: capped at <=200 lines & secrets scrubbed
@@ -491,7 +491,7 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
             kind: WatchedServiceKind::Systemd,
             name: "worker.service".into(),
             instance_id: None,
-            lines: Some(500),
+            tail_lines: Some(500),
         })
         .unwrap();
     assert!(logs.error.is_none());
@@ -573,7 +573,7 @@ fn p15e_endpoints_local_vs_external_cert_expiry_timeout_and_checker_offline() {
             f.paths.data_dir.clone(),
         )),
         String::new(),
-        "0.9.0".into(),
+        "0.9.0",
     );
 
     let ov1 = f.backend.run_monitor_endpoint_check(&ep.id).unwrap();
@@ -601,7 +601,7 @@ fn p15e_endpoints_local_vs_external_cert_expiry_timeout_and_checker_offline() {
             f.paths.data_dir.clone(),
         )),
         String::new(),
-        "0.9.0".into(),
+        "0.9.0",
     );
     let ov2 = f.backend.run_monitor_endpoint_check(&ep.id).unwrap();
     assert_eq!(ov2.latest_external[0].outcome, EndpointCheckOutcome::Timeout);
