@@ -61,6 +61,10 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
   const [prefsOpen, setPrefsOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
 
+  useEffect(() => {
+    void useMonitorStore.getState().loadCloudLinks().catch(() => undefined)
+  }, [cliAssets])
+
   // Restore scroll position when returning from server detail
   useEffect(() => {
     if (!selectedId && scrollRef.current && savedScroll > 0) {
@@ -281,7 +285,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
         {cliAssets.length > 0 && (
           <ListGroup id="health-cloud-platforms" title={hCopy.platformTitle} count={cliAssets.length}>
             {cliAssets.map((cli) => {
-              const instances = (cli.cli.scope ?? []).filter((i) => i.kind === "instance")
+              const instances = (cli.cli.scope ?? []).filter((i) => i.kind === "instance" && i.selected)
               const linkedCount = instances.filter((i) => linkedInstanceKeys.has(`${cli.id}:${i.id}`)).length
               const envReady = Object.values(cli.cli.envStates ?? {}).some((e) => e?.installed && e?.authenticated)
               return (

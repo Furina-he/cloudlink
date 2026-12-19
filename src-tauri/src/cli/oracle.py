@@ -44,14 +44,16 @@ def profiles():
             title = re.fullmatch(r"\s*\[([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})\]\s*(?:[#;].*)?", line.rstrip())
             if title:
                 section = title.group(1)
-                found.setdefault(section, "")
+                found.setdefault(section, {})
                 if len(found) > 100:
                     fail("cli-scope-failed")
                 continue
             tenancy = re.fullmatch(r"\s*tenancy\s*=\s*(ocid1\.tenancy\.[A-Za-z0-9_.-]+)\s*", line.rstrip())
             if section and tenancy:
-                # Only a public tenancy OCID is retained, never private-key or passphrase data.
-                found[section] = tenancy.group(1)
+                found[section]["tenancy"] = tenancy.group(1)
+            region = re.fullmatch(r"\s*region\s*=\s*([a-z][a-z0-9-]{1,63})\s*", line.rstrip())
+            if section and region:
+                found[section]["region"] = region.group(1)
     return found
 
 
@@ -107,7 +109,9 @@ def main():
         return call(["iam", "region", "list", "--query", "data[].name"], identity=True)
     if OPERATION != "scope":
         fail("cli-command-unsupported")
-    tenancy = configuration[ACCOUNT] or configuration.get("DEFAULT")
+    profile = {**configuration.get("DEFAULT", {}), **configuration[ACCOUNT]}
+    tenancy = profile.get("tenancy")
+    region = os.environ.get("OCI_CLI_REGION") or profile.get("region")
     if not tenancy or not tenancy.startswith("ocid1.tenancy.") or not OCID.fullmatch(tenancy):
         fail("cli-scope-failed")
     compartments = [tenancy] + call([
@@ -127,7 +131,7 @@ def main():
         seen_compartments.add(compartment)
         instances = call([
             "compute", "instance", "list", "--compartment-id", compartment, "--all",
-            "--query", 'data[].{id:id,name:"display-name",state:"lifecycle-state"}',
+            "--query", 'data[].{id:id,name:"display-name",state:"lifecycle-state",shape:shape,region:region}',
         ], allow_unavailable=True, empty_as_list=True)
         for instance in instances:
             if not isinstance(instance, dict):
@@ -149,7 +153,13 @@ def main():
             name = re.sub(r"[\x00-\x1f\x7f]", "", name)[:128]
             if not name or len(items) >= 500:
                 fail("cli-scope-failed")
-            items.append({"id": instance_id, "kind": "instance", "name": name, "address": address})
+            item = {"id": instance_id, "kind": "instance", "name": name, "address": address}
+            fields = {"region": instance.get("region") or region, "shape": instance.get("shape"),
+                      "lifecycleState": instance.get("state")}
+            for field, data in fields.items():
+                if isinstance(data, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", data):
+                    item[field] = data
+            items.append(item)
     return {"items": items}
 
 

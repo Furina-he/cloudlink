@@ -713,6 +713,37 @@ pub struct MonitorCloudLink {
     pub last_checked_at: Option<String>,
 }
 
+impl MonitorCloudLink {
+    pub fn from_catalog(
+        cli: &super::asset::CliAsset,
+        asset_id: &str,
+        instance_id: &str,
+        confirmed_at: String,
+    ) -> Option<Self> {
+        use super::asset::{CliProvider, CliScopeKind};
+        if cli.cli_provider != CliProvider::Oracle || !cli.effective_cloud_scope().includes(instance_id) {
+            return None;
+        }
+        let item = cli.cli.scope.iter().find(|item| {
+            item.selected && item.kind == CliScopeKind::Instance && item.id == instance_id
+        })?;
+        let data = item.oci.as_ref();
+        Some(Self {
+            asset_id: asset_id.into(),
+            cli_asset_id: cli.id.clone(),
+            provider: cli.cli_provider.as_str().into(),
+            account: cli.account.clone(),
+            instance_id: item.id.clone(),
+            instance_name: item.name.clone(),
+            region: data.and_then(|d| d.region.clone()),
+            shape: data.and_then(|d| d.shape.clone()),
+            lifecycle_state: data.and_then(|d| d.lifecycle_state.clone()),
+            confirmed_at,
+            last_checked_at: data.map(|d| d.observed_at.clone()),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "monitor.ts")]

@@ -16,6 +16,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
 import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
+import { formatDateTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useMonitorStore } from "@/stores/monitor"
 
@@ -26,7 +27,8 @@ interface CandidateInstance {
   instanceName: string
   region?: string
   shape?: string
-  lifecycleState: string
+  lifecycleState?: string
+  observedAt?: string
 }
 
 export function CloudLinkDialog({
@@ -46,15 +48,13 @@ export function CloudLinkDialog({
       if (cli.cliProvider !== "oracle") continue
       const items = cli.cli.scope ?? []
       for (const item of items) {
-        if (item.kind !== "instance") continue
+        if (item.kind !== "instance" || !item.selected) continue
         out.push({
           cliAssetId: cli.id,
           account: cli.account ?? cli.name,
           instanceId: item.id,
           instanceName: item.name,
-          region: item.address,
-          shape: undefined,
-          lifecycleState: "RUNNING",
+          ...item.oci,
         })
       }
     }
@@ -75,12 +75,9 @@ export function CloudLinkDialog({
         cliAssetId: selected.cliAssetId,
         instanceId: selected.instanceId,
         instanceName: selected.instanceName,
-        region: selected.region,
-        shape: selected.shape,
-        lifecycleState: selected.lifecycleState,
       })
       onOpenChange(false)
-      toast.add({ title: `已确认关联云实例 ${selected.instanceName}`, type: "success" })
+      toast.add({ title: cCopy.linked(selected.instanceName), type: "success" })
     } catch (e) {
       toastError(e)
     } finally {
@@ -101,35 +98,43 @@ export function CloudLinkDialog({
 
         {candidates.length === 0 ? (
           <div className="rounded-control border border-dashed border-line bg-card-2 px-3 py-5 text-center text-xs text-muted-foreground">
-            尚未在已接入的 Oracle Cloud 资源中发现可关联的计算实例。
+            {cCopy.noCandidates}
           </div>
         ) : (
-          <div className="divide-y divide-line-2 overflow-hidden rounded-list border border-line bg-card">
+          <div className="max-h-72 divide-y divide-line-2 overflow-y-auto rounded-list border border-line bg-card">
             {candidates.map((cand) => {
               const key = `${cand.cliAssetId}:${cand.instanceId}`
               const active = selected && `${selected.cliAssetId}:${selected.instanceId}` === key
               return (
                 <button
                   key={key}
+                  title={cand.instanceId}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setSelectedKey(key)}
                   className={cn(
                     "flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors",
                     active ? "bg-signal-soft" : "hover:bg-card-2"
                   )}
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
                       <CloudIcon className="size-3.5 text-muted-foreground" aria-hidden />
-                      <span>{cand.instanceName}</span>
+                      <span className="truncate">{cand.instanceName}</span>
                     </div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
                       {cand.account}
                       {cand.region ? ` · ${cand.region}` : ""}
                       {cand.shape ? ` · ${cand.shape}` : ""}
                     </div>
+                    {cand.observedAt && (
+                      <div className="text-xs text-muted-foreground">{cCopy.lastChecked(formatDateTime(cand.observedAt))}</div>
+                    )}
                   </div>
-                  <span className="font-mono text-xs text-muted-foreground">{cand.instanceId.slice(-10)}</span>
+                  <div className="shrink-0 text-right font-mono text-xs">
+                    <div>{cand.lifecycleState ?? copy.health.card.unknown}</div>
+                    <div className="text-muted-foreground">{cand.instanceId.slice(-10)}</div>
+                  </div>
                 </button>
               )
             })}
@@ -138,7 +143,7 @@ export function CloudLinkDialog({
 
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            取消
+            {copy.common.cancel}
           </Button>
           <Button disabled={saving || !selected} onClick={() => void confirm()}>
             {saving && <Spinner data-icon="inline-start" aria-hidden />}

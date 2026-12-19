@@ -94,6 +94,20 @@ CREATE TABLE IF NOT EXISTS monitor_hub_sync_state (
 "#;
 
 pub const MONITOR_RECEIPTS_MIGRATION: &str = r#"
+-- An old confirmation cannot follow a changed account or reappear when a removed instance is reselected.
+CREATE TRIGGER IF NOT EXISTS prune_monitor_cloud_links AFTER UPDATE OF json ON assets
+WHEN EXISTS (SELECT 1 FROM monitor_cloud_links WHERE cli_asset_id = NEW.id)
+BEGIN
+    DELETE FROM monitor_cloud_links WHERE cli_asset_id = NEW.id AND (
+        json_extract(NEW.json, '$.cliProvider') IS NOT 'oracle'
+        OR json_extract(NEW.json, '$.account') IS NOT json_extract(monitor_cloud_links.json, '$.account')
+        OR NOT EXISTS (
+            SELECT 1 FROM json_each(NEW.json, '$.cli.scope') item
+            WHERE json_extract(item.value, '$.id') = monitor_cloud_links.instance_id
+              AND json_extract(item.value, '$.kind') = 'instance' AND json_extract(item.value, '$.selected') = 1
+        )
+    );
+END;
 CREATE INDEX IF NOT EXISTS pending_raw ON monitor_host_raw(asset_id, collected_at_ms, sample_id) WHERE delivered=0;
 CREATE INDEX IF NOT EXISTS pending_rollup ON monitor_host_rollups(asset_id, bucket_start_ms, layer) WHERE delivered=0;
 CREATE INDEX IF NOT EXISTS pending_event ON monitor_events(asset_id, observed_at_ms, event_id) WHERE delivered=0;
@@ -439,36 +453,43 @@ impl Db {
 
     // ---- P15g Cloud Instance Links ----
 
-    pub fn list_monitor_cloud_links(&self) -> Result<Vec<MonitorCloudLink>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT json FROM monitor_cloud_links ORDER BY asset_id ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(from_json(&r?)?);
+    // Persist the confirmation, but always resolve mutable facts from the current authorized catalog.
+    // This also discards synthetic RUNNING and IP-as-region values written by older desktop builds.
+    fn resolved_cloud_links(&self, asset_id: Option<&str>) -> Result<Vec<MonitorCloudLink>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM monitor_cloud_links WHERE ?1 IS NULL OR asset_id=?1 ORDER BY asset_id",
+        )?;
+        let rows = stmt.query_map([asset_id], |row| row.get::<_, String>(0))?;
+        let mut catalogs = std::collections::HashMap::new();
+        let mut links = Vec::new();
+        for row in rows {
+            let saved: MonitorCloudLink = from_json(&row?)?;
+            let cli = match catalogs.entry(saved.cli_asset_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Some(crate::model::asset::Asset::Cli(cli)) = self.get_asset(entry.key())? else { continue; };
+                    entry.insert(cli)
+                }
+            };
+            if cli.account == saved.account
+                && let Some(link) = MonitorCloudLink::from_catalog(cli, &saved.asset_id, &saved.instance_id, saved.confirmed_at)
+            {
+                links.push(link);
+            }
         }
-        Ok(out)
+        Ok(links)
+    }
+
+    pub fn list_monitor_cloud_links(&self) -> Result<Vec<MonitorCloudLink>> {
+        self.resolved_cloud_links(None)
     }
 
     pub fn get_monitor_cloud_link(&self, asset_id: &str) -> Result<Option<MonitorCloudLink>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT json FROM monitor_cloud_links WHERE asset_id = ?1",
-                params![asset_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        raw.map(|s| from_json(&s)).transpose()
+        Ok(self.resolved_cloud_links(Some(asset_id))?.pop())
     }
 
     pub fn put_monitor_cloud_link(&self, link: &MonitorCloudLink) -> Result<()> {
-        // Ensure uniqueness on (cli_asset_id, instance_id) without silently colliding across accounts
-        self.conn.execute(
-            "DELETE FROM monitor_cloud_links WHERE cli_asset_id = ?1 AND instance_id = ?2 AND asset_id != ?3",
-            params![link.cli_asset_id, link.instance_id, link.asset_id],
-        )?;
+        // Both unique constraints are resolved atomically, including a move to another server.
         self.conn.execute(
             "INSERT OR REPLACE INTO monitor_cloud_links(asset_id, cli_asset_id, instance_id, confirmed_at, json) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![

@@ -96,6 +96,7 @@ function Invoke-ClJson([string[]]$arguments, [bool]$allowUnavailable = $false, [
   if ($null -eq $data) { Throw-Cl 'cli-command-unsupported' }
   return ,$data
 }
+$script:clOciRegions = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 function Get-ClOciConfig {
   $file = if ($env:OCI_CLI_CONFIG_FILE) { $env:OCI_CLI_CONFIG_FILE }
     elseif ($env:CLOUDLINK_HOME) { Join-Path $env:CLOUDLINK_HOME '.oci/config' }
@@ -111,8 +112,9 @@ function Get-ClOciConfig {
       if (-not $profiles.Contains($section)) { $profiles[$section] = '' }
       if ($profiles.Count -gt 100) { Throw-Cl 'cli-scope-failed' }
     } elseif ($section -and $line -match '^\s*tenancy\s*=\s*(ocid1\.tenancy\.[A-Za-z0-9_.-]+)\s*$') {
-      # Only the public tenancy OCID is retained, never user/key_file/pass_phrase fields.
       $profiles[$section] = $Matches[1]
+    } elseif ($section -and $line -match '^\s*region\s*=\s*([a-z][a-z0-9-]{1,63})\s*$') {
+      $script:clOciRegions[$section] = $Matches[1]
     }
   }
   return $profiles
@@ -344,6 +346,9 @@ try {
       if ($clAccount -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') { Throw-Cl 'cli-account-unavailable' }
       $profiles=Get-ClOciConfig
       if (-not $profiles.Contains($clAccount)) { Throw-Cl 'cli-account-unavailable' }
+      $region=$env:OCI_CLI_REGION
+      if (-not $region) { $region=$script:clOciRegions[$clAccount] }
+      if (-not $region) { $region=$script:clOciRegions['DEFAULT'] }
       $tenancy=$profiles[$clAccount]
       if (-not $tenancy -and $profiles.Contains('DEFAULT')) { $tenancy=$profiles['DEFAULT'] }
       if (-not $tenancy) { Throw-Cl 'cli-scope-failed' }
@@ -366,7 +371,13 @@ try {
           $publicIps=@($vnics | Where-Object { $_.'public-ip' -is [string] -and $_.'public-ip' } | ForEach-Object { $_.'public-ip' })
           $address=$null
           if ($publicIps.Count) { $address=$publicIps[0] }
-          Add-ClItem @{id=$instance.id;kind='instance';name=(Clean-Cl $instance.'display-name');address=$address}
+          $item=@{id=$instance.id;kind='instance';name=(Clean-Cl $instance.'display-name');address=$address}
+          $instanceRegion=if ($instance.region) { $instance.region } else { $region }
+          $fields=@{region=$instanceRegion;shape=$instance.shape;lifecycleState=$instance.'lifecycle-state'}
+          foreach ($field in $fields.Keys) {
+            if ($fields[$field] -is [string] -and $fields[$field] -cmatch '^[A-Za-z0-9_.-]{1,128}$') { $item[$field]=$fields[$field] }
+          }
+          Add-ClItem $item
           Get-ClTimeout > $null
         }
       }

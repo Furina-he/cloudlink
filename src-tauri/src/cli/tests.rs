@@ -436,13 +436,19 @@ fn scope_accepts_only_the_provider_shape_and_public_ip_addresses() {
     let scope = parse_scope(
         CliProvider::Oracle,
         &json!({ "items":[{
-        "id":"instance","kind":"instance","name":"compute\u{001b}","address":"https://evil.example"
+        "id":"instance","kind":"instance","name":"compute\u{001b}","address":"https://evil.example",
+        "region":"203.0.113.7","lifecycleState":"STOPPED","shape":"VM.Standard.A1.Flex"
     }] }),
         &[],
     )
     .unwrap();
     assert_eq!(scope[0].name, "compute");
     assert!(scope[0].address.is_none());
+    let data = scope[0].oci.as_ref().unwrap();
+    assert_eq!(data.lifecycle_state.as_deref(), Some("STOPPED"));
+    assert_eq!(data.shape.as_deref(), Some("VM.Standard.A1.Flex"));
+    assert!(data.region.is_none());
+    assert!(crate::time::parse_rfc3339(&data.observed_at).is_some());
 }
 
 #[test]

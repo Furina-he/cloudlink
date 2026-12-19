@@ -125,6 +125,7 @@ impl EndpointChecker for StubEndpointChecker {
 }
 
 fn make_oci_asset(id: &str, name: &str, account: &str) -> Asset {
+    let alpha = account == "account-alpha";
     let now = crate::time::now_rfc3339();
     Asset::Cli(CliAsset {
         tag: CliTag::Tag,
@@ -145,7 +146,28 @@ fn make_oci_asset(id: &str, name: &str, account: &str) -> Asset {
         cli: CliInfo {
             binary: CliBinary::Oci,
             env_states: BTreeMap::new(),
-            scope: vec![],
+            scope: vec![CliScopeItem {
+                id: if alpha {
+                    "ocid1.instance.alpha.1"
+                } else {
+                    "ocid1.instance.beta.1"
+                }
+                .into(),
+                name: "prod-node".into(),
+                kind: CliScopeKind::Instance,
+                selected: true,
+                address: Some("203.0.113.9".into()),
+                linked_asset_id: None,
+                default_branch: None,
+                visibility: None,
+                repo_source: None,
+                oci: Some(OciInstanceMetadata {
+                    region: Some("ap-singapore-1".into()),
+                    shape: Some("VM.Standard.A1.Flex".into()),
+                    lifecycle_state: Some(if alpha { "RUNNING" } else { "STOPPED" }.into()),
+                    observed_at: "2026-12-19T10:00:00Z".into(),
+                }),
+            }],
         },
         cloud_scope: None,
         github: None,
@@ -716,7 +738,24 @@ fn p15g_oci_dedup_dual_truth_cross_account_event_context_and_zero_auto_recompile
         .unwrap();
     assert_eq!(link1.instance_name, "prod-node");
     assert_eq!(link2.instance_name, "prod-node");
+    assert_eq!(link2.lifecycle_state.as_deref(), Some("STOPPED"));
+    assert_eq!(link2.region.as_deref(), Some("ap-singapore-1"));
+    assert_eq!(link2.last_checked_at.as_deref(), Some("2026-12-19T10:00:00Z"));
     assert_eq!(f.backend.list_monitor_cloud_links().unwrap().len(), 2);
+
+    {
+        let db = f.backend.database().unwrap();
+        let mut cli = db.require_asset("cli_oci_2").unwrap().as_cli().unwrap().clone();
+        cli.cli.scope[0].oci = None;
+        db.upsert_asset(&Asset::Cli(cli.clone())).unwrap();
+        let legacy = db.get_monitor_cloud_link("ast_vps_second").unwrap().unwrap();
+        assert!(legacy.lifecycle_state.is_none() && legacy.region.is_none() && legacy.last_checked_at.is_none());
+        cli.cli.scope[0].selected = false;
+        db.upsert_asset(&Asset::Cli(cli.clone())).unwrap();
+        cli.cli.scope[0].selected = true;
+        db.upsert_asset(&Asset::Cli(cli)).unwrap();
+        assert!(db.get_monitor_cloud_link("ast_vps_second").unwrap().is_none());
+    }
 
     // Dual truth: SSH monitor state is Unverified (SshUnavailable) while OCI lifecycle_state remains RUNNING!
     {
@@ -844,7 +883,7 @@ fn p15g_oci_dedup_dual_truth_cross_account_event_context_and_zero_auto_recompile
 
     // Unlink restores independence cleanly
     f.backend.remove_monitor_cloud_link(&srv1_id).unwrap();
-    assert_eq!(f.backend.list_monitor_cloud_links().unwrap().len(), 1);
+    assert!(f.backend.list_monitor_cloud_links().unwrap().is_empty());
 
     // Zero auto-Wiki-create & zero auto-Skill-recompile!
     let mem_count_after = f.backend.database().unwrap().list_memory_entries().unwrap().len();

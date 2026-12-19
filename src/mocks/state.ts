@@ -1342,7 +1342,9 @@ if (scenario === "p12" || scenario === "p13" || scenario === "p14d" || scenario 
     returnScope: "full",
   })
 }
-if (scenario === "p13") {
+const healthScenario = new URLSearchParams(window.location.search).get("monitorScenario")
+const showHealth = healthScenario === "health-showcase" || healthScenario === "os-notify-disabled"
+if (scenario === "p13" || showHealth) {
   const ts = fx.ago(3 * 60 * 1000)
   db.assets.push({
     id: "ast_oracle",
@@ -1366,7 +1368,15 @@ if (scenario === "p13") {
           checkedAt: ts,
         },
       },
-      scope: [
+      scope: showHealth ? [
+        { id: "ocid1.instance.oc1.ap-singapore-1.hkedge01", kind: "instance", name: "hk-edge-arm", selected: true,
+          oci: { region: "ap-singapore-1", shape: "VM.Standard.A1.Flex", lifecycleState: "RUNNING", observedAt: ts } },
+        { id: "ocid1.instance.oc1.ap-singapore-1.sgdb01", kind: "instance", name: "sg-db-primary", selected: true,
+          oci: { region: "ap-singapore-1", shape: "VM.Standard.E4.Flex", lifecycleState: "RUNNING", observedAt: ts } },
+        { id: "ocid1.instance.oc1.ap-singapore-1.offline", kind: "instance", name: "sg-backup", selected: true,
+          address: "203.0.113.56", oci: { region: "ap-singapore-1", shape: "VM.Standard.E2.1.Micro", lifecycleState: "STOPPED", observedAt: ts } },
+        { id: "ocid1.instance.oc1.ap-singapore-1.hidden", kind: "instance", name: "sg-private", selected: false },
+      ] : [
         { id: "ocid1.instance.oc1.ap-singapore-1.demo1", kind: "instance", name: "instance-sg-edge", selected: true },
       ],
     },
@@ -1376,6 +1386,9 @@ if (scenario === "p13") {
     createdAt: fx.ago(fx.DAY),
     updatedAt: ts,
   })
+}
+if (scenario === "p13") {
+  const ts = fx.ago(3 * 60 * 1000)
   db.hubPairingSecret = "hubsec_demo_p13_secret_0123456789"
   db.hubConfig = {
     enabled: true,

@@ -3631,7 +3631,7 @@ export const copy = {
       uptime: (text: string) => `已开机 ${text}`,
       observed: (rel: string) => `观测于 ${rel}`,
       cacheUpdated: (rel: string) => `缓存更新于 ${rel}`,
-      ociRunningWhileSshDown: "SSH 失联，但云平台显示实例仍在运行（不推断已关机）",
+      ociRunningWhileSshDown: "SSH 失联，云平台上次检测为运行中",
     },
     charts: {
       title: "联动历史趋势",
@@ -3731,13 +3731,15 @@ export const copy = {
     },
     cloud: {
       sectionTitle: "云平台实例与去重关联",
-      linkedSummary: (name: string, state: string, region?: string, shape?: string) =>
-        [name, state, region, shape].filter(Boolean).join(" · "),
       linkBtn: "关联云实例",
       unlinkBtn: "解除关联",
       linkDialogTitle: (serverName: string) => `确认关联 ${serverName} 的云平台实例`,
       linkDialogDesc: "经你确认后，该服务器与对应云实例在「运行状况」中合并为一张卡片与一份计数；SSH 失联时仍独立呈现云平台实例状态，不推测关机。",
       confirmLink: "确认关联",
+      linked: (name: string) => `已确认关联云实例 ${name}`,
+      noCandidates: "已接入的 Oracle Cloud 资源范围内暂无可关联的计算实例。",
+      lastChecked: (time: string) => `上次检测于 ${time}`,
+      lastState: (state: string) => `上次检测为 ${state}`,
       hubSyncLabel: "同步运行历史到自托管 Hub",
       hubSyncHint: "默认关闭。开启后按资源授权增量同步摘要与事件到 Hub，电脑关机期间远程 MCP 仍可只读回看；无 Hub 时 SSH 独立回看。",
     },

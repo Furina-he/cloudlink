@@ -171,6 +171,7 @@ impl GithubConfig {
                 name: repo.name.clone(),
                 selected: repo.selected && self.includes(repo),
                 linked_asset_id: None,
+                oci: None,
                 address: None,
                 default_branch: repo.default_branch.clone(),
                 visibility: repo.visibility,

@@ -56,6 +56,19 @@ const mockCloudLinks = new Map<string, MonitorCloudLink>()
 const mockHubSync = new Map<string, MonitorHubSyncConfig>()
 let mockHealthSeeded = false
 
+function catalogLink(assetId: string, cliAssetId: string, instanceId: string, confirmedAt: string): MonitorCloudLink {
+  const cli = db.assets.find((a) => a.id === cliAssetId)
+  if (cli?.type !== "cli" || cli.cliProvider !== "oracle") return fail("settings-invalid")
+  const item = cli.cli.scope.find((i) => i.id === instanceId && i.kind === "instance" && i.selected)
+  if (!item) return fail("settings-invalid")
+  return {
+    assetId, cliAssetId, instanceId, confirmedAt,
+    provider: "oracle", account: cli.account ?? undefined, instanceName: item.name,
+    region: item.oci?.region, shape: item.oci?.shape,
+    lifecycleState: item.oci?.lifecycleState, lastCheckedAt: item.oci?.observedAt,
+  }
+}
+
 function ensureHealthShowcaseSeed() {
   const scen = monitorScenario()
   if (mockHealthSeeded) return
@@ -158,19 +171,7 @@ function ensureHealthShowcaseSeed() {
       acknowledged: false,
       createdAt: ts,
     })
-    mockCloudLinks.set(hk.id, {
-      assetId: hk.id,
-      cliAssetId: db.assets.find((a) => a.type === "cli")?.id ?? "ast_cf",
-      provider: "oracle",
-      account: "DEFAULT",
-      instanceId: "ocid1.instance.oc1.ap-singapore-1.hkedge01",
-      instanceName: "hk-edge-arm",
-      region: "ap-singapore-1",
-      shape: "VM.Standard.A1.Flex · 4C/24G",
-      lifecycleState: "RUNNING",
-      confirmedAt: ts,
-      lastCheckedAt: ts,
-    })
+    mockCloudLinks.set(hk.id, catalogLink(hk.id, "ast_oracle", "ocid1.instance.oc1.ap-singapore-1.hkedge01", ts))
     mockHubSync.set(hk.id, {
       assetId: hk.id,
       hubSyncEnabled: true,
@@ -222,19 +223,7 @@ function ensureHealthShowcaseSeed() {
       updatedAt: ts,
     })
     db.monitorHistoryCache.set(sg.id, buildMockHistory(sg.id, cov, false))
-    mockCloudLinks.set(sg.id, {
-      assetId: sg.id,
-      cliAssetId: db.assets.find((a) => a.type === "cli")?.id ?? "ast_cf",
-      provider: "oracle",
-      account: "DEFAULT",
-      instanceId: "ocid1.instance.oc1.ap-singapore-1.sgdb01",
-      instanceName: "sg-db-primary",
-      region: "ap-singapore-1",
-      shape: "VM.Standard.E4.Flex · 2C/8G",
-      lifecycleState: "RUNNING",
-      confirmedAt: ts,
-      lastCheckedAt: ts,
-    })
+    mockCloudLinks.set(sg.id, catalogLink(sg.id, "ast_oracle", "ocid1.instance.oc1.ap-singapore-1.sgdb01", ts))
   }
 
   const ep1: MonitorEndpoint = {
@@ -1260,19 +1249,9 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
 
   confirm_monitor_cloud_link: ({ req }) => {
     const r = req as ConfirmCloudLinkRequest
-    const ts = now()
-    const link: MonitorCloudLink = {
-      assetId: r.assetId,
-      cliAssetId: r.cliAssetId,
-      provider: "oracle",
-      account: "DEFAULT",
-      instanceId: r.instanceId,
-      instanceName: r.instanceName,
-      region: r.region,
-      shape: r.shape,
-      lifecycleState: r.lifecycleState ?? "RUNNING",
-      confirmedAt: ts,
-      lastCheckedAt: ts,
+    const link = catalogLink(r.assetId, r.cliAssetId, r.instanceId, now())
+    for (const old of mockCloudLinks.values()) {
+      if (old.cliAssetId === link.cliAssetId && old.instanceId === link.instanceId) mockCloudLinks.delete(old.assetId)
     }
     mockCloudLinks.set(r.assetId, link)
     return link

@@ -217,6 +217,7 @@ export interface CliScopeItem {
   /** 仅 GitHub 仓库 */
   visibility?: RepoVisibility
   repoSource?: RepoSource
+  oci?: import("./generated/asset").OciInstanceMetadata
 }
 
 export interface CliInfo {

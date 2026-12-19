@@ -1212,26 +1212,13 @@ impl Backend {
             let Asset::Cli(cli) = cli_asset else {
                 return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
             };
-            let now = crate::time::now_rfc3339();
-            let link = MonitorCloudLink {
-                asset_id: server.id.clone(),
-                cli_asset_id: cli.id.clone(),
-                provider: cli.cli_provider.as_str().to_string(),
-                account: cli.account.clone(),
-                instance_id: req.instance_id.trim().to_string(),
-                instance_name: req.instance_name.trim().to_string(),
-                region: req.region,
-                shape: req.shape,
-                lifecycle_state: req.lifecycle_state,
-                confirmed_at: now.clone(),
-                last_checked_at: Some(now),
-            };
-            if link.instance_id.is_empty() || link.instance_name.is_empty() {
-                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
-            }
+            let link =
+                MonitorCloudLink::from_catalog(&cli, &server.id, req.instance_id.trim(), crate::time::now_rfc3339())
+                    .ok_or_else(|| AppError::ipc(IpcErrorId::SettingsInvalid))?;
             db.put_monitor_cloud_link(&link)?;
             link
         };
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorCloudLinked,
@@ -1248,6 +1235,7 @@ impl Backend {
             let db = self.database()?;
             let _ = db.delete_monitor_cloud_link(&server.id)?;
         }
+        self.request_hub_sync();
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorCloudUnlinked,

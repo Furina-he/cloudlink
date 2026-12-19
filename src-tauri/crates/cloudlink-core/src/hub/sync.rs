@@ -206,6 +206,10 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
 }
 
 fn sanitize_asset_for_hub(mut asset: Asset) -> Asset {
+    if let Asset::Cli(ref mut cli) = asset && cli.cli_provider == crate::model::asset::CliProvider::Oracle {
+        let scope = cli.effective_cloud_scope();
+        cli.cli.scope.retain(|item| item.selected && scope.includes(&item.id));
+    }
     // 清理桌面本机私钥文件路径与密码保存状态，不向 Hub 泄漏宿主机用户目录
     if let Asset::Vps(ref mut vps) = asset
         && let Some(ref mut auth) = vps.connection.auth

@@ -147,6 +147,8 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   const verified = Boolean(asset.connection.verified?.ok)
   const hCopy = copy.health
   const sCopy = hCopy.services
+  const linkedState = cloudLink?.lifecycleState ?? hCopy.card.unknown
+  const linkedRunning = linkedState === "RUNNING"
 
   const runSync = async () => {
     try {
@@ -335,27 +337,22 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
         {cloudLink && (
           <ListGroup id="health-detail-cloud-link" title={hCopy.cloud.sectionTitle}>
             <PrefRow
-              warn={st.isUnreachable && cloudLink.lifecycleState?.toUpperCase() === "RUNNING"}
+              warn={st.isUnreachable && linkedRunning}
               label={
                 <span className="inline-flex items-center gap-1.5">
                   <CloudIcon className="size-3.5 text-muted-foreground" aria-hidden />
                   <span>{cloudLink.instanceName}</span>
                 </span>
               }
-              hint={
-                st.isUnreachable && cloudLink.lifecycleState?.toUpperCase() === "RUNNING"
-                  ? hCopy.card.ociRunningWhileSshDown
-                  : hCopy.cloud.linkedSummary(
-                      cloudLink.account ?? cloudLink.provider,
-                      cloudLink.lifecycleState ?? "UNKNOWN",
-                      cloudLink.region,
-                      cloudLink.shape
-                    )
-              }
+              hint={[
+                st.isUnreachable && linkedRunning && hCopy.card.ociRunningWhileSshDown,
+                cloudLink.account ?? cloudLink.provider,
+                cloudLink.region,
+                cloudLink.shape,
+                cloudLink.lastCheckedAt && hCopy.cloud.lastChecked(formatDateTime(cloudLink.lastCheckedAt)),
+              ].filter(Boolean).join(" · ")}
             >
-              <Badge variant={cloudLink.lifecycleState?.toUpperCase() === "RUNNING" ? "success" : "secondary"}>
-                {cloudLink.lifecycleState ?? "UNKNOWN"}
-              </Badge>
+              <Badge variant="secondary">{linkedState}</Badge>
             </PrefRow>
           </ListGroup>
         )}

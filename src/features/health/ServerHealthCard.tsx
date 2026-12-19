@@ -129,7 +129,6 @@ export function ServerHealthCard({
     -1
   )
   const linkedState = cloudLink?.lifecycleState ?? c.unknown
-  const active = linkedState.toUpperCase() === "RUNNING"
   const source = sourceDisplayText(monitor, history?.sourceCacheUpdatedAt)
   const observedAt = monitor?.lastSampleAt ?? sample?.collectedAt
 
@@ -284,7 +283,7 @@ export function ServerHealthCard({
             compact ? "-mb-2.5" : "-mb-3.5"
           )}
           data-testid={`health-oci-strip-${asset.id}`}
-          title={[cloudLink.instanceName, cloudLink.region, cloudLink.shape]
+          title={[cloudLink.instanceName, cloudLink.region, cloudLink.shape, cloudLink.lastCheckedAt && copy.health.cloud.lastChecked(formatRelative(cloudLink.lastCheckedAt))]
             .filter(Boolean)
             .join(" · ")}
         >
@@ -293,8 +292,8 @@ export function ServerHealthCard({
             {cloudLink.instanceName}
             {cloudLink.region && " · " + cloudLink.region}
           </span>
-          <span className={cn("ml-auto font-medium", active && "text-success")}>
-            {linkedState}
+          <span className="ml-auto shrink-0 font-medium">
+            {cloudLink.lastCheckedAt ? copy.health.cloud.lastState(linkedState) : linkedState}
           </span>
         </div>
       )}

@@ -19,7 +19,7 @@ use crate::env::EnvContext;
 use crate::error::{AppError, Result};
 use crate::model::asset::{
     Asset, CliEnvState, CliProvider, CliScopeItem, CliScopeKind, CloudScopeConfig, CloudScopeCreateInput,
-    CloudScopeMode, CloudSnapshotStatus, RepoVisibility,
+    CloudScopeMode, CloudSnapshotStatus, OciInstanceMetadata, RepoVisibility,
 };
 use crate::model::env::EnvId;
 use crate::model::misc::IpcErrorId;
@@ -1042,6 +1042,25 @@ fn parse_identity(provider: CliProvider, value: &Value) -> (Option<String>, Vec<
     (display, accounts, expired)
 }
 
+fn oci_metadata(value: &Value) -> OciInstanceMetadata {
+    let token = |name: &str| {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| {
+                !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            })
+            .map(String::from)
+    };
+    OciInstanceMetadata {
+        region: token("region")
+            .filter(|r| r.contains('-') && r.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())),
+        shape: token("shape"),
+        lifecycle_state: token("lifecycleState").filter(|s| s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')),
+        observed_at: crate::time::now_rfc3339(),
+    }
+}
+
 fn parse_scope(provider: CliProvider, value: &Value, assets: &[Asset]) -> Result<Vec<CliScopeItem>> {
     let items = value
         .get("items")
@@ -1139,6 +1158,7 @@ fn parse_scope(provider: CliProvider, value: &Value, assets: &[Asset]) -> Result
                 name,
                 selected: false,
                 linked_asset_id: linked,
+                oci: (kind == CliScopeKind::Instance).then(|| oci_metadata(value)),
                 address,
                 default_branch,
                 visibility,

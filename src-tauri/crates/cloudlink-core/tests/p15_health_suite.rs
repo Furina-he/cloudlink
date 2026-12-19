@@ -110,7 +110,14 @@ fn make_oci_cli(id: &str, account: &str) -> Asset {
         cli: CliInfo {
             binary: CliBinary::Oci,
             env_states: BTreeMap::new(),
-            scope: vec![],
+            scope: vec![CliScopeItem {
+                id: "ocid1.instance.a".into(), kind: CliScopeKind::Instance, name: "edge-a".into(), selected: true,
+                linked_asset_id: None, address: None, default_branch: None, visibility: None, repo_source: None,
+                oci: Some(OciInstanceMetadata {
+                    region: Some("ap-singapore-1".into()), shape: Some("VM.Standard.A1.Flex".into()),
+                    lifecycle_state: Some("STOPPED".into()), observed_at: NOW_ISO.into(),
+                }),
+            }],
         },
         cloud_scope: None,
         github: None,
@@ -361,6 +368,7 @@ fn p15f_hub_sync_offline_backfill_dedup_and_permission_narrowing() {
     assert_eq!(mon1.servers[0].asset_id, "srv_a");
     assert_eq!(mon1.endpoints.len(), 1);
     assert_eq!(mon1.cloud_links.len(), 1);
+    assert_eq!(mon1.cloud_links[0].lifecycle_state.as_deref(), Some("STOPPED"));
     assert_eq!(mon1.endpoint_checks.len(), 1);
     assert_eq!(mon1.endpoints[0].locations.len(), 1);
     assert!(!serde_json::to_string(&mon1.endpoints).unwrap().contains("Private B"));

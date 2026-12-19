@@ -48,7 +48,7 @@ defaultBranch?: string,
 /**
  * 仓库的可见性（只有 repo）
  */
-visibility?: RepoVisibility, repoSource?: RepoSource, };
+visibility?: RepoVisibility, repoSource?: RepoSource, oci?: OciInstanceMetadata, };
 
 export type CliScopeKind = "zone" | "worker" | "pages" | "project" | "instance" | "repo";
 
@@ -103,6 +103,8 @@ export type ImportHost = { alias: string, definedIn: Array<EnvId>, };
 export type ListeningPort = { addr: string, port: number, proto: Proto, };
 
 export type Mode = "confirm-changes" | "auto-ops";
+
+export type OciInstanceMetadata = { region?: string, shape?: string, lifecycleState?: string, observedAt: string, };
 
 export type PanelInfo = { type: PanelType, installPath: string, };
 

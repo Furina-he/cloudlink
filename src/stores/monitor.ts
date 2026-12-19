@@ -91,6 +91,7 @@ interface MonitorState {
   // P15f Hub sync
   setHubSync: (req: SetMonitorHubSyncRequest) => Promise<MonitorHubSyncConfig>
   // P15g cloud dedup & event context
+  loadCloudLinks: () => Promise<void>
   confirmCloudLink: (req: ConfirmCloudLinkRequest) => Promise<MonitorCloudLink>
   removeCloudLink: (assetId: string) => Promise<void>
   getEventContext: (assetId: string, eventId: string, observedAtMs: number) => Promise<MonitorEventRelatedContext>
@@ -401,11 +402,21 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         return cfg
       }),
 
+    loadCloudLinks: async () => {
+      const links = await ipc.listMonitorCloudLinks()
+      set({ cloudLinksByAssetId: Object.fromEntries(links.map((link) => [link.assetId, link])) })
+    },
+
     confirmCloudLink: async (req) => {
       const link = await ipc.confirmMonitorCloudLink(req)
-      set((s) => ({
-        cloudLinksByAssetId: { ...s.cloudLinksByAssetId, [link.assetId]: link },
-      }))
+      set((s) => {
+        const next = { ...s.cloudLinksByAssetId }
+        for (const prev of Object.values(next)) {
+          if (prev.cliAssetId === link.cliAssetId && prev.instanceId === link.instanceId) delete next[prev.assetId]
+        }
+        next[link.assetId] = link
+        return { cloudLinksByAssetId: next }
+      })
       return link
     },
 

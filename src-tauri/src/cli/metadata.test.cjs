@@ -190,7 +190,7 @@ test("more than 500 catalog items fail with a fixed ID", async () => {
 // These tests execute only PowerShell with NoProfile and an injected function; no
 // discovery or login-profile code is used. All Oracle config and command replies are mocked.
 const powershellArgs = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"];
-const powershellEnv = { ...process.env, CLOUDLINK_HOME: "D:/isolated-cli-review", OCI_CLI_CONFIG_FILE: "D:/isolated-cli-review/config" };
+const powershellEnv = { ...process.env, OCI_CLI_REGION: "us-ashburn-1", CLOUDLINK_HOME: "D:/isolated-cli-review", OCI_CLI_CONFIG_FILE: "D:/isolated-cli-review/config" };
 function powershellScript(operation, provider, fake) {
   const psSource = readFileSync(join(__dirname, "metadata.ps1"), "utf8");
   // .gitattributes checks *.ps1 out with CRLF; an LF checkout must work as well.
@@ -262,14 +262,18 @@ function ClFake {
     '[{"public-ip":"203.0.113.7","private-ip":"10.0.0.1","secret":"${privateMarker}"}]';return
   }
   if ($args -contains 'ocid1.tenancy.test.example') { Set-Variable -Name LASTEXITCODE -Scope Global -Value 1; Write-Error '404 NotAuthorizedOrNotFound ${privateMarker}' -ErrorAction Continue;return }
-  if ($args -contains 'ocid1.compartment.test.allowed') { '[{"id":"ocid1.instance.test.live","display-name":"计算节点","lifecycle-state":"RUNNING","metadata":{"secret":"${privateMarker}"}},{"id":"ocid1.instance.test.deleted","display-name":"Deleted","lifecycle-state":"TERMINATED"}]';return }
-  '[{"id":"ocid1.instance.test.no-network","display-name":"No network","lifecycle-state":"RUNNING"}]'
+  if ($args -contains 'ocid1.compartment.test.allowed') { '[{"id":"ocid1.instance.test.live","display-name":"计算节点","lifecycle-state":"RUNNING","shape":"VM.Standard.A1.Flex","region":"ap-singapore-1","metadata":{"secret":"${privateMarker}"}},{"id":"ocid1.instance.test.deleted","display-name":"Deleted","lifecycle-state":"TERMINATED"}]';return }
+  '[{"id":"ocid1.instance.test.no-network","display-name":"No network","lifecycle-state":"STOPPED"}]'
 }`);
   assert.equal(metadata.items.length, 2);
   assert.deepEqual(metadata.items.find(item => item.id === "ocid1.instance.test.live"), {
     id: "ocid1.instance.test.live", kind: "instance", name: "计算节点", address: "203.0.113.7",
+    shape: "VM.Standard.A1.Flex", region: "ap-singapore-1", lifecycleState: "RUNNING",
   });
-  assert.equal(metadata.items.find(item => item.id === "ocid1.instance.test.no-network").address, null);
+  assert.deepEqual(metadata.items.find(item => item.id === "ocid1.instance.test.no-network"), {
+    id: "ocid1.instance.test.no-network", kind: "instance", name: "No network", address: null,
+    lifecycleState: "STOPPED", region: "us-ashburn-1",
+  });
 });
 
 test("Windows Cloudflare scope binds the account, keeps DNS failures optional and projects Pages sources", windowsOnly, () => {
@@ -390,7 +394,7 @@ SOURCE=${JSON.stringify(oracleSource)}
 MARKER=${JSON.stringify(privateMarker)}
 EXPECTED='/isolated/oci-config' if ${override ? "True" : "False"} else '/isolated/home/.oci/config'
 ENV={'OCI_CLI_CONFIG_FILE':EXPECTED,'CLOUDLINK_HOME':'/isolated/home'} if ${override ? "True" : "False"} else {'CLOUDLINK_HOME':'/isolated/home'}
-CONFIG='[DEFAULT]\\ntenancy=ocid1.tenancy.test.example\\nkey_file='+MARKER+'\\npass_phrase='+MARKER+'\\n[Production]\\n[production]\\n'
+CONFIG='[DEFAULT]\\ntenancy=ocid1.tenancy.test.example\\nkey_file='+MARKER+'\\npass_phrase='+MARKER+'\\n[Production]\\nregion=ap-singapore-1\\n[production]\\n'
 def is_file(filename):
     assert filename.replace('\\\\','/') == EXPECTED
     return True
@@ -431,16 +435,16 @@ def fake_call(arguments, **kwargs):
         if 'ocid1.instance.test.no-network' in arguments:
             return reply(arguments,status=1,stderr='403 NotAuthorizedOrNotFound '+MARKER)
         return reply(arguments,['203.0.113.7',None])
-    assert arguments[-1] == 'data[].{id:id,name:"display-name",state:"lifecycle-state"}'
+    assert arguments[-1] == 'data[].{id:id,name:"display-name",state:"lifecycle-state",shape:shape,region:region}'
     if 'ocid1.tenancy.test.example' in arguments:
         return reply(arguments,status=1,stderr='404 NotAuthorizedOrNotFound '+MARKER)
     if 'ocid1.compartment.test.allowed' in arguments:
-        return reply(arguments,[{'id':'ocid1.instance.test.live','name':'Compute','state':'RUNNING'},{'id':'ocid1.instance.test.deleted','name':'Deleted','state':'TERMINATED'}])
-    return reply(arguments,[{'id':'ocid1.instance.test.no-network','name':'No network','state':'RUNNING'}])
+        return reply(arguments,[{'id':'ocid1.instance.test.live','name':'Compute','state':'RUNNING','shape':'VM.Standard.A1.Flex'},{'id':'ocid1.instance.test.deleted','name':'Deleted','state':'TERMINATED'}])
+    return reply(arguments,[{'id':'ocid1.instance.test.no-network','name':'No network','state':'STOPPED'}])
 `);
   assert.deepEqual(metadata.items, [
-    { id: "ocid1.instance.test.live", kind: "instance", name: "Compute", address: "203.0.113.7" },
-    { id: "ocid1.instance.test.no-network", kind: "instance", name: "No network", address: null },
+    { id: "ocid1.instance.test.live", kind: "instance", name: "Compute", address: "203.0.113.7", lifecycleState: "RUNNING", region: "ap-singapore-1", shape: "VM.Standard.A1.Flex" },
+    { id: "ocid1.instance.test.no-network", kind: "instance", name: "No network", address: null, lifecycleState: "STOPPED", region: "ap-singapore-1" },
   ]);
 });
 
@@ -501,7 +505,7 @@ function ClFake {
   '[{"id":"ocid1.instance.test.only","display-name":"Solo","lifecycle-state":"RUNNING"}]'
 }`);
   assert.deepEqual(metadata.items, [
-    { id: "ocid1.instance.test.only", kind: "instance", name: "Solo", address: null },
+    { id: "ocid1.instance.test.only", kind: "instance", name: "Solo", address: null, lifecycleState: "RUNNING", region: "us-ashburn-1" },
   ]);
 });
 
@@ -523,6 +527,6 @@ def fake_call(arguments, **kwargs):
     return reply(arguments,[{'id':'ocid1.instance.test.root','name':'RootVM','state':'RUNNING'}])
 `);
   assert.deepEqual(metadata.items, [
-    { id: "ocid1.instance.test.root", kind: "instance", name: "RootVM", address: null },
+    { id: "ocid1.instance.test.root", kind: "instance", name: "RootVM", address: null, lifecycleState: "RUNNING", region: "ap-singapore-1" },
   ]);
 });
