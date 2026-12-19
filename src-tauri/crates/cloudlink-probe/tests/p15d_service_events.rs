@@ -74,6 +74,7 @@ fn reconstructs_between_sample_restarts_health_flaps_destroy_and_same_name_recre
     let mut monitor_events = Vec::new();
     for line in &lines {
         if let Some((lc, maybe_ev)) = tracker.ingest_json_line(line) {
+            storage.record_docker_event(&lc, maybe_ev.clone()).unwrap();
             lifecycle.push(lc);
             if let Some(ev) = maybe_ev {
                 monitor_events.push(ev);
@@ -87,9 +88,6 @@ fn reconstructs_between_sample_restarts_health_flaps_destroy_and_same_name_recre
             .ingest_json_line(r#"{"Type":"container","Action":"die","Actor":{"ID":"0123456789ab"},"time":100}"#)
             .is_none()
     );
-    for item in &lifecycle {
-        storage.record_docker_event(item, None).unwrap();
-    }
     let req = cloudlink_core::monitor_contract::SyncRequest {
         include_snapshot: false,
         streams: vec![cloudlink_core::monitor_contract::SyncStreamRequest {

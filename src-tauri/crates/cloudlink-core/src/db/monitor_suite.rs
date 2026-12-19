@@ -94,16 +94,11 @@ CREATE TABLE IF NOT EXISTS monitor_hub_sync_state (
 "#;
 
 pub const MONITOR_RECEIPTS_MIGRATION: &str = r#"
-ALTER TABLE monitor_host_raw ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE monitor_host_rollups ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE monitor_events ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE monitor_gaps ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE monitor_endpoint_checks ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0;
-CREATE INDEX pending_raw ON monitor_host_raw(asset_id, collected_at_ms, sample_id) WHERE delivered=0;
-CREATE INDEX pending_rollup ON monitor_host_rollups(asset_id, bucket_start_ms, layer) WHERE delivered=0;
-CREATE INDEX pending_event ON monitor_events(asset_id, observed_at_ms, event_id) WHERE delivered=0;
-CREATE INDEX pending_gap ON monitor_gaps(asset_id, start_ms, gap_id) WHERE delivered=0;
-CREATE INDEX pending_check ON monitor_endpoint_checks(endpoint_id, checked_at_ms, location_id, check_id) WHERE delivered=0;
+CREATE INDEX IF NOT EXISTS pending_raw ON monitor_host_raw(asset_id, collected_at_ms, sample_id) WHERE delivered=0;
+CREATE INDEX IF NOT EXISTS pending_rollup ON monitor_host_rollups(asset_id, bucket_start_ms, layer) WHERE delivered=0;
+CREATE INDEX IF NOT EXISTS pending_event ON monitor_events(asset_id, observed_at_ms, event_id) WHERE delivered=0;
+CREATE INDEX IF NOT EXISTS pending_gap ON monitor_gaps(asset_id, start_ms, gap_id) WHERE delivered=0;
+CREATE INDEX IF NOT EXISTS pending_check ON monitor_endpoint_checks(endpoint_id, checked_at_ms, location_id, check_id) WHERE delivered=0;
 "#;
 
 impl Db {

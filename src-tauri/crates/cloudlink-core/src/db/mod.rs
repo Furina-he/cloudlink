@@ -243,6 +243,18 @@ impl Db {
         }
         let tx = self.conn.transaction()?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+            if i + 1 == 20 {
+                // A restored database may already contain some columns from a newer schema.
+                for table in ["monitor_host_raw", "monitor_host_rollups", "monitor_events", "monitor_gaps", "monitor_endpoint_checks"] {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='delivered')",
+                        [table], |row| row.get(0),
+                    )?;
+                    if !exists {
+                        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0"))?;
+                    }
+                }
+            }
             tx.execute_batch(sql)?;
             log::info!("database migrated to schema {}", i + 1);
         }
