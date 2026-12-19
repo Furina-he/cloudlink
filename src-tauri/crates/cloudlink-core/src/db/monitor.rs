@@ -110,6 +110,7 @@ CREATE INDEX IF NOT EXISTS idx_monitor_events_seq
 CREATE TABLE IF NOT EXISTS monitor_gaps (
     asset_id TEXT NOT NULL REFERENCES assets (id) ON DELETE CASCADE,
     start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
     gap_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
     json TEXT NOT NULL,
@@ -606,11 +607,18 @@ impl Db {
             }
             SyncStreamKind::Gaps => {
                 let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO monitor_gaps(asset_id, start_ms, gap_id, seq, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR REPLACE INTO monitor_gaps(asset_id, start_ms, end_ms, gap_id, seq, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 for val in items {
                     let item: CollectionGap = serde_json::from_value(val.clone())?;
-                    stmt.execute(params![asset_id, item.start_ms, item.gap_id, item.seq, to_json(&item)?])?;
+                    stmt.execute(params![
+                        asset_id,
+                        item.start_ms,
+                        item.end_ms,
+                        item.gap_id,
+                        item.seq,
+                        to_json(&item)?
+                    ])?;
                     applied += 1;
                 }
             }

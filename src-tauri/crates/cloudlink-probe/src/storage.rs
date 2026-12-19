@@ -70,6 +70,7 @@ pub struct MaintenanceStats {
     pub budget_evicted_rows: usize,
     pub trimmed_by_budget: bool,
     pub trimmed_reason: Option<String>,
+    pub eviction_stages: Vec<String>,
     pub final_disk_bytes: u64,
 }
 
@@ -932,29 +933,36 @@ impl ProbeStorage {
         let target_limit = (budget_bytes.saturating_mul(PROBE_BUDGET_TARGET_PCT)) / 100;
         let mut budget_evicted = 0usize;
         let mut trimmed_by_budget = false;
-        let mut trimmed_reason: Option<String> = None;
+        let mut eviction_stages: Vec<String> = Vec::new();
 
         if self.db_bytes() > soft_limit {
             let _ = self
                 .conn
                 .execute_batch("PRAGMA incremental_vacuum(2048); PRAGMA wal_checkpoint(TRUNCATE);");
-        }
 
-        let recent_host_keep_ms = now_ms - 3_600 * 1000;
-        let mut guard_rounds = 0u32;
-        while self.db_bytes() > target_limit && guard_rounds < 48 {
-            guard_rounds += 1;
-            let (deleted, stage_reason) = self.evict_one_budget_step(recent_host_keep_ms)?;
-            if deleted == 0 {
-                break;
+            let recent_host_keep_ms = now_ms - 3_600 * 1000;
+            let mut guard_rounds = 0u32;
+            while self.db_bytes() > target_limit && guard_rounds < 48 {
+                guard_rounds += 1;
+                let (deleted, stage_reason) = self.evict_one_budget_step(recent_host_keep_ms)?;
+                if deleted == 0 {
+                    break;
+                }
+                budget_evicted += deleted;
+                trimmed_by_budget = true;
+                if eviction_stages.last().map(String::as_str) != Some(stage_reason) {
+                    eviction_stages.push(stage_reason.to_string());
+                }
+                let _ = self
+                    .conn
+                    .execute_batch("PRAGMA incremental_vacuum(2048); PRAGMA wal_checkpoint(TRUNCATE);");
             }
-            budget_evicted += deleted;
-            trimmed_by_budget = true;
-            trimmed_reason = Some(stage_reason.to_string());
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA incremental_vacuum(2048); PRAGMA wal_checkpoint(TRUNCATE);");
         }
+        let trimmed_reason = if eviction_stages.is_empty() {
+            None
+        } else {
+            Some(eviction_stages.join(","))
+        };
 
         if trimmed_by_budget {
             self.set_meta("trimmed_by_budget", "1")?;
@@ -999,6 +1007,7 @@ impl ProbeStorage {
             budget_evicted_rows: budget_evicted,
             trimmed_by_budget,
             trimmed_reason,
+            eviction_stages,
             final_disk_bytes: self.db_bytes(),
         })
     }
@@ -2090,6 +2099,28 @@ mod tests {
         assert!(cov.earliest_available_ms.unwrap() >= now_day31 - 7 * day_ms - 300_000);
 
         // Tight budget triggers eviction of oldest container fine-grained samples FIRST while keeping recent event!
+        // Add enough container raw rows so container data occupies real B-tree pages beyond the base SQLite overhead.
+        let mut bulk_containers = Vec::new();
+        for i in 0..800i64 {
+            let ts = now_day31 - 12 * 3_600_000 + i * 15_000;
+            bulk_containers.push(ContainerSample {
+                sample_id: format!("c-bulk-{i}"),
+                container_id: format!("{i:064x}"),
+                cgroup_path: format!("system.slice/docker-{i:064x}.scope"),
+                source: "cgroup-v2".into(),
+                collected_at: cloudlink_core::time::format_rfc3339(ts / 1000),
+                collected_at_ms: ts,
+                cpu_usage_pct: Some(15.0),
+                mem_used_bytes: 128_000_000,
+                mem_limit_bytes: Some(512_000_000),
+                oom_kill_count: 0,
+                io_read_bytes_per_sec: Some(1024.0),
+                io_write_bytes_per_sec: Some(2048.0),
+                counter_reset: false,
+            });
+        }
+        rw.commit_telemetry(&[], &bulk_containers, &[], &[], &[])
+            .expect("commit bulk containers");
         let current_bytes = rw.db_bytes();
         rw.set_budget_bytes_raw((current_bytes * 60) / 100).unwrap();
         let evict_stats = rw.run_maintenance(now_day31, 15).unwrap();
@@ -2097,11 +2128,11 @@ mod tests {
         assert!(evict_stats.budget_evicted_rows > 0);
         assert!(
             evict_stats
-                .trimmed_reason
-                .as_deref()
+                .eviction_stages
+                .first()
                 .is_some_and(|r| r.contains("container")),
             "expected container samples evicted first, got {:?}",
-            evict_stats.trimmed_reason
+            evict_stats.eviction_stages
         );
         let evs_after = rw.recent_events(20).unwrap();
         assert!(evs_after.iter().any(|e| e.event_id == "ev-recent"));
