@@ -800,7 +800,7 @@ impl Backend {
             id: existing
                 .as_ref()
                 .map(|e| e.id.clone())
-                .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::new())),
+                .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::generate())),
             name: name.to_string(),
             url: url.to_string(),
             asset_id: req.asset_id,
@@ -866,7 +866,7 @@ impl Backend {
                         checker.check_probe_ssh(&ep, loc, transport.as_ref(), &target)
                     } else {
                         crate::model::monitor::EndpointCheckResult {
-                            check_id: format!("chk_{}", ulid::Ulid::new()),
+                            check_id: format!("chk_{}", ulid::Ulid::generate()),
                             endpoint_id: ep.id.clone(),
                             location_id: loc.id.clone(),
                             location_kind: loc.kind,

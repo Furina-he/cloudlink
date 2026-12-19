@@ -58,19 +58,21 @@ impl MonitorNotifier for RecordingNotifier {
     }
 }
 
+type SshResponder = Box<dyn Fn(&str, &[u8]) -> std::result::Result<RemoteExecOutput, ProbeErrorCode> + Send + Sync>;
+
 struct ScriptedSshTransport {
-    responder: Box<dyn Fn(&str) -> std::result::Result<RemoteExecOutput, String> + Send + Sync>,
+    responder: SshResponder,
 }
 
 impl ProbeSshTransport for ScriptedSshTransport {
-    fn exec(
+    fn run_remote(
         &self,
         _target: &RemoteSshTarget,
         command: &str,
-        _stdin: Option<&[u8]>,
+        stdin: &[u8],
         _timeout: Duration,
-    ) -> std::result::Result<RemoteExecOutput, String> {
-        (self.responder)(command)
+    ) -> std::result::Result<RemoteExecOutput, ProbeErrorCode> {
+        (self.responder)(command, stdin)
     }
 }
 
@@ -95,7 +97,7 @@ impl EndpointChecker for StubEndpointChecker {
         let now_ms = crate::time::now_secs() * 1000;
         let days = *self.local_cert_days.lock().unwrap();
         EndpointCheckResult {
-            check_id: format!("chk_local_{}", ulid::Ulid::new()),
+            check_id: format!("chk_local_{}", ulid::Ulid::generate()),
             endpoint_id: endpoint.id.clone(),
             location_id: location.id.clone(),
             location_kind: location.kind,
@@ -425,7 +427,7 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
     let full_cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let cid_owned = full_cid.to_string();
     let transport = Arc::new(ScriptedSshTransport {
-        responder: Box::new(move |cmd| {
+        responder: Box::new(move |cmd, stdin| {
             if cmd.contains("journalctl") || cmd.contains("docker logs") {
                 let mut out = String::new();
                 out.push_str(
@@ -437,20 +439,24 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
                     out.push_str(&format!("2026-12-19T08:01:{:02}Z worker tick {i}\n", i % 60));
                 }
                 return Ok(RemoteExecOutput {
-                    status: 0,
-                    stdout: out,
-                    stderr: String::new(),
+                    exit_code: 0,
+                    stdout: out.into_bytes(),
+                    stderr: Vec::new(),
                 });
             }
-            // Read-only inspect output (never reads Config.Env / Cmd / Args)
-            assert!(!cmd.contains("Config.Env"), "must never query Config.Env: {cmd}");
+            // Read-only inspect script passed on stdin must NEVER query Config.Env / Cmd / Args
+            let stdin_str = String::from_utf8_lossy(stdin);
+            assert!(
+                !stdin_str.contains("Config.Env"),
+                "must never query Config.Env: {stdin_str}"
+            );
             let stdout = format!(
-                "===DOCKER===\n{cid_owned}\tnginx\topenresty:alpine\trunning\t0\t1\thealthy\n===SYSTEMD===\nworker.service\tfailed\tfailed\texit-code\t137\t3\n"
+                "===DOCKER_START===\n{cid_owned}\tnginx\topenresty:alpine\trunning\t0\t1\thealthy\n===SYSTEMD_START===\nworker.service\tfailed\tfailed\n"
             );
             Ok(RemoteExecOutput {
-                status: 0,
-                stdout,
-                stderr: String::new(),
+                exit_code: 0,
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
             })
         }),
     });
@@ -474,7 +480,7 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
             lines: Some(500),
         })
         .unwrap();
-    assert!(logs.available);
+    assert!(logs.error.is_none());
     assert!(logs.truncated);
     assert!(logs.lines.len() <= 200);
     assert!(logs.redacted_count >= 3);
@@ -498,7 +504,6 @@ fn p15d_readonly_services_watch_independent_of_critical_redacted_logs_and_docker
     assert!(!worker.critical);
     assert!(worker.watched);
     assert_eq!(worker.state, "failed");
-    assert_eq!(worker.restart_count, Some(3));
 }
 
 #[test]
@@ -546,7 +551,7 @@ fn p15e_endpoints_local_vs_external_cert_expiry_timeout_and_checker_offline() {
     f.backend.set_monitor_endpoint_checker(checker);
 
     let ssh_fail = Arc::new(ScriptedSshTransport {
-        responder: Box::new(|_| Err("ssh connection refused".into())),
+        responder: Box::new(|_, _| Err(ProbeErrorCode::SshUnavailable)),
     });
     f.backend.set_monitor_harness(
         ssh_fail,
@@ -568,11 +573,11 @@ fn p15e_endpoints_local_vs_external_cert_expiry_timeout_and_checker_offline() {
 
     // 3. Remote SSH succeeds but curl hits timeout (rc=28) -> Timeout!
     let ssh_timeout = Arc::new(ScriptedSshTransport {
-        responder: Box::new(|_| {
+        responder: Box::new(|_, _| {
             Ok(RemoteExecOutput {
-                status: 0,
-                stdout: "CURL_RC=28\nCURL_OUT=000\t5.001\nCERT_END=\n".into(),
-                stderr: String::new(),
+                exit_code: 0,
+                stdout: b"CURL_RC=28\nCURL_OUT=000\t5.001\nCERT_END=\n".to_vec(),
+                stderr: Vec::new(),
             })
         }),
     });

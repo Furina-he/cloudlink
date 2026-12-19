@@ -161,7 +161,7 @@ pub fn evaluate_monitor_alerts(
                 MonitorEventSeverity::Info
             };
             let alert = MonitorAlert {
-                id: format!("alt_{}", Ulid::new()),
+                id: format!("alt_{}", Ulid::generate()),
                 asset_id: asset_id.to_string(),
                 asset_name: asset_name.to_string(),
                 event_id: last.event_id.clone(),
@@ -189,7 +189,7 @@ pub fn evaluate_monitor_alerts(
                     continue;
                 }
                 let marker = MonitorAlert {
-                    id: format!("alt_{}", Ulid::new()),
+                    id: format!("alt_{}", Ulid::generate()),
                     asset_id: asset_id.to_string(),
                     asset_name: asset_name.to_string(),
                     event_id: ev.event_id.clone(),
@@ -237,7 +237,7 @@ pub fn evaluate_monitor_alerts(
             // 仍登记当前 event_id 的去重记录（静默，不再次推送桌面通知）
             if ev.event_id != existing.event_id {
                 let shadow = MonitorAlert {
-                    id: format!("alt_{}", Ulid::new()),
+                    id: format!("alt_{}", Ulid::generate()),
                     asset_id: asset_id.to_string(),
                     asset_name: asset_name.to_string(),
                     event_id: ev.event_id.clone(),
@@ -266,7 +266,7 @@ pub fn evaluate_monitor_alerts(
         }
 
         let alert = MonitorAlert {
-            id: format!("alt_{}", Ulid::new()),
+            id: format!("alt_{}", Ulid::generate()),
             asset_id: asset_id.to_string(),
             asset_name: asset_name.to_string(),
             event_id: ev.event_id.clone(),

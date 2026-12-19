@@ -51,7 +51,7 @@ impl EndpointChecker for SystemEndpointChecker {
         {
             let _ = (endpoint, location);
             return EndpointCheckResult {
-                check_id: format!("chk_{}", Ulid::new()),
+                check_id: format!("chk_{}", Ulid::generate()),
                 endpoint_id: endpoint.id.clone(),
                 location_id: location.id.clone(),
                 location_kind: location.kind,
@@ -87,7 +87,7 @@ impl EndpointChecker for SystemEndpointChecker {
 fn run_real_local_http_check(endpoint: &MonitorEndpoint, location: &EndpointCheckLocation) -> EndpointCheckResult {
     let checked_at_ms = crate::time::now_secs() * 1000;
     let checked_at = crate::time::now_rfc3339();
-    let check_id = format!("chk_{}", Ulid::new());
+    let check_id = format!("chk_{}", Ulid::generate());
 
     let timeout = Duration::from_millis(u64::from(endpoint.timeout_ms.clamp(1_000, 30_000)));
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -242,7 +242,7 @@ pub fn run_remote_probe_endpoint_check(
 ) -> EndpointCheckResult {
     let checked_at_ms = crate::time::now_secs() * 1000;
     let checked_at = crate::time::now_rfc3339();
-    let check_id = format!("chk_{}", Ulid::new());
+    let check_id = format!("chk_{}", Ulid::generate());
 
     if !is_valid_endpoint_url(&endpoint.url) {
         return EndpointCheckResult {
@@ -294,9 +294,14 @@ pub fn run_remote_probe_endpoint_check(
          else echo \"NO_CURL\"; fi\n{cert_snippet}"
     );
 
-    match transport.run_remote(target, "sh -s", Some(script.as_bytes()), Duration::from_secs(u64::from(timeout_secs) + 8)) {
+    match transport.run_remote(
+        target,
+        "sh -s",
+        script.as_bytes(),
+        Duration::from_secs(u64::from(timeout_secs) + 8),
+    ) {
         Ok(out) => {
-            if out.status == 255 {
+            if out.exit_code == 255 {
                 // OpenSSH transport failure => checker offline, NOT target failure!
                 return EndpointCheckResult {
                     check_id,
@@ -314,7 +319,8 @@ pub fn run_remote_probe_endpoint_check(
                     checked_at_ms,
                 };
             }
-            parse_remote_endpoint_output(endpoint, location, &out.stdout, check_id, checked_at, checked_at_ms)
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            parse_remote_endpoint_output(endpoint, location, &stdout_str, check_id, checked_at, checked_at_ms)
         }
         Err(_) => EndpointCheckResult {
             check_id,

@@ -308,12 +308,13 @@ pub fn inspect_server_services(
         && let Ok(out) = tx.run_remote(
             tgt,
             "sh -s",
-            Some(build_readonly_service_inspect_script().as_bytes()),
+            build_readonly_service_inspect_script().as_bytes(),
             Duration::from_secs(15),
         )
-        && out.status == 0
+        && out.exit_code == 0
     {
-        let (c, da, dr, u, _sa) = parse_readonly_service_inspect_output(&out.stdout);
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        let (c, da, dr, u, _sa) = parse_readonly_service_inspect_output(&stdout_str);
         ssh_containers = c;
         ssh_docker_avail = da;
         ssh_docker_reason = dr;
@@ -530,13 +531,14 @@ pub fn fetch_readonly_service_logs(
         }
     };
 
-    match transport.run_remote(target, &remote_cmd, None, Duration::from_secs(12)) {
+    match transport.run_remote(target, &remote_cmd, &[], Duration::from_secs(12)) {
         Ok(out) => {
-            let combined = if out.stdout.is_empty() {
-                out.stderr
+            let combined_bytes = if out.stdout.is_empty() {
+                &out.stderr
             } else {
-                out.stdout
+                &out.stdout
             };
+            let combined = String::from_utf8_lossy(combined_bytes);
             let mut lines = Vec::new();
             let mut total_bytes = 0usize;
             let mut truncated = false;
@@ -552,12 +554,12 @@ pub fn fetch_readonly_service_logs(
                 total_bytes += clean.len() + 1;
                 lines.push(clean);
             }
-            let error = if out.status != 0 {
+            let error = if out.exit_code != 0 {
                 let lower = combined.to_ascii_lowercase();
                 if lower.contains("permission denied") {
                     Some("permission-denied".into())
                 } else {
-                    Some(format!("exit-status-{}", out.status))
+                    Some(format!("exit-status-{}", out.exit_code))
                 }
             } else {
                 None
