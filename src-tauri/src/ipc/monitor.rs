@@ -789,31 +789,34 @@ impl Backend {
             return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
         }
         let now = crate::time::now_rfc3339();
-        let db = self.database()?;
-        let existing = req
-            .id
-            .as_deref()
-            .map(|id| db.get_monitor_endpoint(id))
-            .transpose()?
-            .flatten();
-        let ep = MonitorEndpoint {
-            id: existing
-                .as_ref()
-                .map(|e| e.id.clone())
-                .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::generate())),
-            name: name.to_string(),
-            url: url.to_string(),
-            asset_id: req.asset_id,
-            project_id: req.project_id,
-            expected_status: req.expected_status.unwrap_or(200).clamp(100, 599),
-            timeout_ms: req.timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000),
-            interval_secs: req.interval_secs.unwrap_or(300).clamp(30, 3_600),
-            locations: req.locations,
-            enabled: req.enabled,
-            created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now.clone()),
-            updated_at: now,
+        let ep = {
+            let db = self.database()?;
+            let existing = req
+                .id
+                .as_deref()
+                .map(|id| db.get_monitor_endpoint(id))
+                .transpose()?
+                .flatten();
+            let ep = MonitorEndpoint {
+                id: existing
+                    .as_ref()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(|| format!("ep_{}", ulid::Ulid::generate())),
+                name: name.to_string(),
+                url: url.to_string(),
+                asset_id: req.asset_id,
+                project_id: req.project_id,
+                expected_status: req.expected_status.unwrap_or(200).clamp(100, 599),
+                timeout_ms: req.timeout_ms.unwrap_or(10_000).clamp(1_000, 30_000),
+                interval_secs: req.interval_secs.unwrap_or(300).clamp(30, 3_600),
+                locations: req.locations,
+                enabled: req.enabled,
+                created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now.clone()),
+                updated_at: now,
+            };
+            db.put_monitor_endpoint(&ep)?;
+            ep
         };
-        db.put_monitor_endpoint(&ep)?;
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorEndpointSaved,
@@ -825,11 +828,14 @@ impl Backend {
     }
 
     pub fn delete_monitor_endpoint(&self, id: &str) -> Result<()> {
-        let db = self.database()?;
-        let existing = db.get_monitor_endpoint(id)?;
-        if !db.delete_monitor_endpoint(id)? {
-            return Err(AppError::ipc(IpcErrorId::NotFound));
-        }
+        let existing = {
+            let db = self.database()?;
+            let existing = db.get_monitor_endpoint(id)?;
+            if !db.delete_monitor_endpoint(id)? {
+                return Err(AppError::ipc(IpcErrorId::NotFound));
+            }
+            existing
+        };
         if let Some(ep) = existing {
             self.activity(
                 ActivityKind::Monitor,
@@ -899,19 +905,22 @@ impl Backend {
 
     pub fn set_monitor_hub_sync(&self, req: SetMonitorHubSyncRequest) -> Result<MonitorHubSyncConfig> {
         let server = self.require_server(&req.asset_id)?;
-        let db = self.database()?;
-        let mut status = db
-            .get_server_monitor(&server.id)?
-            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
-        status.hub_sync_enabled = req.enabled;
-        status.updated_at = crate::time::now_rfc3339();
-        db.put_server_monitor(&status)?;
+        let (status, cfg) = {
+            let db = self.database()?;
+            let mut status = db
+                .get_server_monitor(&server.id)?
+                .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+            status.hub_sync_enabled = req.enabled;
+            status.updated_at = crate::time::now_rfc3339();
+            db.put_server_monitor(&status)?;
 
-        let mut cfg = db.get_monitor_hub_sync_config(&server.id)?;
-        let (ev_wm, r_wm) = db.get_monitor_hub_sync_watermarks(&server.id)?;
-        cfg.hub_sync_enabled = req.enabled;
-        cfg.offline_visible = req.enabled;
-        db.put_monitor_hub_sync_config(&cfg, ev_wm, r_wm)?;
+            let mut cfg = db.get_monitor_hub_sync_config(&server.id)?;
+            let (ev_wm, r_wm) = db.get_monitor_hub_sync_watermarks(&server.id)?;
+            cfg.hub_sync_enabled = req.enabled;
+            cfg.offline_visible = req.enabled;
+            db.put_monitor_hub_sync_config(&cfg, ev_wm, r_wm)?;
+            (status, cfg)
+        };
         self.emit_monitor_changed(&status);
         self.activity(
             ActivityKind::Monitor,
@@ -931,29 +940,32 @@ impl Backend {
 
     pub fn confirm_monitor_cloud_link(&self, req: ConfirmCloudLinkRequest) -> Result<MonitorCloudLink> {
         let server = self.require_server(&req.asset_id)?;
-        let db = self.database()?;
-        let cli_asset = db.require_asset(&req.cli_asset_id)?;
-        let Asset::Cli(cli) = cli_asset else {
-            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+        let link = {
+            let db = self.database()?;
+            let cli_asset = db.require_asset(&req.cli_asset_id)?;
+            let Asset::Cli(cli) = cli_asset else {
+                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            };
+            let now = crate::time::now_rfc3339();
+            let link = MonitorCloudLink {
+                asset_id: server.id.clone(),
+                cli_asset_id: cli.id.clone(),
+                provider: cli.cli_provider.as_str().to_string(),
+                account: cli.account.clone(),
+                instance_id: req.instance_id.trim().to_string(),
+                instance_name: req.instance_name.trim().to_string(),
+                region: req.region,
+                shape: req.shape,
+                lifecycle_state: req.lifecycle_state,
+                confirmed_at: now.clone(),
+                last_checked_at: Some(now),
+            };
+            if link.instance_id.is_empty() || link.instance_name.is_empty() {
+                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            }
+            db.put_monitor_cloud_link(&link)?;
+            link
         };
-        let now = crate::time::now_rfc3339();
-        let link = MonitorCloudLink {
-            asset_id: server.id.clone(),
-            cli_asset_id: cli.id.clone(),
-            provider: cli.cli_provider.as_str().to_string(),
-            account: cli.account.clone(),
-            instance_id: req.instance_id.trim().to_string(),
-            instance_name: req.instance_name.trim().to_string(),
-            region: req.region,
-            shape: req.shape,
-            lifecycle_state: req.lifecycle_state,
-            confirmed_at: now.clone(),
-            last_checked_at: Some(now),
-        };
-        if link.instance_id.is_empty() || link.instance_name.is_empty() {
-            return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
-        }
-        db.put_monitor_cloud_link(&link)?;
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorCloudLinked,
@@ -966,8 +978,10 @@ impl Backend {
 
     pub fn remove_monitor_cloud_link(&self, asset_id: &str) -> Result<()> {
         let server = self.require_server(asset_id)?;
-        let db = self.database()?;
-        let _ = db.delete_monitor_cloud_link(&server.id)?;
+        {
+            let db = self.database()?;
+            let _ = db.delete_monitor_cloud_link(&server.id)?;
+        }
         self.activity(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorCloudUnlinked,

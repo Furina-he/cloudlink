@@ -261,7 +261,11 @@ pub fn evaluate_monitor_alerts(
                 db.upsert_monitor_alert(&shadow)?;
             }
             outcome.coalesced_count += 1;
-            outcome.created_or_updated.push(existing);
+            if let Some(slot) = outcome.created_or_updated.iter_mut().find(|a| a.id == existing.id) {
+                *slot = existing;
+            } else {
+                outcome.created_or_updated.push(existing);
+            }
             continue;
         }
 
