@@ -112,6 +112,12 @@ jobs:
           echo "clsudo ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/clsudo-p15a >/dev/null
           sudo chmod 0440 /etc/sudoers.d/clsudo-p15a
 
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
+
           PORT=22229
           cat > "$WORK/sshd/sshd_config" <<EOF
           Port $PORT
@@ -122,11 +128,17 @@ jobs:
           PasswordAuthentication no
           KbdInteractiveAuthentication no
           PubkeyAuthentication yes
+          GSSAPIAuthentication no
+          UseDNS no
           UsePAM yes
           AllowUsers clsudo cluser
           EOF
           sudo /usr/sbin/sshd -f "$WORK/sshd/sshd_config" -E "$WORK/sshd/sshd.log"
-          trap 'sudo kill $(cat "$WORK/sshd/sshd.pid") 2>/dev/null || true; sudo rm -f /etc/sudoers.d/clsudo-p15a' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ] && [ -f "$WORK/sshd/sshd.log" ]; then echo "=== sshd.log ==="; sudo cat "$WORK/sshd/sshd.log" || true; fi; sudo kill $(cat "$WORK/sshd/sshd.pid") 2>/dev/null || true; sudo rm -f /etc/sudoers.d/clsudo-p15a' EXIT
+          for _ in $(seq 1 20); do
+            if [ -s "$WORK/sshd/sshd.pid" ]; then break; fi
+            sleep 0.25
+          done
 
           HOST_PUB=$(cat "$WORK/sshd/host_ed25519.pub")
           printf '[127.0.0.1]:%s %s\n' "$PORT" "$HOST_PUB" > "$WORK/client/known_hosts"

@@ -6,7 +6,9 @@ use cloudlink_core::monitor_contract::{
 };
 
 #[derive(Default)]
-pub struct CollectorState;
+pub struct CollectorState {
+    _unused: (),
+}
 
 pub fn current_arch() -> ProbeArch {
     #[cfg(target_arch = "aarch64")]

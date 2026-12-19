@@ -94,7 +94,8 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
         Err(ProbeErrorCode::ArchMismatch)
     );
     let mut damaged = bin_bytes.clone();
-    damaged[damaged.len() / 2] ^= 0xff;
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 0xff;
     assert_eq!(
         verify_artifact_bytes(&damaged, entry, arch),
         Err(ProbeErrorCode::ArtifactChecksumMismatch)
