@@ -343,8 +343,7 @@ async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<Pro
         (Some(_), None) => true,
         (None, _) => false,
     };
-    let ok = db_schema_version >= 1
-        && db_schema_version <= PROBE_DB_SCHEMA_VERSION
+    let ok = (1..=PROBE_DB_SCHEMA_VERSION).contains(&db_schema_version)
         && sample_count > 0
         && fresh
         && capabilities.listening_sockets == 0;
@@ -657,10 +656,8 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                     .read_to_string(&mut buf)
                     .map_err(|e| format!("read sync request from stdin failed: {e}"))?;
                 buf
-            } else if let Some(j) = request_json {
-                j
             } else {
-                String::new()
+                request_json.unwrap_or_default()
             };
             let req: SyncRequest = if raw_req.trim().is_empty() {
                 SyncRequest::default()
