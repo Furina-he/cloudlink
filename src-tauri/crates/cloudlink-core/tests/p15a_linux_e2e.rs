@@ -389,6 +389,26 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
             128,
             None,
         );
+        if user_install.status.state != ProbeLifecycleState::Running {
+            let st = Command::new("sudo")
+                .args(["systemctl", "status", &format!("user@{cluser_uid}.service"), "--no-pager"])
+                .output();
+            let ls = Command::new("sudo")
+                .args(["ls", "-la", &format!("/run/user/{cluser_uid}")])
+                .output();
+            let diag = transport.run_remote(
+                &nosudo_target,
+                "sh -c 'echo ENV_XDG=$XDG_RUNTIME_DIR ENV_DBUS=$DBUS_SESSION_BUS_ADDRESS; export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; systemctl --user show-environment 2>&1; echo RC=$?; systemctl --user status --no-pager 2>&1 || true'",
+                &[],
+                Duration::from_secs(10),
+            );
+            eprintln!(
+                "=== cluser systemd --user diagnostic ===\nuser@uid status: {:?}\n/run/user/uid: {:?}\nssh diag: {:?}",
+                st.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
+                ls.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
+                diag.map(|o| (o.exit_code, String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
+            );
+        }
         assert_eq!(
             user_install.status.state,
             ProbeLifecycleState::Running,
