@@ -10,9 +10,10 @@
 use std::io::Cursor;
 
 use cloudlink_core::monitor_contract::{
-    CollectionGap, HostSample, MetricLayer, MonitorEvent, MonitorEventKind, MonitorEventSeverity,
-    PROBE_DEFAULT_BUDGET_BYTES, ProbeCapabilities, ProbeCapabilityAvailability, ServiceStateRecord,
-    SyncNdjsonFrame, SyncRequest, SyncStreamKind, SyncStreamRequest,
+    CollectionGap, ContainerSample, HostSample, MetricLayer, MonitorEvent, MonitorEventKind,
+    MonitorEventSeverity, PROBE_DEFAULT_BUDGET_BYTES, ProbeCapabilities,
+    ProbeCapabilityAvailability, ServiceStateRecord, SyncNdjsonFrame, SyncRequest, SyncStreamKind,
+    SyncStreamRequest,
 };
 use cloudlink_probe::anomaly::HostAnomalyTracker;
 use cloudlink_probe::cgroup::{CgroupTracker, RawContainerReading};
@@ -464,26 +465,56 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
     assert_eq!(cov7.retention_days, 7);
     assert!(cov7.host_5m_start_ms.unwrap() >= now_ms - 7 * DAY_MS - 300_000);
 
-    // 3. Extend retention 7d -> 90d allows data older than 30d to survive subsequent maintenance
+    // 3. Extend retention 7d -> 90d and advance controlled clock forward by 55 days:
+    //    the 5m rollup from `now_ms - 2d` ages to 57 days old (> default 30d) and must survive under 90d retention.
+    let surviving_ts = now_ms - 2 * DAY_MS;
     storage.set_policy(90, None).expect("set_policy 90d");
-    let old_60d_ts = now_ms - 60 * DAY_MS;
+    let future_ms = now_ms + 55 * DAY_MS;
     storage
         .commit_telemetry(
-            &[make_host_sample(old_60d_ts, "boot-old", 100, 15.0, 30.0)],
+            &[make_host_sample(future_ms, "boot-1", 5_000_000, 18.0, 34.0)],
             &[],
             &[],
             &[],
             &[],
         )
-        .expect("insert 60d old");
-    // Materialize into 5m before time pruning removes raw > 24h
-    storage.run_maintenance(now_ms, 15).expect("maint 90d");
+        .expect("commit future host sample");
+    storage.run_maintenance(future_ms, 15).expect("maint 90d");
+    let cov90 = storage.coverage_info().expect("cov90");
+    assert_eq!(cov90.retention_days, 90);
     let r5 = storage
-        .load_host_rollups_range(MetricLayer::Rollup5m, old_60d_ts - 600_000, old_60d_ts + 600_000)
-        .expect("load 60d rollup");
-    assert!(!r5.is_empty(), "90d retention must preserve 60-day-old 5m rollup");
+        .load_host_rollups_range(
+            MetricLayer::Rollup5m,
+            surviving_ts - 600_000,
+            surviving_ts + 600_000,
+        )
+        .expect("load 57d rollup");
+    assert!(
+        !r5.is_empty(),
+        "90d retention must preserve 57-day-old 5m rollup after forward clock advance"
+    );
 
     // 4. Tight space budget eviction (PRD §8.9 #4 priority): containers & old raw evicted first, recent critical events preserved!
+    let mut bulk_containers = Vec::with_capacity(800);
+    for i in 0..800i64 {
+        let ts = future_ms - (800 - i) * 15_000;
+        let idx = i % 4;
+        bulk_containers.push(ContainerSample {
+            sample_id: format!("ctr-bulk-{idx}-{ts}"),
+            container_id: format!("cccc{:060x}", idx),
+            cgroup_path: format!("system.slice/docker-cccc{idx}.scope"),
+            source: "cgroup-v2".into(),
+            collected_at: cloudlink_core::time::format_rfc3339(ts / 1000),
+            collected_at_ms: ts,
+            cpu_usage_pct: Some(14.0),
+            mem_used_bytes: 96_000_000,
+            mem_limit_bytes: Some(512_000_000),
+            oom_kill_count: 0,
+            io_read_bytes_per_sec: Some(1024.0),
+            io_write_bytes_per_sec: Some(2048.0),
+            counter_reset: false,
+        });
+    }
     let critical_recent = MonitorEvent {
         event_id: "evt:critical:must-survive".into(),
         seq: 0,
@@ -492,8 +523,8 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
         subject_type: "host".into(),
         subject_id: "host".into(),
         source: "probe".into(),
-        observed_at: cloudlink_core::time::format_rfc3339(now_ms / 1000),
-        observed_at_ms: now_ms,
+        observed_at: cloudlink_core::time::format_rfc3339(future_ms / 1000),
+        observed_at_ms: future_ms,
         summary: "host-oom".into(),
         detail: Some("delta=1".into()),
         value: Some(1.0),
@@ -501,19 +532,25 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
         resolved_at_ms: None,
     };
     storage
-        .commit_telemetry(&[], &[], &[], &[critical_recent], &[])
-        .expect("commit recent critical event");
+        .commit_telemetry(&[], &bulk_containers, &[], &[critical_recent], &[])
+        .expect("commit recent container samples and critical event");
 
     let current_bytes = disk_usage_bytes(&db_path);
     // Force budget below current disk usage to trigger multi-step eviction
     storage
-        .set_budget_bytes_raw((current_bytes / 2).max(65_536))
+        .set_budget_bytes_raw(((current_bytes * 60) / 100).max(65_536))
         .expect("tight budget");
     let evict_stats = storage
-        .run_maintenance(now_ms, 15)
+        .run_maintenance(future_ms, 15)
         .expect("tight budget maint");
     assert!(evict_stats.trimmed_by_budget, "expected budget trimming");
     assert!(evict_stats.budget_evicted_rows > 0);
+    assert_eq!(
+        evict_stats.eviction_stages.first().map(String::as_str),
+        Some("evicted-container-raw"),
+        "PRD §8.9 #4 requires evicting container raw samples first, got {:?}",
+        evict_stats.eviction_stages
+    );
     let cov_trimmed = storage.coverage_info().expect("cov trimmed");
     assert!(cov_trimmed.trimmed_by_budget);
 
