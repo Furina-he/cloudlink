@@ -590,7 +590,7 @@ impl Db {
                     asset_id,
                     ev.observed_at_ms,
                     ev.event_id,
-                    ev.seq as i64,
+                    ev.seq,
                     ev.kind.as_str(),
                     ev.severity.as_str(),
                     to_json(ev)?
@@ -605,7 +605,7 @@ impl Db {
                     gap.start_ms,
                     gap.end_ms,
                     gap.gap_id,
-                    gap.seq as i64,
+                    gap.seq,
                     to_json(gap)?
                 ],
             )?;

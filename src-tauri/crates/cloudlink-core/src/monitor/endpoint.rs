@@ -49,8 +49,7 @@ impl EndpointChecker for SystemEndpointChecker {
     fn check_local(&self, endpoint: &MonitorEndpoint, location: &EndpointCheckLocation) -> EndpointCheckResult {
         #[cfg(test)]
         {
-            let _ = (endpoint, location);
-            return EndpointCheckResult {
+            EndpointCheckResult {
                 check_id: format!("chk_{}", Ulid::generate()),
                 endpoint_id: endpoint.id.clone(),
                 location_id: location.id.clone(),
@@ -64,7 +63,7 @@ impl EndpointChecker for SystemEndpointChecker {
                 error: Some("test-harness-network-disabled".into()),
                 checked_at: crate::time::now_rfc3339(),
                 checked_at_ms: crate::time::now_secs() * 1000,
-            };
+            }
         }
         #[cfg(not(test))]
         {
