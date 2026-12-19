@@ -202,8 +202,12 @@ SYSTEMD_SYSTEM=0
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   SYSTEMD_SYSTEM=1
 fi
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_VAL}"
-if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+if [ -d "/run/user/$UID_VAL" ]; then
+  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
+else
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_VAL}"
+fi
+if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fi
 SYSTEMD_USER=0
@@ -657,8 +661,13 @@ umask 077
 STAGE_DIR='{staged_dir}'
 STAGE_BIN='{staged_bin}'
 trap 'rm -rf -- "$STAGE_DIR"' EXIT
-export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
-if [ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+UID_VAL=$(id -u)
+if [ -d "/run/user/$UID_VAL" ]; then
+  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
+else
+  export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$UID_VAL}}"
+fi
+if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fi
 BASE="${{HOME}}/.local/share/cloudlink-probe"
@@ -857,8 +866,13 @@ echo "CLOUDLINK_STOPPED=1"
 CLOUDLINK_SYS_STOP
 "#),
         ProbeServiceScope::User => Ok(r#"set -eu
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+UID_VAL=$(id -u)
+if [ -d "/run/user/$UID_VAL" ]; then
+  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
+else
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_VAL}"
+fi
+if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fi
 MARKER="${HOME}/.local/share/cloudlink-probe/.cloudlink.json"
@@ -939,8 +953,13 @@ CLOUDLINK_SYS_UNINSTALL
         )),
         ProbeServiceScope::User => Ok(format!(
             r#"set -eu
-export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
-if [ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+UID_VAL=$(id -u)
+if [ -d "/run/user/$UID_VAL" ]; then
+  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
+else
+  export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$UID_VAL}}"
+fi
+if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fi
 BASE="${{HOME}}/.local/share/cloudlink-probe"
