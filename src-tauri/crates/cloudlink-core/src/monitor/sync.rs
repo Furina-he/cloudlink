@@ -164,6 +164,7 @@ where
                     reset_reason,
                     ..
                 } => {
+                    let coverage = *coverage;
                     if let Some(pinned) = pinned_identity.as_deref()
                         && !pinned.is_empty()
                         && !host_identity.is_empty()
@@ -246,6 +247,7 @@ where
                     active_services,
                     active_containers,
                 } => {
+                    let report = *report;
                     if let Some(pinned) = pinned_identity.as_deref()
                         && let Some(rep_id) = report.host_identity.as_deref()
                         && !pinned.is_empty()

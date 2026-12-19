@@ -215,7 +215,7 @@ impl ProbeSshTransport for StreamingMockTransport {
             probe_version: "0.9.0".into(),
             protocol_version: PROBE_PROTOCOL_VERSION,
             rollup_revision: ds.rollup_revision,
-            coverage: coverage.clone(),
+            coverage: Box::new(coverage.clone()),
             reset_streams: reset_streams.clone(),
             reset_reason,
         };
@@ -241,7 +241,7 @@ impl ProbeSshTransport for StreamingMockTransport {
                 coverage: Some(coverage.clone()),
             };
             let snap = SyncNdjsonFrame::Snapshot {
-                report,
+                report: Box::new(report),
                 recent_events: ds.events.iter().rev().take(2).cloned().collect(),
                 active_services: ds.services.iter().rev().take(2).cloned().collect(),
                 active_containers: Vec::new(),

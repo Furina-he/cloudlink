@@ -743,7 +743,7 @@ pub enum SyncNdjsonFrame {
         probe_version: String,
         protocol_version: u32,
         rollup_revision: u64,
-        coverage: MonitorCoverageInfo,
+        coverage: Box<MonitorCoverageInfo>,
         #[serde(default)]
         reset_streams: Vec<SyncStreamKind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -751,7 +751,7 @@ pub enum SyncNdjsonFrame {
     },
     #[serde(rename_all = "camelCase")]
     Snapshot {
-        report: ProbeHealthReport,
+        report: Box<ProbeHealthReport>,
         #[serde(default)]
         recent_events: Vec<MonitorEvent>,
         #[serde(default)]

@@ -1411,7 +1411,7 @@ impl ProbeStorage {
             probe_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: PROBE_PROTOCOL_VERSION,
             rollup_revision,
-            coverage: coverage.clone(),
+            coverage: Box::new(coverage.clone()),
             reset_streams: reset_streams.clone(),
             reset_reason: reset_reason.clone(),
         };
@@ -1439,7 +1439,7 @@ impl ProbeStorage {
                 coverage: Some(coverage.clone()),
             };
             let snap_frame = SyncNdjsonFrame::Snapshot {
-                report,
+                report: Box::new(report),
                 recent_events: self.recent_events(50)?,
                 active_services: self.latest_service_states()?,
                 active_containers: self.latest_container_samples()?,
