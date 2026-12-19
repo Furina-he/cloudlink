@@ -1180,8 +1180,8 @@ pub fn dispatch_tool_call(
             let ops = db_guard
                 .list_operations(&OperationQuery {
                     asset_id: filter_asset.map(String::from),
-                    before: None,
                     limit,
+                    ..Default::default()
                 })
                 .unwrap_or_default();
             let filtered: Vec<Value> = ops

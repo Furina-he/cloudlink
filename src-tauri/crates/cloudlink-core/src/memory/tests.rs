@@ -1061,9 +1061,8 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
 
     let mut unrelated = db
         .list_operations(&crate::model::guard::OperationQuery {
-            asset_id: None,
-            before: None,
             limit: 1,
+            ..Default::default()
         })
         .unwrap()
         .remove(0);

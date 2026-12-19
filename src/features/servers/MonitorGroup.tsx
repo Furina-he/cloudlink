@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
+import { sampleSummary } from "@/features/health/formatters"
 import { copy } from "@/lib/copy"
 import { formatBytes, formatRelative } from "@/lib/format"
 import { useMonitorStore } from "@/stores/monitor"
@@ -45,11 +46,6 @@ function stateTone(state: ProbeLifecycleState): DotTone {
     case "disabled":
       return "off"
   }
-}
-
-function pct(used: number, total: number): string {
-  if (!total || total <= 0) return "—"
-  return `${Math.round((used / total) * 100)}%`
 }
 
 function defaultStatus(assetId: string): ServerMonitorStatus {
@@ -221,13 +217,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
   }
 
   const sample = monitor.lastSample
-  const sampleLine = sample
-    ? m.sampleSummary(
-        sample.cpuUsagePct != null ? `${sample.cpuUsagePct.toFixed(1)}%` : "—",
-        `${formatBytes(sample.memUsedBytes)} / ${formatBytes(sample.memTotalBytes)} (${pct(sample.memUsedBytes, sample.memTotalBytes)})`,
-        pct(sample.diskRootUsedBytes, sample.diskRootTotalBytes)
-      )
-    : null
+  const sampleLine = sample ? sampleSummary(sample) : null
 
   const coverage = monitor.coverage ?? history?.coverage
   const coverageSpanDays =

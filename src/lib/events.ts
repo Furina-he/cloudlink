@@ -95,6 +95,9 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
         useMonitorStore.getState()._onChanged(payload.status)
       }
     }),
+    listen("monitor://endpoint", () => {
+      void useMonitorStore.getState().loadEndpoints().catch(() => undefined)
+    }),
     listen<MonitorAlertEvent>("monitor://alert", ({ payload }) => {
       if (newer("monitor/alerts", payload.revision)) {
         useMonitorStore.getState()._onAlerts(payload.alerts)

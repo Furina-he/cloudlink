@@ -753,7 +753,7 @@ fn p15g_oci_dedup_dual_truth_cross_account_event_context_and_zero_auto_recompile
     let now_iso = crate::time::format_rfc3339(now_secs);
     {
         let db = f.backend.database().unwrap();
-        db.add_operation(&Operation {
+        let op = Operation {
             id: "op_window_1".into(),
             asset_id: srv1_id.clone(),
             env_id: EnvId::windows(),
@@ -778,8 +778,32 @@ fn p15g_oci_dedup_dual_truth_cross_account_event_context_and_zero_auto_recompile
             workspace_id: None,
             diff: None,
             return_scope: None,
-        })
-        .unwrap();
+        };
+        db.add_operation(&op).unwrap();
+        for i in 0..101 {
+            db.add_operation(&Operation {
+                id: format!("later_{i:03}"),
+                at: crate::time::format_rfc3339(now_secs + 3600),
+                ..op.clone()
+            })
+            .unwrap();
+        }
+        let mut query = crate::model::guard::OperationQuery {
+            asset_id: Some(srv1_id.clone()),
+            from_ms: Some(now_ms - 1_800_000),
+            to_ms: Some(now_ms + 1_800_000),
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(db.list_operations(&query).unwrap(), vec![op.clone()]);
+        query.to_ms = None;
+        let page = db.list_operations(&query).unwrap();
+        query.before = Some(page[99].at.clone());
+        query.before_id = Some(page[99].id.clone());
+        let remaining = db.list_operations(&query).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, "later_000");
+        assert_eq!(remaining[1].id, op.id);
         db.upsert_memory_entry_synced(&MemoryEntry {
             id: "mem_srv1_runbook".into(),
             scope: MemoryScope::Asset,

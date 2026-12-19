@@ -107,6 +107,7 @@ const DEFAULT_ALERT_PREFS: MonitorAlertPrefs = {
 }
 
 export const useMonitorStore = create<MonitorState>()((set, get) => {
+  const historyRequests = new Map<string, MonitorHistoryQuery>()
   const runBusy = async <T,>(assetId: string, action: MonitorBusyAction, work: () => Promise<T>): Promise<T> => {
     set((s) => ({ busyByAssetId: { ...s.busyByAssetId, [assetId]: action } }))
     try {
@@ -209,8 +210,12 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
       }),
 
     loadHistory: async (query) => {
+      historyRequests.set(query.assetId, query)
       const history = await ipc.queryServerMonitorHistory(query)
-      set((s) => ({ historyByAssetId: { ...s.historyByAssetId, [query.assetId]: history } }))
+      if (historyRequests.get(query.assetId) === query) {
+        set((s) => ({ historyByAssetId: { ...s.historyByAssetId, [query.assetId]: history } }))
+        historyRequests.delete(query.assetId)
+      }
       return history
     },
 
@@ -233,7 +238,10 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         const res = await ipc.uninstallServerMonitor(req)
         set((s) => {
           const nextHistory = { ...s.historyByAssetId }
-          if (req.purgeHistory) delete nextHistory[req.assetId]
+          if (req.purgeHistory) {
+            historyRequests.delete(req.assetId)
+            delete nextHistory[req.assetId]
+          }
           return {
             byAssetId: { ...s.byAssetId, [req.assetId]: res.status },
             historyByAssetId: nextHistory,
@@ -247,6 +255,7 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         const res = await ipc.purgeServerMonitorHistory(assetId)
         set((s) => {
           const nextHistory = { ...s.historyByAssetId }
+          historyRequests.delete(assetId)
           delete nextHistory[assetId]
           return {
             byAssetId: { ...s.byAssetId, [assetId]: res.status },

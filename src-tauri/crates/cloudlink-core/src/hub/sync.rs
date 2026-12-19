@@ -115,9 +115,8 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
 
     let operations = db
         .list_operations(&crate::model::guard::OperationQuery {
-            asset_id: None,
-            before: None,
             limit: 200,
+            ..Default::default()
         })?
         .into_iter()
         .filter(|op| allowed_assets.contains(&op.asset_id))
@@ -287,9 +286,8 @@ pub fn build_hub_delta(db: &Db, now_iso: &str) -> Result<HubSyncDelta> {
         }
     }
     let operations = db.list_operations(&crate::model::guard::OperationQuery {
-        asset_id: None,
-        before: None,
         limit: 200,
+        ..Default::default()
     })?;
     Ok(HubSyncDelta {
         monitor_page_id: None,

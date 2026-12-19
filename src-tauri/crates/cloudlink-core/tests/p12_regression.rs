@@ -595,9 +595,8 @@ fn external_infra_query_releases_db_lock_and_links_operation_to_task_detail() {
     let db = ctx.db.lock().unwrap();
     let ops = db
         .list_operations(&OperationQuery {
-            asset_id: None,
-            before: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(ops[0].task_id.as_deref(), Some(tid.as_str()));

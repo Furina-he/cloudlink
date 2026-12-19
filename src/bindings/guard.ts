@@ -79,6 +79,9 @@ export interface OperationQuery {
   assetId?: string
   /** 返回 at 早于它的记录，分页用 */
   before?: string
+  beforeId?: string
+  fromMs?: number
+  toMs?: number
   limit: number
 }
 

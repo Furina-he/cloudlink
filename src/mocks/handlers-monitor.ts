@@ -129,6 +129,13 @@ function ensureHealthShowcaseSeed() {
       watched: true,
       updatedAt: ts,
     })
+    const operation = db.operations.find((op) => op.assetId === hk.id)
+    if (operation) {
+      db.operations.push({
+        ...operation, id: "op_hk_incident", at: new Date(nowMs - 48 * 300_000).toISOString(),
+        command: "ssh hk-edge 'systemctl status nginx'", decision: "allowed", reasonId: undefined,
+      })
+    }
     mockAlerts.push({
       id: "alt_mock_backfill_1",
       assetId: hk.id,
@@ -731,7 +738,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
         steps: [{ step: "inspect-remote", ok: false, code: "ssh-unavailable", ms: 55 }],
       } satisfies MonitorActionResult
     }
-    const sample = prev.installedVersion ? mockSample("probe", prev.storageBytes ?? 2_480_000) : prev.lastSample
+    const sample = prev.installedVersion && prev.state !== "stopped" ? mockSample("probe", prev.storageBytes ?? 2_480_000) : prev.lastSample
     const next: ServerMonitorStatus = {
       ...prev,
       state: prev.installedVersion ? (prev.state === "stopped" ? "stopped" : "running") : "disabled",
@@ -763,8 +770,17 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     const server = serverById(r.assetId)
     if (!server.connection.verified?.ok) fail("monitor-not-verified")
     const prev = getOrDefault(server.id)
+    if (!prev.enabled || !prev.installedVersion || prev.serviceScope === "none") return fail("monitor-failed")
     const scen = monitorScenario()
     const ts = now()
+    if (prev.state === "stopped") {
+      const status = { ...prev, lastSyncedAt: ts, lastVerifiedAt: ts, updatedAt: ts }
+      saveAndEmit(status)
+      return {
+        assetId: server.id, status, coverage: prev.coverage, realigned: false, snapshotUpdated: true,
+        chunksApplied: 0, recordsApplied: 0, hasMore: false, snapshotMs: 28, totalMs: 84,
+      } satisfies SyncMonitorResult
+    }
     const trimmedByBudget = scen === "budget-trimmed" || Boolean(prev.coverage?.trimmedByBudget)
     const storageBytes = trimmedByBudget ? 122 * 1024 * 1024 : (prev.storageBytes ?? 3_120_000)
     const coverage = buildMockCoverage(
@@ -775,7 +791,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       trimmedByBudget
     )
     const sample = mockSample("probe", storageBytes)
-    const history = buildMockHistory(server.id, coverage, scen === "nocturnal-incident")
+    const history = buildMockHistory(server.id, coverage, scen === "nocturnal-incident" || mockAlerts.some((a) => a.assetId === server.id))
     db.monitorHistoryCache.set(server.id, history)
 
     const next: ServerMonitorStatus = {
@@ -832,11 +848,17 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
         overallCoverageRatio: 0,
       } satisfies MonitorHistoryResponse
     }
+    const hostSeries = cached.hostSeries.filter((p) => p.bucketEndMs > q.fromMs && p.bucketStartMs < q.toMs)
+    const coveredMs = hostSeries.reduce((sum, p) => {
+      const span = Math.min(q.toMs, p.bucketEndMs) - Math.max(q.fromMs, p.bucketStartMs)
+      return sum + span * p.coverageRatio
+    }, 0)
     return {
       ...cached,
       fromMs: q.fromMs,
       toMs: q.toMs,
-      hostSeries: cached.hostSeries.filter((p) => p.bucketStartMs >= q.fromMs && p.bucketStartMs <= q.toMs),
+      hostSeries,
+      overallCoverageRatio: Math.min(1, coveredMs / Math.max(1, q.toMs - q.fromMs)),
       containers: q.includeContainers ? cached.containers : [],
       services: q.includeServices ? cached.services : [],
       events: q.includeEvents
@@ -1109,10 +1131,11 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
   update_docker_events_config: ({ req }) => {
     const r = req as UpdateDockerEventsConfigRequest
     const server = serverById(r.assetId)
-    if (r.enabled && r.source?.toLowerCase().includes("docker.sock")) {
+    if (r.enabled && r.source && r.source !== "journald") {
       fail("settings-invalid")
     }
     const prev = getOrDefault(server.id)
+    if (!prev.installedVersion || prev.state !== "running") return fail("monitor-failed")
     const next: ServerMonitorStatus = {
       ...prev,
       dockerEventsEnabled: r.enabled,
@@ -1271,7 +1294,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       eventId: eventId as string,
       windowFromMs: ms - 30 * 60_000,
       windowToMs: ms + 30 * 60_000,
-      operationsCount: db.operations.filter((o) => o.assetId === assetId).length,
+      operationsCount: db.operations.filter((o) => o.assetId === assetId && Math.abs(Date.parse(o.at) - ms) <= 30 * 60_000).length,
       relatedMemories: mems,
     } satisfies MonitorEventRelatedContext
   },

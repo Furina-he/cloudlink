@@ -30,6 +30,6 @@ export type Operation = { id: string, assetId: string, envId: EnvId, at: string,
 
 export type OperationDecision = "allowed" | "denied";
 
-export type OperationQuery = { assetId?: string, before?: string, limit: number, };
+export type OperationQuery = { assetId?: string, before?: string, beforeId?: string, fromMs?: number, toMs?: number, limit: number, };
 
 export type OperationSource = "hook" | "runner" | "remote-mcp" | "delegated";

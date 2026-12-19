@@ -9,38 +9,65 @@ import type { LoadStatus } from "./assets"
 export const RECENT_LIMIT = 50
 export const FEED_PAGE = 100
 
+interface OperationWindow {
+  fromMs: number
+  toMs: number
+}
+
 interface OperationState {
   recentByAsset: Record<string, Operation[]>
   /** 动态页：全部资源或某项资源的记录，新的在前 */
   feed: Operation[]
   feedAssetId: string | null
+  feedWindow: OperationWindow | null
   feedStatus: LoadStatus
   feedError: IpcError | null
   feedHasMore: boolean
 
   load: (assetId: string) => Promise<void>
   /** more 为 true 时接着上一页往后读 */
-  loadFeed: (assetId: string | null, more?: boolean) => Promise<void>
+  loadFeed: (assetId: string | null, more?: boolean, window?: OperationWindow | null) => Promise<void>
   /** 护栏记录读入后，只刷新已经加载过的那台服务器 */
   _onNew: (assetId: string) => void
 }
+
+let feedRequest = 0
 
 export const useOperationStore = create<OperationState>()((set, get) => ({
   recentByAsset: {},
   feed: [],
   feedAssetId: null,
+  feedWindow: null,
   feedStatus: "idle",
   feedError: null,
   feedHasMore: false,
 
-  loadFeed: async (assetId, more = false) => {
-    const before = more ? get().feed.at(-1)?.at : undefined
-    set({ feedStatus: "loading", feedError: null, feedAssetId: assetId, ...(more ? {} : { feed: get().feedAssetId === assetId ? get().feed : [] }) })
+  loadFeed: async (assetId, more = false, window = null) => {
+    const request = ++feedRequest
+    const current = get()
+    const cursor = more ? current.feed.at(-1) : undefined
+    const feedWindow = more ? current.feedWindow : window
+    const sameFilter = current.feedAssetId === assetId && current.feedWindow === feedWindow
+    set({
+      feedStatus: "loading",
+      feedError: null,
+      feedAssetId: assetId,
+      feedWindow,
+      feed: sameFilter ? current.feed : [],
+      feedHasMore: sameFilter && current.feedHasMore,
+    })
     try {
-      const list = await ipc.listOperations({ assetId: assetId ?? undefined, before, limit: FEED_PAGE })
+      const list = await ipc.listOperations({
+        assetId: assetId ?? undefined,
+        ...feedWindow,
+        before: cursor?.at,
+        beforeId: cursor?.id,
+        limit: FEED_PAGE,
+      })
+      if (request !== feedRequest) return
       set((s) => ({ feed: more ? [...s.feed, ...list] : list, feedHasMore: list.length === FEED_PAGE, feedStatus: "ready" }))
     } catch (e) {
-      set({ feedStatus: "error", feedError: toIpcError(e) })
+      if (request === feedRequest) set({ feedStatus: "error", feedError: toIpcError(e) })
     }
   },
 
@@ -56,8 +83,8 @@ export const useOperationStore = create<OperationState>()((set, get) => ({
   _onNew: (assetId) => {
     if (get().recentByAsset[assetId]) void get().load(assetId)
     // 动态页读过时刷新第一页（筛的是别的资源时不用）
-    const { feedStatus, feedAssetId } = get()
-    if (feedStatus !== "idle" && (feedAssetId === null || feedAssetId === assetId)) void get().loadFeed(feedAssetId)
+    const { feedStatus, feedAssetId, feedWindow } = get()
+    if (feedStatus !== "idle" && (feedAssetId === null || feedAssetId === assetId)) void get().loadFeed(feedAssetId, false, feedWindow)
   },
 }))
 

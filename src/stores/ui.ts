@@ -283,7 +283,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
           healthFocusedEvent: { eventId, observedAtMs },
         })),
       closeHealthServer: () => set({ selectedHealthAssetId: null, healthFocusedEvent: null }),
-      setHealthRange: (healthRange) => set({ healthRange }),
+      setHealthRange: (healthRange) => set({ healthRange, healthFocusedEvent: null }),
       setHealthFocusedEvent: (healthFocusedEvent) => set({ healthFocusedEvent }),
       openTask: (taskId) => {
         const stay = get().view === "activity"

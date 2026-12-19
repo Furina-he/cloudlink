@@ -37,8 +37,13 @@ function dismissNotes(ids: string[]) {
 
 function listOperations(q: OperationQuery) {
   return db.operations
-    .filter((o) => (!q.assetId || o.assetId === q.assetId) && (!q.before || o.at < q.before))
-    .sort((a, b) => b.at.localeCompare(a.at))
+    .filter((o) => {
+      if (q.assetId && o.assetId !== q.assetId) return false
+      if (q.fromMs != null && Date.parse(o.at) < q.fromMs) return false
+      if (q.toMs != null && Date.parse(o.at) > q.toMs) return false
+      return !q.before || o.at < q.before || (o.at === q.before && q.beforeId != null && o.id < q.beforeId)
+    })
+    .sort((a, b) => b.at.localeCompare(a.at) || b.id.localeCompare(a.id))
     .slice(0, q.limit)
 }
 

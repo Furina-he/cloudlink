@@ -62,9 +62,8 @@ fn append(paths: &Paths, op: &Operation) {
 
 fn all(db: &Db) -> Vec<Operation> {
     db.list_operations(&OperationQuery {
-        asset_id: None,
-        before: None,
         limit: 10_000,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -345,8 +344,8 @@ fn recent_queries_return_fifty_and_complete_activity_can_filter_resources() {
     ingest(&paths, &db, &[EnvId::windows()], now).unwrap();
     let query = OperationQuery {
         asset_id: Some(crate::testkit::hk_edge().id),
-        before: None,
         limit: 50,
+        ..Default::default()
     };
     let recent = db.list_operations(&query).unwrap();
     assert_eq!(recent.len(), 50);

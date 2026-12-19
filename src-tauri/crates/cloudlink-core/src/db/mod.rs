@@ -506,13 +506,29 @@ impl Db {
         )? > 0)
     }
 
+    // Operation timestamps are UTC with second precision. Round the inclusive bounds inward.
+    pub fn count_asset_operations(&self, asset_id: &str, from_ms: i64, to_ms: i64) -> Result<u32> {
+        let from = crate::time::format_rfc3339(from_ms.saturating_add(999).div_euclid(1000));
+        let to = crate::time::format_rfc3339(to_ms.div_euclid(1000));
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM operations WHERE asset_id = ?1 AND at BETWEEN ?2 AND ?3",
+            params![asset_id, from, to],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn list_operations(&self, q: &OperationQuery) -> Result<Vec<Operation>> {
+        let from = q.from_ms.map(|ms| crate::time::format_rfc3339(ms.saturating_add(999).div_euclid(1000)));
+        let to = q.to_ms.map(|ms| crate::time::format_rfc3339(ms.div_euclid(1000)));
         let mut stmt = self.conn.prepare(
             "SELECT json FROM operations
-             WHERE (?1 IS NULL OR at < ?1) AND (?2 IS NULL OR asset_id = ?2)
+             WHERE (?1 IS NULL OR at < ?1 OR (at = ?1 AND id < ?4)) AND (?2 IS NULL OR asset_id = ?2)
+             AND at BETWEEN coalesce(?5, '') AND coalesce(?6, '9999-12-31T23:59:59Z')
              ORDER BY at DESC, id DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![q.before, q.asset_id, q.limit], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![q.before, q.asset_id, q.limit, q.before_id, from, to], |r| {
+            r.get::<_, String>(0)
+        })?;
         rows.map(|r| from_json(&r?)).collect()
     }
 

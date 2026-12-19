@@ -177,6 +177,37 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
     expect(errors).toEqual([])
   })
 
+  test("1 小时视图可定位 4 小时前的告警，已读后返回原时间范围", async ({ page }) => {
+    await ready(page, "?monitorScenario=health-showcase")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    const hour = page.getByTestId("health-range-group").getByRole("button", { name: "1 小时" })
+    await hour.click()
+    const alert = page.getByTestId("health-alert-locate-alt_mock_backfill_1")
+    await alert.click()
+    await expect(page.getByTestId("health-timeline-event-evt:mem:ast_hk_edge:1")).toBeFocused()
+    await expect(page.getByTestId("health-located-event-badge")).toBeVisible()
+    await expect(page.getByTestId("health-event-open-operations")).toContainText("（1）")
+    await shot(page, "p15-health-located-event")
+    await page.keyboard.press("Escape")
+    await expect(hour).toHaveAttribute("aria-pressed", "true")
+    await expect(alert).toHaveCount(0)
+  })
+
+  test("事件跳转动态仅展示该服务器前后半小时的记录，可清除筛选", async ({ page }) => {
+    await ready(page, "?monitorScenario=health-showcase")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await page.getByTestId("health-alert-locate-alt_mock_backfill_1").click()
+    await page.getByTestId("health-event-open-operations").click()
+    const log = page.locator("section[aria-labelledby=feed-log]")
+    await expect(log.getByLabel("按资源筛选")).toContainText("香港边缘节点")
+    await expect(log).toContainText("systemctl status nginx")
+    await expect(log).not.toContainText("VACUUM ANALYZE")
+    await shot(page, "p15-health-operation-window")
+    await log.getByRole("button", { name: "清除筛选" }).click()
+    await expect(log.getByTestId("feed-event-window")).toHaveCount(0)
+    await expect(log).toContainText("VACUUM ANALYZE")
+  })
+
   test("未开启持续监测时，键盘读取快照留在总览，单次读数不生成历史曲线", async ({ page }) => {
     await ready(page)
     await page.locator("nav button", { hasText: "运行状况" }).first().click()
@@ -185,6 +216,15 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
     await expect(card).toContainText("SSH 按需快照")
     await expect(card.getByRole("img", { name: /CPU 使用率趋势/ })).toHaveCount(0)
     await expect(page.getByTestId("health-detail-view")).toHaveCount(0)
+    await card.press("Enter")
+    await expect(page.getByTestId("health-detail-sync-btn")).toHaveCount(0)
+    await page.getByTestId("health-detail-snapshot-btn").click()
+    await expect(page.getByTestId("health-detail-view")).toContainText("SSH 按需快照")
+    await expect(page.getByTestId("health-detail-view")).not.toContainText("增量同步」从服务器拉取")
+    await expect(page.getByTestId("health-chart-scrub-region")).toHaveCount(0)
+    await expect(page.getByTestId("health-docker-events-switch")).toBeDisabled()
+    await expect(page.getByTestId("health-detail-snapshot-btn")).toBeEnabled()
+    await shot(page, "p15-health-detail-snapshot")
   })
 
   test("Windows 系统通知被禁用时优雅降级提示并保留应用内事件定位，卡片支持键盘进入", async ({ page }) => {

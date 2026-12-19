@@ -12,7 +12,6 @@ use serde_json::json;
 use super::Backend;
 use crate::error::{AppError, Result};
 use crate::model::asset::{Asset, AuthMethod, ServerAsset};
-use crate::model::guard::OperationQuery;
 use crate::model::memory::MemoryStatus;
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::monitor::{
@@ -1267,18 +1266,10 @@ impl Backend {
         observed_at_ms: i64,
     ) -> Result<MonitorEventRelatedContext> {
         let server = self.require_server(asset_id)?;
-        let window_from_ms = observed_at_ms - 30 * 60_000;
-        let window_to_ms = observed_at_ms + 30 * 60_000;
-        let from_iso = crate::time::format_rfc3339(window_from_ms / 1000);
-        let to_iso = crate::time::format_rfc3339(window_to_ms / 1000);
-
+        let window_from_ms = observed_at_ms.saturating_sub(30 * 60_000);
+        let window_to_ms = observed_at_ms.saturating_add(30 * 60_000);
         let db = self.database()?;
-        let ops = db.list_operations(&OperationQuery {
-            before: None,
-            asset_id: Some(server.id.clone()),
-            limit: 100,
-        })?;
-        let operations_count = ops.iter().filter(|op| op.at >= from_iso && op.at <= to_iso).count() as u32;
+        let operations_count = db.count_asset_operations(&server.id, window_from_ms, window_to_ms)?;
 
         // Gather related project IDs for this server so project-scoped Wiki entries are discoverable too
         let related_project_ids: HashSet<String> = db

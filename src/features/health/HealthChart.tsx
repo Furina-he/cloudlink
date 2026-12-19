@@ -422,10 +422,12 @@ export function LinkedHealthCharts({
               {c.gapNotice(gaps.length)}
             </Badge>
           )}
-          {focusedMeta && (
-            <Badge variant="secondary" className="gap-1" data-testid="health-located-event-badge">
+          {focusedEvent && (
+            <Badge variant="secondary" className="gap-1" data-testid={focusedMeta ? "health-located-event-badge" : undefined}>
               <span>
-                {c.locatedEvent(copy.monitor.eventKindLabel[focusedMeta.kind], formatTime(focusedMeta.observedAt))}
+                {focusedMeta
+                  ? c.locatedEvent(copy.monitor.eventKindLabel[focusedMeta.kind], formatTime(focusedMeta.observedAt))
+                  : formatTime(new Date(focusedEvent.observedAtMs).toISOString())}
               </span>
               <Button
                 variant="ghost"

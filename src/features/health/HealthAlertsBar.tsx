@@ -87,7 +87,6 @@ export function HealthAlertsBar({
                     data-testid={`health-alert-locate-${alert.id}`}
                     onClick={() => {
                       useUIStore.getState().openHealthEvent(alert.assetId, alert.eventId, alert.observedAtMs)
-                      void useMonitorStore.getState().ackAlert(alert.id)
                     }}
                   >
                     <CrosshairIcon data-icon="inline-start" />

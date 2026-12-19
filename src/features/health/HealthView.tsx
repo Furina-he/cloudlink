@@ -1,6 +1,6 @@
 // P15c–g 运行状况主视图（服务器自适应卡片网格、缓存优先首屏、按台增量刷新、关注服务、网站与接口、云平台去重）
 import { ActivityIcon, BellIcon, BoxIcon, ChevronRightIcon, CloudIcon, GlobeIcon, RefreshCwIcon, ServerIcon, TriangleAlertIcon } from "lucide-react"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { CliAsset, ServerAsset } from "@/bindings"
@@ -18,7 +18,7 @@ import { useAssetStore } from "@/stores/assets"
 import { useMonitorStore } from "@/stores/monitor"
 import { useUIStore, type HealthTimeRange } from "@/stores/ui"
 import { EndpointsSection } from "./EndpointsSection"
-import { HEALTH_RANGES, rangeWindowMs } from "./formatters"
+import { HEALTH_RANGES } from "./formatters"
 import { HealthAlertPrefsDialog, HealthAlertsBar } from "./HealthAlertsBar"
 import { HealthDetailView } from "./HealthDetailView"
 import { ServerHealthCard } from "./ServerHealthCard"
@@ -60,26 +60,6 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
   const [refreshingAll, setRefreshingAll] = useState(false)
   const [prefsOpen, setPrefsOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
-
-  const windowBounds = useMemo(() => rangeWindowMs(range), [range])
-
-  // Cached first paint: load cached histories strictly from local SQLite for every server
-  useEffect(() => {
-    if (selectedId) return
-    for (const srv of servers) {
-      void useMonitorStore
-        .getState()
-        .loadHistory({
-          assetId: srv.id,
-          fromMs: windowBounds.fromMs,
-          toMs: windowBounds.toMs,
-          includeContainers: false,
-          includeServices: false,
-          includeEvents: true,
-        })
-        .catch(() => undefined)
-    }
-  }, [selectedId, servers, windowBounds.fromMs, windowBounds.toMs])
 
   // Restore scroll position when returning from server detail
   useEffect(() => {
@@ -123,13 +103,6 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
     try {
       if (mon?.enabled && mon.installedVersion) {
         await useMonitorStore.getState().sync({ assetId: srv.id, mode: "incremental" })
-        await useMonitorStore.getState().loadHistory({
-          assetId: srv.id,
-          ...rangeWindowMs(useUIStore.getState().healthRange),
-          includeContainers: false,
-          includeServices: false,
-          includeEvents: true,
-        })
       } else if (srv.connection.verified?.ok) {
         await useMonitorStore.getState().readSshSnapshot(srv.id)
       }
@@ -245,6 +218,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
                 asset={srv}
                 monitor={monitors[srv.id]}
                 history={histories[srv.id]}
+                range={range}
                 cloudLink={cloudLinks[srv.id]}
                 busy={Boolean(busyByAsset[srv.id])}
                 onOpen={() =>

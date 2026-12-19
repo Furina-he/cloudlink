@@ -1,5 +1,5 @@
 import { CircleXIcon, CopyIcon } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import type { Operation } from "@/bindings"
 import { InvocationAvatar, invocationChannel, invocationName } from "@/components/app/InvocationAvatar"
@@ -15,7 +15,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useDelayedFlag } from "@/hooks/use-delayed-flag"
 import { copy, ipcErrorText } from "@/lib/copy"
-import { dayKey, formatDay, formatRelative } from "@/lib/format"
+import { dayKey, formatDateTime, formatDay, formatRelative } from "@/lib/format"
 import { operationStatus } from "@/lib/operation-status"
 import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
@@ -119,6 +119,11 @@ function OperationLog() {
   const error = useOperationStore((s) => s.feedError)
   const hasMore = useOperationStore((s) => s.feedHasMore)
   const assetId = useOperationStore((s) => s.feedAssetId)
+  const feedWindow = useOperationStore((s) => s.feedWindow)
+  const log = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (feedWindow) log.current?.scrollIntoView({ block: "start" })
+  }, [feedWindow])
   const ids = useAssetStore((s) => s.ids)
   const byId = useAssetStore((s) => s.byId)
   const assets = useMemo(() => ids.map((id) => byId[id]).filter(Boolean), [ids, byId])
@@ -179,20 +184,28 @@ function OperationLog() {
   )
 
   return (
-    <section aria-labelledby="feed-log" className="flex flex-col gap-2">
+    <section ref={log} aria-labelledby="feed-log" className="flex flex-col gap-2">
       <div className="flex min-h-7 flex-wrap items-center gap-2 px-1">
         <h3 id="feed-log" className="text-[13px] font-semibold">
           {copy.feed.log}
         </h3>
         <span className="ml-auto flex items-center gap-2">{controls}</span>
       </div>
+      {feedWindow && (
+        <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted-foreground" data-testid="feed-event-window">
+          <span className="tabular-nums">
+            {formatDateTime(new Date(feedWindow.fromMs).toISOString())} — {formatDateTime(new Date(feedWindow.toMs).toISOString())}
+          </span>
+          <Button size="xs" variant="ghost" onClick={clear}>{copy.feed.clearFilter}</Button>
+        </div>
+      )}
       {error && (
         <Alert variant="destructive">
           <CircleXIcon />
           <AlertTitle>{copy.shell.loadFailed}</AlertTitle>
           <AlertDescription>{ipcErrorText(error.id, error.params)}</AlertDescription>
           <AlertAction>
-            <Button size="sm" variant="outline" onClick={() => void useOperationStore.getState().loadFeed(assetId)}>
+            <Button size="sm" variant="outline" onClick={() => void useOperationStore.getState().loadFeed(assetId, false, feedWindow)}>
               {copy.common.retry}
             </Button>
           </AlertAction>
@@ -209,7 +222,7 @@ function OperationLog() {
         !error && (
           <div className="flex flex-col items-start gap-2 rounded-list border border-line bg-card px-3.5 py-3 text-[13px] text-muted-foreground">
             {filtered ? copy.feed.noMatch : copy.feed.empty}
-            {filtered && (
+            {filtered && !feedWindow && (
               <Button variant="outline" size="sm" onClick={clear}>
                 {copy.feed.clearFilter}
               </Button>

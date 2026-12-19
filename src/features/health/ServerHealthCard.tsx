@@ -9,6 +9,8 @@ import {
   ServerIcon,
 } from "lucide-react"
 
+import { useEffect } from "react"
+
 import type {
   MonitorCloudLink,
   MonitorHistoryResponse,
@@ -23,11 +25,14 @@ import { Spinner } from "@/components/ui/spinner"
 import { copy } from "@/lib/copy"
 import { formatBytes, formatRelative } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { useMonitorStore } from "@/stores/monitor"
+import type { HealthTimeRange } from "@/stores/ui"
 import {
   deriveServerHealthStatus,
   formatRate,
   formatUptime,
   meterTone,
+  rangeWindowMs,
   ratioPct,
   sourceDisplayText,
 } from "./formatters"
@@ -83,6 +88,7 @@ export function ServerHealthCard({
   asset,
   monitor,
   history,
+  range,
   cloudLink,
   busy,
   onOpen,
@@ -91,11 +97,22 @@ export function ServerHealthCard({
   asset: ServerAsset
   monitor?: ServerMonitorStatus
   history?: MonitorHistoryResponse
+  range: HealthTimeRange
   cloudLink?: MonitorCloudLink
   busy?: boolean
   onOpen: () => void
   onRefreshOne: () => void
 }) {
+  useEffect(() => {
+    void useMonitorStore.getState().loadHistory({
+      assetId: asset.id,
+      ...rangeWindowMs(range),
+      includeContainers: false,
+      includeServices: false,
+      includeEvents: true,
+    }).catch(() => undefined)
+  }, [asset.id, range, monitor?.lastSyncedAt])
+
   const st = deriveServerHealthStatus(monitor)
   const sample = monitor?.lastSample
   const c = copy.health.card

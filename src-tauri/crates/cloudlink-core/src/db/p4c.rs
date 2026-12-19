@@ -401,9 +401,8 @@ mod tests {
         assert_eq!(db.ingest_claims("operation").unwrap()[0].byte_offset, 0);
         assert!(
             db.list_operations(&crate::model::guard::OperationQuery {
-                asset_id: None,
-                before: None,
-                limit: 10
+                limit: 10,
+                ..Default::default()
             })
             .unwrap()
             .is_empty()

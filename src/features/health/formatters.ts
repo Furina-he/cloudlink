@@ -1,4 +1,4 @@
-import type { ServerMonitorStatus } from "@/bindings"
+import type { HostSample, ServerMonitorStatus } from "@/bindings"
 import type { DotTone } from "@/components/app/StatusDot"
 import { copy } from "@/lib/copy"
 import { formatBytes } from "@/lib/format"
@@ -19,6 +19,22 @@ export function rangeWindowMs(range: HealthTimeRange, nowMs = Date.now()): { fro
     fromMs: nowMs - RANGE_HOURS[range] * 3_600_000,
     toMs: nowMs,
   }
+}
+
+export function eventWindowMs(range: HealthTimeRange, observedAtMs?: number, nowMs = Date.now()) {
+  const current = rangeWindowMs(range, nowMs)
+  if (observedAtMs == null || (observedAtMs >= current.fromMs && observedAtMs <= nowMs)) return current
+  const halfSpan = (nowMs - current.fromMs) / 2
+  return { fromMs: observedAtMs - halfSpan, toMs: observedAtMs + halfSpan }
+}
+
+export function sampleSummary(sample: HostSample) {
+  const pct = (used: number, total: number) => total > 0 ? Math.round((used / total) * 100) + "%" : "—"
+  return copy.monitor.sampleSummary(
+    sample.cpuUsagePct != null ? `${sample.cpuUsagePct.toFixed(1)}%` : "—",
+    `${formatBytes(sample.memUsedBytes)} / ${formatBytes(sample.memTotalBytes)} (${pct(sample.memUsedBytes, sample.memTotalBytes)})`,
+    pct(sample.diskRootUsedBytes, sample.diskRootTotalBytes)
+  )
 }
 
 export function formatUptime(secs?: number): string {
@@ -62,11 +78,11 @@ export function deriveServerHealthStatus(
     status.capabilities &&
       (status.capabilities.cgroupV2 !== "available" || status.capabilities.systemdDbus !== "available")
   )
-  if (status.lastError?.code === "ssh-unavailable") {
-    return { tone: "warn", label: s.unreachable, isStale: true, isUnreachable: true, hasPartialMetrics }
-  }
   if (status.state === "stopped") {
     return { tone: "off", label: s.stopped, isStale: false, isUnreachable: false, hasPartialMetrics }
+  }
+  if (status.lastError?.code === "ssh-unavailable") {
+    return { tone: "warn", label: s.unreachable, isStale: true, isUnreachable: true, hasPartialMetrics }
   }
   if (status.state === "failed") {
     return { tone: "err", label: s.failed, isStale: false, isUnreachable: false, hasPartialMetrics }

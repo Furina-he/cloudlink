@@ -254,8 +254,8 @@ fn feedback_import_redacts_before_events_and_merges_only_after_review() {
         .backend
         .list_operations(OperationQuery {
             asset_id: Some(asset.id().into()),
-            before: None,
             limit: 50,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(ops.len(), 1);

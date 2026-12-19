@@ -19,7 +19,7 @@ import {
   Settings2Icon,
   Unlink2Icon,
 } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type {
@@ -52,12 +52,14 @@ import { formatBytes, formatDateTime, formatRelative, formatTime } from "@/lib/f
 import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
 import { useMonitorStore } from "@/stores/monitor"
+import { useOperationStore } from "@/stores/operations"
 import { useUIStore, type HealthTimeRange } from "@/stores/ui"
 import { CloudLinkDialog } from "./CloudLinkDialog"
 import {
   deriveServerHealthStatus,
   HEALTH_RANGES,
-  rangeWindowMs,
+  eventWindowMs,
+  sampleSummary,
   sourceDisplayText,
 } from "./formatters"
 import { LinkedHealthCharts } from "./HealthChart"
@@ -84,7 +86,25 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   const [eventContext, setEventContext] = useState<MonitorEventRelatedContext | null>(null)
   const [cloudDialogOpen, setCloudDialogOpen] = useState(false)
 
-  const windowBounds = useMemo(() => rangeWindowMs(range), [range])
+  const timelineRow = useRef<HTMLDivElement>(null)
+  const canSync = Boolean(monitor?.enabled && monitor.installedVersion)
+  const windowBounds = eventWindowMs(range, focusedEvent?.observedAtMs)
+  const alertId = useMonitorStore((s) => focusedEvent && s.alerts.find((a) =>
+    !a.acknowledged && a.assetId === asset.id && a.eventId === focusedEvent.eventId
+  )?.id)
+  const located = Boolean(focusedEvent && history?.events.some((ev) => ev.eventId === focusedEvent.eventId))
+
+  useEffect(() => {
+    if (!located || !timelineRow.current) return
+    timelineRow.current.focus({ preventScroll: true })
+    timelineRow.current.scrollIntoView({ block: "center" })
+  }, [focusedEvent, located])
+
+  useEffect(() => {
+    if (located && timelineRow.current && alertId) {
+      void useMonitorStore.getState().ackAlert(alertId).catch(toastError)
+    }
+  }, [alertId, located])
 
   // Load cached history & cached services immediately (zero SSH on first paint!)
   useEffect(() => {
@@ -92,18 +112,20 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
       .getState()
       .loadHistory({
         assetId: asset.id,
-        fromMs: windowBounds.fromMs,
-        toMs: windowBounds.toMs,
+        ...eventWindowMs(range, focusedEvent?.observedAtMs),
         includeContainers: true,
         includeServices: true,
         includeEvents: true,
       })
       .catch(() => undefined)
+  }, [asset.id, range, focusedEvent?.observedAtMs, monitor?.lastSyncedAt])
+
+  useEffect(() => {
     void useMonitorStore
       .getState()
       .inspectServices(asset.id, false)
       .catch(() => undefined)
-  }, [asset.id, windowBounds.fromMs, windowBounds.toMs])
+  }, [asset.id, monitor?.lastSyncedAt])
 
   // Load related operations & Wiki context when an event is focused
   useEffect(() => {
@@ -128,14 +150,12 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
 
   const runSync = async () => {
     try {
+      if (!canSync) {
+        await useMonitorStore.getState().readSshSnapshot(asset.id)
+        toast.add({ title: copy.monitor.toast.snapshotRead(asset.name), type: "success" })
+        return
+      }
       const res = await useMonitorStore.getState().sync({ assetId: asset.id, mode: "incremental" })
-      await useMonitorStore.getState().loadHistory({
-        assetId: asset.id,
-        ...rangeWindowMs(useUIStore.getState().healthRange),
-        includeContainers: true,
-        includeServices: true,
-        includeEvents: true,
-      })
       toast.add({ title: copy.monitor.toast.synced(asset.name, res.recordsApplied), type: "success" })
     } catch (e) {
       toastError(e)
@@ -145,7 +165,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   const refreshServicesSsh = async () => {
     try {
       await useMonitorStore.getState().inspectServices(asset.id, true)
-      toast.add({ title: "已刷新只读服务元数据", type: "success" })
+      toast.add({ title: sCopy.refreshed, type: "success" })
     } catch (e) {
       toastError(e)
     }
@@ -236,12 +256,12 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
             <Button
               variant="secondary"
               size="sm"
-              disabled={!verified || busy === "sync"}
+              disabled={!verified || Boolean(busy)}
               onClick={() => void runSync()}
-              data-testid="health-detail-sync-btn"
+              data-testid={canSync ? "health-detail-sync-btn" : "health-detail-snapshot-btn"}
             >
-              {busy === "sync" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
-              {hCopy.syncNow}
+              {busy === "sync" || busy === "snapshot" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+              {canSync ? hCopy.syncNow : hCopy.card.snapshot}
             </Button>
             <Button
               variant="ghost"
@@ -341,30 +361,40 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
         )}
 
         {/* Linked SVG Multi-Metric Charts */}
-        <LinkedHealthCharts
-          series={history?.hostSeries ?? []}
-          gaps={gaps}
-          events={events}
-          fromMs={history?.fromMs ?? windowBounds.fromMs}
-          toMs={history?.toMs ?? windowBounds.toMs}
-          focusedEvent={focusedEvent}
-          onSelectEvent={selectEvent}
-          onClearFocus={() => useUIStore.getState().setHealthFocusedEvent(null)}
-        />
+        {!canSync && monitor?.lastSample?.source === "ssh-snapshot" && (
+          <ListGroup id="health-detail-snapshot" title={copy.monitor.rows.latestSample}>
+            <PrefRow label={sampleSummary(monitor.lastSample)} hint={hCopy.card.snapshotHint} />
+          </ListGroup>
+        )}
+        {focusedEvent && !located && history && history.fromMs <= focusedEvent.observedAtMs && history.toMs >= focusedEvent.observedAtMs && (
+          <ListNote>{hCopy.charts.missingEvent}</ListNote>
+        )}
+        {(canSync || history?.hostSeries.length || focusedEvent) ? (
+          <LinkedHealthCharts
+            series={history?.hostSeries ?? []}
+            gaps={gaps}
+            events={events}
+            fromMs={history?.fromMs ?? windowBounds.fromMs}
+            toMs={history?.toMs ?? windowBounds.toMs}
+            focusedEvent={focusedEvent}
+            onSelectEvent={selectEvent}
+            onClearFocus={() => useUIStore.getState().setHealthFocusedEvent(null)}
+          />
+        ) : null}
 
         {/* Coverage, Budget & Optional Hub Sync */}
         <ListGroup id="health-detail-coverage" title={hCopy.charts.coverageRow}>
           <PrefRow
-            label="实际覆盖区间"
+            label={hCopy.charts.actualSpan}
             hint={
               coverage?.earliestAvailableMs != null && coverage?.latestAvailableMs != null
                 ? `${formatDateTime(new Date(coverage.earliestAvailableMs).toISOString())} — ${formatDateTime(new Date(coverage.latestAvailableMs).toISOString())}`
-                : "尚无本地历史覆盖记录"
+                : hCopy.charts.noCoverage
             }
           >
             <span className="text-xs text-fg-2 tabular-nums">
               {history ? hCopy.charts.coverageRatio(history.overallCoverageRatio) : "—"}
-              {coverage ? ` · 保留 ${coverage.retentionDays} 天` : ""}
+              {coverage ? ` · ${hCopy.charts.retention(coverage.retentionDays)}` : ""}
             </span>
           </PrefRow>
           {coverage?.trimmedByBudget && (
@@ -406,11 +436,12 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
                 return (
                   <div
                     key={ev.eventId}
+                    ref={isFocused ? timelineRow : undefined}
                     role="button"
                     tabIndex={0}
                     onClick={() => selectEvent(ev)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
+                      if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                         e.preventDefault()
                         selectEvent(ev)
                       }
@@ -439,7 +470,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
                     </div>
 
                     {/* Related Activity Ops & Wiki Knowledge links when focused (P15g) */}
-                    {isFocused && eventContext && eventContext.eventId === ev.eventId && (
+                    {isFocused && eventContext?.assetId === asset.id && eventContext.eventId === ev.eventId && (
                       <div
                         className="mt-2 flex flex-wrap items-center gap-2 border-t border-line-2 pt-2"
                         onClick={(e) => e.stopPropagation()}
@@ -448,7 +479,16 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => useUIStore.getState().setView("activity")}
+                          data-testid="health-event-open-operations"
+                          onClick={() => useUIStore.getState().setView("activity", {
+                            then: () => {
+                              useUIStore.getState().closeTask()
+                              void useOperationStore.getState().loadFeed(asset.id, false, {
+                                fromMs: eventContext.windowFromMs,
+                                toMs: eventContext.windowToMs,
+                              })
+                            },
+                          })}
                         >
                           <ActivityIcon data-icon="inline-start" />
                           {hCopy.timeline.viewOps(eventContext.operationsCount)}
@@ -529,7 +569,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
             <Switch
               id="health-docker-events-switch"
               checked={Boolean(monitor?.dockerEventsEnabled)}
-              disabled={busy === "docker-events"}
+              disabled={!verified || !canSync || monitor?.state !== "running" || Boolean(busy)}
               onCheckedChange={(enabled) =>
                 void useMonitorStore
                   .getState()
@@ -545,7 +585,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
           </PrefRow>
 
           {filteredServices.length === 0 ? (
-            <PrefRow label="当前筛选条件下暂无服务记录" />
+            <PrefRow label={sCopy.emptyFilter} />
           ) : (
             filteredServices.map((svc) => {
               const abnormal =
