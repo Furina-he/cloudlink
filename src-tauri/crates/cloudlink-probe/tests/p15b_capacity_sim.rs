@@ -675,7 +675,7 @@ fn p15b_24h_wall_clock_soak_harness() {
         storage
             .commit_telemetry(&[sample], &[], &[], &[], &[])
             .expect("soak commit");
-        if tick % 20 == 0 {
+        if tick.is_multiple_of(20) {
             let stats = storage.run_maintenance(now_ms, 15).expect("soak maint");
             assert!(stats.final_disk_bytes <= PROBE_DEFAULT_BUDGET_BYTES);
         }
