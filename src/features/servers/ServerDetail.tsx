@@ -18,6 +18,7 @@ import { DetailHeader, ServerProblems } from "./DetailHeader"
 import { DetailPage, NotesRow, PermissionGroup, RecentActivityGroup, RulesGroup, SummaryRow } from "./DetailParts"
 import { DraftPreview } from "./DraftPreview"
 import { CompileSummary } from "./InspectorParts"
+import { MonitorGroup } from "./MonitorGroup"
 import { ProfileDialog } from "./ProfileDialog"
 import { ListeningPorts } from "./sections/ConnectionSection"
 import { ServiceInventory } from "./sections/ServicesSection"
@@ -107,6 +108,7 @@ export function ServerDetail({ asset }: { asset: ServerAsset }) {
         <KnowledgeGroup asset={asset} />
         <AssetMemoryGroup assetId={asset.id} />
         <ProbedGroup asset={asset} />
+        <MonitorGroup asset={asset} />
         <RulesGroup rules={asset.guardrails.rules} />
         <RecentActivityGroup assetId={asset.id} />
       </DetailPage>

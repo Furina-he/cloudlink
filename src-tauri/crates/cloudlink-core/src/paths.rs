@@ -197,6 +197,10 @@ impl Paths {
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
     }
+    /// P15a：通过 minisign + SHA-256 验签后的探针产物缓存
+    pub fn probe_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("probe-cache")
+    }
     /// 某个 WSL 发行版的 `/` 在 Windows 侧的位置
     pub fn wsl_distro_root(&self, distro: &str) -> PathBuf {
         self.wsl_root.join(distro)

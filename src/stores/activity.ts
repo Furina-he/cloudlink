@@ -26,6 +26,7 @@ export const OWN_ACTIVITY_KINDS: ActivityKind[] = [
   "remote",
   "executor",
   "hub",
+  "monitor",
   "update",
 ]
 

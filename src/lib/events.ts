@@ -10,6 +10,7 @@ import type {
   Delivery,
   GuardStatus,
   Inclusion,
+  MonitorChangedEvent,
   ProbeFinishedEvent,
   ProbeProgressEvent,
   TrayConfirmMode,
@@ -25,6 +26,7 @@ import { useDeliveryStore } from "@/stores/deliveries"
 import { useGuardStore } from "@/stores/guard"
 import { useHubStore } from "@/stores/hub"
 import { useMemoryStore } from "@/stores/memory"
+import { useMonitorStore } from "@/stores/monitor"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
 import { useProbeStore } from "@/stores/probe"
@@ -84,6 +86,11 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
     }),
     listen<{ revision: number }>("hub://changed", ({ payload }) => {
       if (newer("hub", payload.revision)) void useHubStore.getState().refresh()
+    }),
+    listen<MonitorChangedEvent>("monitor://changed", ({ payload }) => {
+      if (newer(`monitor/${payload.assetId}`, payload.revision)) {
+        useMonitorStore.getState()._onChanged(payload.status)
+      }
     }),
     listen<{ revision: number }>("executors://changed", ({ payload }) => {
       if (newer("executors", payload.revision)) void useDelegationStore.getState().refresh()

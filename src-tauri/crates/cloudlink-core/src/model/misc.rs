@@ -32,6 +32,7 @@ pub enum ActivityKind {
     Remote,
     Executor,
     Hub,
+    Monitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -118,6 +119,15 @@ pub enum ActivityMessageId {
     HubCloudVerified,
     RemoteExecutorRegistered,
     RemoteExecutorVerified,
+    /// P15a：持续监测探针安装、验证、停止、升级回滚、卸载与清理历史
+    MonitorInstalled,
+    MonitorInstallFailed,
+    MonitorUpgraded,
+    MonitorRolledBack,
+    MonitorStopped,
+    MonitorUninstalled,
+    MonitorHistoryPurged,
+    MonitorVerified,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -348,6 +358,10 @@ pub enum IpcErrorId {
     CloudIdentityMismatch,
     CloudAdapterUnsupported,
     RemoteExecutorUnverified,
+    MonitorBusy,
+    MonitorFailed,
+    MonitorNotVerified,
+    MonitorUnsupported,
     Internal,
 }
 

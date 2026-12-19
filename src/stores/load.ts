@@ -5,6 +5,7 @@ import { useDeliveryStore } from "./deliveries"
 import { useGuardStore } from "./guard"
 import { useHubStore } from "./hub"
 import { useMemoryStore } from "./memory"
+import { useMonitorStore } from "./monitor"
 import { useNotesStore } from "./notes"
 import { useProjectStore } from "./projects"
 import { useRemoteStore } from "./remote"
@@ -31,6 +32,7 @@ export function loadAll() {
   void useTaskStore.getState().load()
   void useRemoteStore.getState().load()
   void useHubStore.getState().load()
+  void useMonitorStore.getState().load()
   void useDelegationStore.getState().load()
   void useSettingsStore.getState().load()
   // 检查更新失败不打扰用户（F-406），不计入下面的加载错误

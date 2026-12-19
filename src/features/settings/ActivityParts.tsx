@@ -7,6 +7,7 @@ import {
   FolderMinusIcon,
   FolderSyncIcon,
   HammerIcon,
+  HeartPulseIcon,
   ListChecksIcon,
   NotebookPenIcon,
   PlugIcon,
@@ -54,6 +55,7 @@ const KIND_ICON: Record<ActivityKind, LucideIcon> = {
   remote: RadioIcon,
   executor: CpuIcon,
   hub: ServerIcon,
+  monitor: HeartPulseIcon,
   update: CircleArrowUpIcon,
 }
 

@@ -168,6 +168,12 @@ impl Backend {
                 ordinary_tree(&path, 0)?;
                 publish::remove_owned(&path)?;
             }
+            let probe_cache = self.paths.probe_cache_dir();
+            if fs::symlink_metadata(&probe_cache).is_ok() {
+                check_ancestors(&probe_cache)?;
+                ordinary_tree(&probe_cache, 0)?;
+                fs::remove_dir_all(&probe_cache)?;
+            }
             for (path, expected) in configs {
                 check_ancestors(&path)?;
                 if fs::read(&path)? != expected {

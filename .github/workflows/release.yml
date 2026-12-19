@@ -89,9 +89,55 @@ jobs:
   hub:
     uses: ./.github/workflows/hub-artifacts.yml
 
+  probe:
+    uses: ./.github/workflows/probe-artifacts.yml
+
+  # P15a：仅在受保护的签名任务中为双架构探针清单生成 minisign 签名（无写权限、无缓存，沿用发布密钥）
+  sign-probe:
+    name: 探针清单签名
+    needs: [build, probe]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: 启用 pnpm 10.12.3
+        run: |
+          corepack enable pnpm
+          corepack install -g pnpm@10.12.3
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cloudlink-probe-linux-*
+          merge-multiple: true
+          path: dist-probe
+      - name: 生成并签名 probe-manifest.json
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          node scripts/probe-manifest.mjs --dist-dir dist-probe --version "$VERSION" --out dist-probe/probe-manifest.json
+          pnpm exec tauri signer sign --app-version "$VERSION" dist-probe/probe-manifest.json
+          node scripts/probe-manifest.mjs --dist-dir dist-probe --version "$VERSION" --out dist-probe/probe-manifest.json --verify-sig dist-probe/probe-manifest.json.sig
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cloudlink-probe-manifest-${{ needs.build.outputs.version }}
+          path: |
+            dist-probe/probe-manifest.json
+            dist-probe/probe-manifest.json.sig
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: 草稿 Release
-    needs: [check, build, hub]
+    needs: [check, build, hub, sign-probe]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -114,13 +160,29 @@ jobs:
           pattern: cloudlink-hub-linux-*
           merge-multiple: true
           path: bundle
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cloudlink-probe-linux-*
+          merge-multiple: true
+          path: bundle
+      - uses: actions/download-artifact@v8
+        with:
+          name: cloudlink-probe-manifest-${{ needs.build.outputs.version }}
+          path: bundle
       - name: 创建草稿 Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          files=("bundle/CloudLink_${VERSION}_x64-setup.exe" bundle/latest.json bundle/cloudlink-hub-linux-{x86_64,arm64}{,.sha256})
+          files=(
+            "bundle/CloudLink_${VERSION}_x64-setup.exe"
+            bundle/latest.json
+            bundle/cloudlink-hub-linux-{x86_64,arm64}{,.sha256}
+            bundle/cloudlink-probe-linux-{x86_64,arm64}{,.sha256}
+            bundle/probe-manifest.json
+            bundle/probe-manifest.json.sig
+          )
           # 重新运行时草稿已经存在，只替换附件；已经发布的版本不会被改动（create 会报错）
           if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber

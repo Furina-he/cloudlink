@@ -13,6 +13,7 @@ pub mod guard;
 pub mod hub;
 pub mod memory;
 pub mod misc;
+pub mod monitor;
 pub mod notes;
 pub mod probe;
 pub mod project;

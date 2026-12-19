@@ -5,11 +5,12 @@ import { useHotkeys } from "react-hotkeys-hook"
 
 import type { EnvId, ServerAsset } from "@/bindings"
 import { Keys } from "@/components/app/Keys"
-import { FoldRow } from "@/components/app/SettingsList"
+import { FoldRow, PrefRow } from "@/components/app/SettingsList"
 import { Button } from "@/components/ui/button"
 import { FieldGroup } from "@/components/ui/field"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Spinner } from "@/components/ui/spinner"
+import { Switch } from "@/components/ui/switch"
 import { toast } from "@/components/ui/toast"
 import { useAgentOptions } from "@/features/agents/agentKeys"
 import { copy } from "@/lib/copy"
@@ -19,6 +20,7 @@ import { ipc } from "@/lib/ipc"
 import { mntToWindows } from "@/lib/paths"
 import { selectCanDistribute, useAssetStore } from "@/stores/assets"
 import { NEW_KEY, useConnectionStore } from "@/stores/connection"
+import { useMonitorStore } from "@/stores/monitor"
 import { useProbeStore } from "@/stores/probe"
 import { useTargetStore } from "@/stores/targets"
 import { useUIStore } from "@/stores/ui"
@@ -56,6 +58,8 @@ export function NewServerForm() {
   const ctx = useAliasContext(undefined)
   const form = useServerForm(undefined, ctx)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  // P15a（PRD §6.2.1）：新建服务器默认关闭持续监测，由用户主动开启
+  const [monitorEnabled, setMonitorEnabled] = useState(false)
   const conn = useConnectionTest(form, NEW_KEY, undefined)
   const [stage, setStage] = useState<Stage | null>(null)
   const [view, setView] = useState<"form" | "connect">("form")
@@ -131,6 +135,24 @@ export function NewServerForm() {
         await useAssetStore.getState().setDistributeMany(asset.id, agents.map((a) => a.key), true)
       }
       void useProbeStore.getState().start(current.id).catch(toastError)
+      if (monitorEnabled) {
+        setStage("monitoring")
+        try {
+          const monitorResult = await useMonitorStore.getState().install({
+            assetId: current.id,
+            servicePreference: "system-preferred",
+          })
+          if (monitorResult.status.state !== "running" || monitorResult.status.lastError) {
+            toast.add({
+              title: copy.monitor.createInstallFailed(current.name),
+              description: monitorResult.status.lastError ? copy.monitor.error[monitorResult.status.lastError.code] : undefined,
+              type: "warning",
+            })
+          }
+        } catch {
+          toast.add({ title: copy.monitor.createInstallFailed(current.name), type: "warning" })
+        }
+      }
       announce((useAssetStore.getState().byId[asset.id] ?? current) as ServerAsset, true)
     } catch (e) {
       toastError(e)
@@ -263,6 +285,20 @@ export function NewServerForm() {
               </div>
               <AuthMethodFields compact />
               <div className="divide-y divide-line-2 overflow-hidden rounded-list border border-line bg-card">
+                <PrefRow
+                  label={copy.monitor.createSwitchLabel}
+                  labelFor="new-server-monitor"
+                  hint={copy.monitor.createSwitchHint}
+                >
+                  <Switch
+                    id="new-server-monitor"
+                    checked={monitorEnabled}
+                    onCheckedChange={(on) => setMonitorEnabled(on)}
+                    data-testid="new-server-monitor-switch"
+                  />
+                </PrefRow>
+              </div>
+              <div className="divide-y divide-line-2 overflow-hidden rounded-list border border-line bg-card">
                 <FoldRow label={copy.connection.advanced} hint={copy.create.advancedHint} open={advancedOpen} onOpenChange={setAdvancedOpen} plain>
                   <AdvancedExtras ctx={ctx} />
                 </FoldRow>
@@ -288,6 +324,7 @@ export function NewServerForm() {
                 dirs={dirs}
                 include={include}
                 includeEnvs={flow.confirm?.stage === "include" ? flow.confirm.envIds : []}
+                enableMonitor={monitorEnabled}
                 onTrust={() => void useConnectionStore.getState().trustHostKey(NEW_KEY).catch(toastError)}
                 onBack={() => {
                   conn.cancel()

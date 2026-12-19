@@ -10,8 +10,8 @@ rust-version = "1.90"
 default-run = "cloudlink"
 
 [workspace]
-members = ["crates/guard-rules", "crates/cloudlink-core", "crates/cloudlink-guard", "crates/cloudlink-hub"]
-default-members = [".", "crates/guard-rules", "crates/cloudlink-core", "crates/cloudlink-guard", "crates/cloudlink-hub"]
+members = ["crates/guard-rules", "crates/cloudlink-core", "crates/cloudlink-guard", "crates/cloudlink-hub", "crates/cloudlink-probe"]
+default-members = [".", "crates/guard-rules", "crates/cloudlink-core", "crates/cloudlink-guard", "crates/cloudlink-hub", "crates/cloudlink-probe"]
 resolver = "3"
 
 [lib]

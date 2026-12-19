@@ -7,6 +7,7 @@ use std::path::Path;
 mod github;
 pub mod hub;
 mod memory;
+pub mod monitor;
 mod p4b;
 mod p4c;
 mod projects;
@@ -158,6 +159,8 @@ const MIGRATIONS: &[&str] = &[
     hub::SYNC_MIGRATION,
     // v16: P14 Wiki knowledge links and deletion tombstones for Hub sync.
     memory::WIKI_LINKS_MIGRATION,
+    // v17: P15a server continuous monitoring probe lifecycle state (default off for all existing/new servers).
+    monitor::MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

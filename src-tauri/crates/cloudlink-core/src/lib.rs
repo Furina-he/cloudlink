@@ -2,6 +2,8 @@
 
 pub mod audit;
 pub mod execution;
+#[cfg(any(feature = "monitor-contract", feature = "storage"))]
+pub mod monitor_contract;
 pub mod time;
 
 #[cfg(feature = "storage")]
@@ -24,6 +26,8 @@ pub mod hub;
 pub mod memory;
 #[cfg(feature = "storage")]
 pub mod model;
+#[cfg(feature = "storage")]
+pub mod monitor;
 #[cfg(feature = "storage")]
 pub mod notes;
 #[cfg(feature = "storage")]

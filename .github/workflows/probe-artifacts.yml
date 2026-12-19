@@ -1,0 +1,228 @@
+# P15a: Native dual-arch Linux x86_64 & ARM64 build + isolated SSH/systemd/minisign E2E for cloudlink-probe
+name: Probe Artifacts
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main, "feat/**"]
+    paths:
+      - "src-tauri/crates/cloudlink-probe/**"
+      - "src-tauri/crates/cloudlink-core/src/monitor/**"
+      - "src-tauri/crates/cloudlink-core/src/monitor_contract.rs"
+      - "src-tauri/crates/cloudlink-core/tests/p15a_linux_e2e.rs"
+      - "scripts/probe-manifest.mjs"
+      - ".github/workflows/probe-artifacts.yml"
+  pull_request:
+    paths:
+      - "src-tauri/crates/cloudlink-probe/**"
+      - "src-tauri/crates/cloudlink-core/src/monitor/**"
+      - "src-tauri/crates/cloudlink-core/src/monitor_contract.rs"
+      - "src-tauri/crates/cloudlink-core/tests/p15a_linux_e2e.rs"
+      - "scripts/probe-manifest.mjs"
+      - ".github/workflows/probe-artifacts.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Linux Probe (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Clippy & unit tests for cloudlink-probe (${{ matrix.target }})
+        run: |
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-probe --target ${{ matrix.target }} --all-targets -- -D warnings
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-probe --target ${{ matrix.target }} -- --test-threads=1
+      - name: Build release cloudlink-probe (${{ matrix.target }})
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-probe --target ${{ matrix.target }}
+      - name: Package single binary & ephemeral signed test manifest
+        run: |
+          VERSION=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          mkdir -p dist-probe test-probe-dist
+          cp "src-tauri/target/${{ matrix.target }}/release/cloudlink-probe" "dist-probe/cloudlink-probe-linux-${{ matrix.arch }}"
+          sha256sum "dist-probe/cloudlink-probe-linux-${{ matrix.arch }}" > "dist-probe/cloudlink-probe-linux-${{ matrix.arch }}.sha256"
+          cp "dist-probe/cloudlink-probe-linux-${{ matrix.arch }}" "test-probe-dist/"
+          node scripts/probe-manifest.mjs \
+            --dist-dir test-probe-dist \
+            --version "$VERSION" \
+            --allow-single-arch \
+            --out test-probe-dist/probe-manifest.json \
+            --sign-ephemeral-out test-probe-dist
+          echo "PROBE_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Compile real unhealthy ELF fixture for upgrade rollback E2E
+        run: |
+          cat > /tmp/broken_probe.rs <<'EOF'
+          fn main() {
+              let args: Vec<String> = std::env::args().skip(1).collect();
+              if args.first().map(String::as_str) == Some("version") {
+                  println!("{{\"name\":\"cloudlink-probe\",\"version\":\"0.9.1-broken\",\"protocolVersion\":1,\"platform\":\"linux\",\"arch\":\"__ARCH__\"}}");
+                  std::process::exit(0);
+              }
+              eprintln!("simulated broken probe runtime");
+              std::process::exit(1);
+          }
+          EOF
+          sed -i "s/__ARCH__/${{ matrix.arch }}/g" /tmp/broken_probe.rs
+          rustc -O /tmp/broken_probe.rs -o test-probe-dist/broken-probe
+      - name: Run isolated SSH + systemd + rollback E2E (${{ matrix.arch }})
+        run: |
+          set -eu
+          WORK=$(mktemp -d /tmp/p15a-e2e.XXXXXX)
+          chmod 0755 "$WORK"
+          mkdir -p "$WORK/sshd" "$WORK/client"
+          ssh-keygen -q -t ed25519 -N '' -f "$WORK/sshd/host_ed25519"
+          ssh-keygen -q -t ed25519 -N '' -f "$WORK/client/id_ed25519"
+          sudo chown root:root "$WORK/sshd/host_ed25519"
+          sudo chmod 0600 "$WORK/sshd/host_ed25519"
+
+          # Create two isolated accounts: clsudo (with passwordless sudo) and cluser (no sudo)
+          for u in clsudo cluser; do
+            if ! id -u "$u" >/dev/null 2>&1; then
+              sudo useradd -m -s /bin/bash "$u"
+            fi
+            sudo usermod -p '*' "$u"
+            sudo install -d -m 0700 -o "$u" -g "$u" "/home/$u/.ssh"
+            sudo install -m 0600 -o "$u" -g "$u" "$WORK/client/id_ed25519.pub" "/home/$u/.ssh/authorized_keys"
+          done
+          echo "clsudo ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/clsudo-p15a >/dev/null
+          sudo chmod 0440 /etc/sudoers.d/clsudo-p15a
+
+          PORT=22229
+          cat > "$WORK/sshd/sshd_config" <<EOF
+          Port $PORT
+          ListenAddress 127.0.0.1
+          HostKey $WORK/sshd/host_ed25519
+          PidFile $WORK/sshd/sshd.pid
+          AuthorizedKeysFile .ssh/authorized_keys
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          UsePAM yes
+          AllowUsers clsudo cluser
+          EOF
+          sudo /usr/sbin/sshd -f "$WORK/sshd/sshd_config" -E "$WORK/sshd/sshd.log"
+          trap 'sudo kill $(cat "$WORK/sshd/sshd.pid") 2>/dev/null || true; sudo rm -f /etc/sudoers.d/clsudo-p15a' EXIT
+
+          HOST_PUB=$(cat "$WORK/sshd/host_ed25519.pub")
+          printf '[127.0.0.1]:%s %s\n' "$PORT" "$HOST_PUB" > "$WORK/client/known_hosts"
+          cat > "$WORK/client/ssh_config" <<EOF
+          Host clsudo
+            HostName 127.0.0.1
+            Port $PORT
+            User clsudo
+            IdentityFile $WORK/client/id_ed25519
+            IdentitiesOnly yes
+          Host cluser
+            HostName 127.0.0.1
+            Port $PORT
+            User cluser
+            IdentityFile $WORK/client/id_ed25519
+            IdentitiesOnly yes
+          EOF
+
+          # Smoke-check ssh connectivity first
+          ssh -F "$WORK/client/ssh_config" -o UserKnownHostsFile="$WORK/client/known_hosts" -o BatchMode=yes -o StrictHostKeyChecking=yes -- clsudo id
+          ssh -F "$WORK/client/ssh_config" -o UserKnownHostsFile="$WORK/client/known_hosts" -o BatchMode=yes -o StrictHostKeyChecking=yes -- cluser id
+
+          CLOUDLINK_TEST_PROBE_DIST="$PWD/test-probe-dist" \
+          CLOUDLINK_TEST_BROKEN_PROBE="$PWD/test-probe-dist/broken-probe" \
+          CLOUDLINK_TEST_PROBE_VERSION="$PROBE_VERSION" \
+          CLOUDLINK_TEST_SSH_CONFIG="$WORK/client/ssh_config" \
+          CLOUDLINK_TEST_SSH_KNOWN_HOSTS="$WORK/client/known_hosts" \
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-core --features testkit \
+            --target ${{ matrix.target }} --test p15a_linux_e2e -- --ignored --nocapture
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cloudlink-probe-linux-${{ matrix.arch }}
+          path: dist-probe/*
+
+  dual-manifest:
+    name: Dual-Arch Manifest & Ephemeral Minisign Check
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cloudlink-probe-linux-*
+          merge-multiple: true
+          path: dist-probe
+      - name: Generate dual-arch manifest and test accept + reject verification paths
+        run: |
+          set -eu
+          VERSION=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          node scripts/probe-manifest.mjs \
+            --dist-dir dist-probe \
+            --version "$VERSION" \
+            --out dist-probe/probe-manifest.json \
+            --sign-ephemeral-out dist-probe
+          # 1. Valid signature + dual-arch SHA-256 + version binding must pass
+          node scripts/probe-manifest.mjs \
+            --dist-dir dist-probe \
+            --version "$VERSION" \
+            --out dist-probe/probe-manifest.json \
+            --verify-sig dist-probe/probe-manifest.json.sig \
+            --pubkey dist-probe/ephemeral.pub
+          # 2. Version mismatch must fail
+          if node scripts/probe-manifest.mjs \
+            --dist-dir dist-probe \
+            --version "9.9.9" \
+            --out dist-probe/probe-manifest.json \
+            --verify-sig dist-probe/probe-manifest.json.sig \
+            --pubkey dist-probe/ephemeral.pub 2>/dev/null; then
+            echo "ERROR: version mismatch was unexpectedly accepted"
+            exit 1
+          fi
+          # 3. Tampered manifest must fail
+          cp dist-probe/probe-manifest.json dist-probe/tampered-manifest.json
+          printf '\n' >> dist-probe/tampered-manifest.json
+          if node scripts/probe-manifest.mjs \
+            --dist-dir dist-probe \
+            --version "$VERSION" \
+            --out dist-probe/tampered-manifest.json \
+            --verify-sig dist-probe/probe-manifest.json.sig \
+            --pubkey dist-probe/ephemeral.pub 2>/dev/null; then
+            echo "ERROR: tampered manifest was unexpectedly accepted"
+            exit 1
+          fi
+          # 4. Built-in release pubkey must reject ephemeral signature
+          if node scripts/probe-manifest.mjs \
+            --dist-dir dist-probe \
+            --version "$VERSION" \
+            --out dist-probe/probe-manifest.json \
+            --verify-sig dist-probe/probe-manifest.json.sig 2>/dev/null; then
+            echo "ERROR: ephemeral signature was unexpectedly accepted by built-in release pubkey"
+            exit 1
+          fi
+          echo "dual-arch manifest accept + reject checks passed for $VERSION"

@@ -32,6 +32,8 @@ export type ActivityKind =
   | "executor"
   /** P13a–b 自托管 Hub 与离机能力 */
   | "hub"
+  /** P15a 持续监测探针生命周期 */
+  | "monitor"
 
 export type ActivityMessageId =
   | "test-ok"
@@ -110,6 +112,14 @@ export type ActivityMessageId =
   | "hub-cloud-verified"
   | "remote-executor-registered"
   | "remote-executor-verified"
+  | "monitor-installed"
+  | "monitor-install-failed"
+  | "monitor-upgraded"
+  | "monitor-rolled-back"
+  | "monitor-stopped"
+  | "monitor-uninstalled"
+  | "monitor-history-purged"
+  | "monitor-verified"
 
 export interface ActivityItem {
   id: string
@@ -279,6 +289,10 @@ export type IpcErrorId =
   | "cloud-identity-mismatch"
   | "cloud-adapter-unsupported"
   | "remote-executor-unverified"
+  | "monitor-busy"
+  | "monitor-failed"
+  | "monitor-not-verified"
+  | "monitor-unsupported"
   | "internal"
 
 export interface Detail<I> {

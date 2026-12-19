@@ -63,6 +63,7 @@ impl Db {
             "memory_revisions",
             "memory_entries",
             "hub_deletions",
+            "server_monitors",
             "projects",
             "assets",
         ] {

@@ -18,6 +18,7 @@ import type * as GTask from "./generated/task"
 import type * as GRemote from "./generated/remote"
 import type * as GDelegation from "./generated/delegation"
 import type * as GHub from "./generated/hub"
+import type * as GMonitor from "./generated/monitor"
 
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 type Assert<T extends true> = T
@@ -291,4 +292,24 @@ export type ContractCheck = [
   Assert<Same<H.SaveOfflineCloudAdapterRequest, GHub.SaveOfflineCloudAdapterRequest>>,
   Assert<Same<H.SetOfflineServerAccessRequest, GHub.SetOfflineServerAccessRequest>>,
   Assert<Same<H.VerifyRemoteExecutorRequest, GHub.VerifyRemoteExecutorRequest>>,
+  Assert<Same<H.HostSample, GMonitor.HostSample>>,
+  Assert<Same<H.InstallMonitorRequest, GMonitor.InstallMonitorRequest>>,
+  Assert<Same<H.MonitorActionResult, GMonitor.MonitorActionResult>>,
+  Assert<Same<H.MonitorChangedEvent, GMonitor.MonitorChangedEvent>>,
+  Assert<Same<H.MonitorStepRecord, GMonitor.MonitorStepRecord>>,
+  Assert<Same<H.ProbeArch, GMonitor.ProbeArch>>,
+  Assert<Same<H.ProbeArtifactEntry, GMonitor.ProbeArtifactEntry>>,
+  Assert<Same<H.ProbeArtifactManifest, GMonitor.ProbeArtifactManifest>>,
+  Assert<Same<H.ProbeCapabilities, GMonitor.ProbeCapabilities>>,
+  Assert<Same<H.ProbeCapabilityAvailability, GMonitor.ProbeCapabilityAvailability>>,
+  Assert<Same<H.ProbeErrorCode, GMonitor.ProbeErrorCode>>,
+  Assert<Same<H.ProbeErrorInfo, GMonitor.ProbeErrorInfo>>,
+  Assert<Same<H.ProbeHealthReport, GMonitor.ProbeHealthReport>>,
+  Assert<Same<H.ProbeLifecycleState, GMonitor.ProbeLifecycleState>>,
+  Assert<Same<H.ProbePersistenceStatus, GMonitor.ProbePersistenceStatus>>,
+  Assert<Same<H.ProbeServicePreference, GMonitor.ProbeServicePreference>>,
+  Assert<Same<H.ProbeServiceScope, GMonitor.ProbeServiceScope>>,
+  Assert<Same<H.ProbeVersionInfo, GMonitor.ProbeVersionInfo>>,
+  Assert<Same<H.ServerMonitorStatus, GMonitor.ServerMonitorStatus>>,
+  Assert<Same<H.UninstallMonitorRequest, GMonitor.UninstallMonitorRequest>>,
 ]

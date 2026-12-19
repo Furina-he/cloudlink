@@ -10,6 +10,7 @@ import { executionHandlers } from "./handlers-execution"
 import { connectionHandlers } from "./handlers-connection"
 import { memoryHandlers } from "./handlers-memory"
 import { miscHandlers } from "./handlers-misc"
+import { monitorHandlers } from "./handlers-monitor"
 import { probeHandlers } from "./handlers-probe"
 import { projectHandlers } from "./handlers-projects"
 import { remoteHandlers } from "./handlers-remote"
@@ -43,6 +44,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   ...taskHandlers,
   ...remoteHandlers,
   ...hubHandlers,
+  ...monitorHandlers,
   ...delegationHandlers,
   ...agentHandlers,
   ...miscHandlers,

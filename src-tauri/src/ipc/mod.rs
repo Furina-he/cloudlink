@@ -11,6 +11,7 @@ mod github;
 mod hub;
 mod jobs;
 mod memory;
+mod monitor;
 mod projects;
 mod publication;
 mod remote;
@@ -27,6 +28,8 @@ pub use execution::begin_runtime;
 mod p12_tests;
 #[cfg(test)]
 mod p13_tests;
+#[cfg(test)]
+mod p15a_tests;
 #[cfg(test)]
 mod p4c_tests;
 #[cfg(test)]

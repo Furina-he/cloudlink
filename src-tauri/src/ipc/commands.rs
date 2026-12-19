@@ -37,6 +37,9 @@ use crate::model::memory::{
     MemorySearchResult, PromoteLegacyNoteRequest,
 };
 use crate::model::misc::{ActivityItem, ActivityQuery, DeleteResult, SaveResult, Settings, UpdateStatus};
+use crate::model::monitor::{
+    HostSample, InstallMonitorRequest, MonitorActionResult, ServerMonitorStatus, UninstallMonitorRequest,
+};
 use crate::model::notes::AgentNote;
 use crate::model::project::{
     Project, ProjectDeleteResult, ProjectDiscoverRequest, ProjectDiscoverResult, ProjectInput, ProjectSaveResult,
@@ -808,6 +811,55 @@ pub async fn resolve_hub_conflict(
     req: ResolveHubConflictRequest,
 ) -> Result<HubOverview> {
     blocking(state, move |backend| backend.resolve_hub_conflict(req)).await
+}
+
+#[tauri::command]
+pub async fn list_server_monitors(state: State<'_, Arc<Backend>>) -> Result<Vec<ServerMonitorStatus>> {
+    early(state, |backend| backend.list_server_monitors()).await
+}
+
+#[tauri::command]
+pub async fn get_server_monitor(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<ServerMonitorStatus> {
+    early(state, move |backend| backend.get_server_monitor(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn install_server_monitor(
+    state: State<'_, Arc<Backend>>,
+    req: InstallMonitorRequest,
+) -> Result<MonitorActionResult> {
+    blocking(state, move |backend| backend.install_server_monitor(req)).await
+}
+
+#[tauri::command]
+pub async fn verify_server_monitor(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<MonitorActionResult> {
+    blocking(state, move |backend| backend.verify_server_monitor(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn stop_server_monitor(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<MonitorActionResult> {
+    blocking(state, move |backend| backend.stop_server_monitor(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn uninstall_server_monitor(
+    state: State<'_, Arc<Backend>>,
+    req: UninstallMonitorRequest,
+) -> Result<MonitorActionResult> {
+    blocking(state, move |backend| backend.uninstall_server_monitor(req)).await
+}
+
+#[tauri::command]
+pub async fn purge_server_monitor_history(
+    state: State<'_, Arc<Backend>>,
+    asset_id: String,
+) -> Result<MonitorActionResult> {
+    blocking(state, move |backend| backend.purge_server_monitor_history(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn read_server_ssh_snapshot(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<HostSample> {
+    blocking(state, move |backend| backend.read_server_ssh_snapshot(&asset_id)).await
 }
 
 #[tauri::command]

@@ -27,12 +27,12 @@ import { IncludeDetails } from "./IncludeParts"
 import { ConnectionDiagnostic } from "./ConnectionDiagnostic"
 import { useKeyCheck } from "./keyCheck"
 
-export type ConnectStepId = "key" | "reach" | "hostKey" | "login" | "include" | "convert" | "sync"
+export type ConnectStepId = "key" | "reach" | "hostKey" | "login" | "include" | "convert" | "sync" | "monitor"
 /** 「让 Agent 能用别名连接」这一步：还没到、等用户决定、正在加入、已加入、暂不加入 */
 export type IncludeState = "todo" | "waiting" | "adding" | "added" | "declined"
 export type ConnectStepState = "pending" | "running" | "done" | "attention" | "failed" | "skipped"
 /** 连接通过之后的启用阶段 */
-export type EnableStage = "saving" | "converting" | "enabling"
+export type EnableStage = "saving" | "converting" | "enabling" | "monitoring"
 
 export interface ConnectStep {
   id: ConnectStepId
@@ -64,7 +64,7 @@ export function stepOfError(id: SshErrorId): ConnectStepId {
   }
 }
 
-const ORDER: ConnectStepId[] = ["key", "reach", "hostKey", "login", "include", "convert", "sync"]
+const ORDER: ConnectStepId[] = ["key", "reach", "hostKey", "login", "include", "convert", "sync", "monitor"]
 
 /**
  * 由一次测试连接的结果推出各步骤的状态。后端只在结束时报告一次结果，
@@ -80,9 +80,16 @@ export function connectSteps(input: {
   /** 会同步到几个目录 */
   dirs: number
   include?: IncludeState | null
+  enableMonitor?: boolean
 }): ConnectStep[] {
-  const { method, test, keyCheck, enable, dirs, include } = input
-  const ids = ORDER.filter((id) => (id !== "key" || method === "key") && (id !== "include" || !!include) && (id !== "convert" || method === "password"))
+  const { method, test, keyCheck, enable, dirs, include, enableMonitor } = input
+  const ids = ORDER.filter(
+    (id) =>
+      (id !== "key" || method === "key") &&
+      (id !== "include" || !!include) &&
+      (id !== "convert" || method === "password") &&
+      (id !== "monitor" || !!enableMonitor)
+  )
   const d = copy.connect.detail
   /** 用户对加入 SSH 配置的决定，不随连接结果变化 */
   const includeStep: ConnectStep | undefined =
@@ -156,13 +163,19 @@ export function connectSteps(input: {
           ? { id: "convert", state: "running", detail: d.converting }
           : enable === "saving"
             ? { id: "convert", state: "running", detail: d.saving }
-            : { id: "convert", state: enable === "enabling" ? "done" : "pending" }
+            : { id: "convert", state: enable === "enabling" || enable === "monitoring" ? "done" : "pending" }
       const sync: ConnectStep =
         enable === "enabling"
           ? { id: "sync", state: "running", detail: d.syncing(dirs) }
-          : enable === "saving" && !password
-            ? { id: "sync", state: "running", detail: d.saving }
-            : { id: "sync", state: "pending" }
+          : enable === "monitoring"
+            ? { id: "sync", state: "done" }
+            : enable === "saving" && !password
+              ? { id: "sync", state: "running", detail: d.saving }
+              : { id: "sync", state: "pending" }
+      const monitor: ConnectStep =
+        enable === "monitoring"
+          ? { id: "monitor", state: "running", detail: d.monitoring }
+          : { id: "monitor", state: "pending" }
       return byId(
         {
           key: keyDone,
@@ -175,6 +188,7 @@ export function connectSteps(input: {
           },
           convert,
           sync,
+          monitor,
         },
         "pending"
       )
@@ -229,6 +243,8 @@ function stepTitle(id: ConnectStepId, method: ServerFormValues["connection"]["me
       return s.convert
     case "sync":
       return s.sync
+    case "monitor":
+      return s.monitor
   }
 }
 
@@ -334,6 +350,7 @@ export function ConnectFlow({
   dirs,
   include,
   includeEnvs,
+  enableMonitor,
   onTrust,
   onBack,
   onInclude,
@@ -353,6 +370,7 @@ export function ConnectFlow({
   dirs: number
   include?: IncludeState | null
   includeEnvs?: EnvId[]
+  enableMonitor?: boolean
   onTrust: () => void
   /** 指纹卡里的「返回修改」：取消这次连接并回到表单 */
   onBack: () => void
@@ -362,7 +380,7 @@ export function ConnectFlow({
   fixKey?: ReactNode
 }) {
   const keyCheck = useKeyCheck(method === "key" ? keyEnv : undefined, keyPath, 0)
-  const steps = connectSteps({ method, test, keyCheck, enable, dirs, include })
+  const steps = connectSteps({ method, test, keyCheck, enable, dirs, include, enableMonitor })
   const authLabel = copy.auth[method]
 
   return (

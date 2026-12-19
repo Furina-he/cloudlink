@@ -34,6 +34,7 @@ import type {
   RemoteServerStatus,
   SaveResult,
   ServerAsset,
+  ServerMonitorStatus,
   Target,
   Task,
 } from "@/bindings"
@@ -241,6 +242,7 @@ export const db = {
   offlineServers: [] as OfflineServerAccess[],
   offlineClouds: [] as OfflineCloudAdapterConfig[],
   hubConflicts: [] as HubSyncConflict[],
+  serverMonitors: new Map<string, ServerMonitorStatus>(),
   remoteStatus: {
     running: false,
     publicUrlChanged: false,

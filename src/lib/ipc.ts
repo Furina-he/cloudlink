@@ -40,6 +40,9 @@ import type {
   GithubScopeResult,
   GithubScopeSaveRequest,
   HubOverview,
+  HostSample,
+  InstallMonitorRequest,
+  MonitorActionResult,
   RuntimeStatus,
   ImportHost,
   Inclusion,
@@ -81,6 +84,7 @@ import type {
   ResolveHubConflictRequest,
   SaveOfflineCloudAdapterRequest,
   SaveResult,
+  ServerMonitorStatus,
   SetAssetRemoteGrantRequest,
   SetExecutorEnabledRequest,
   SetOfflineServerAccessRequest,
@@ -97,6 +101,7 @@ import type {
   TaskStatusUpdateRequest,
   TestRemoteClientResult,
   TrayCopy,
+  UninstallMonitorRequest,
   UpdateExecutionConfigRequest,
   UpdateProjectExecutionPrefRequest,
   UpdateProjectRemoteAccessRequest,
@@ -320,6 +325,22 @@ export const ipc = {
     invoke<HubOverview>("verify_offline_cloud_adapter", { assetId }),
   resolveHubConflict: (req: ResolveHubConflictRequest) =>
     invoke<HubOverview>("resolve_hub_conflict", { req }),
+  /** P15a：持续监测探针安装、验证、停止、卸载、清理历史与按需 SSH 快照 */
+  listServerMonitors: () => invoke<ServerMonitorStatus[]>("list_server_monitors"),
+  getServerMonitor: (assetId: string) =>
+    invoke<ServerMonitorStatus>("get_server_monitor", { assetId }),
+  installServerMonitor: (req: InstallMonitorRequest) =>
+    invoke<MonitorActionResult>("install_server_monitor", { req }),
+  verifyServerMonitor: (assetId: string) =>
+    invoke<MonitorActionResult>("verify_server_monitor", { assetId }),
+  stopServerMonitor: (assetId: string) =>
+    invoke<MonitorActionResult>("stop_server_monitor", { assetId }),
+  uninstallServerMonitor: (req: UninstallMonitorRequest) =>
+    invoke<MonitorActionResult>("uninstall_server_monitor", { req }),
+  purgeServerMonitorHistory: (assetId: string) =>
+    invoke<MonitorActionResult>("purge_server_monitor_history", { assetId }),
+  readServerSshSnapshot: (assetId: string) =>
+    invoke<HostSample>("read_server_ssh_snapshot", { assetId }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),
   getSettings: () => invoke<Settings>("get_settings"),
