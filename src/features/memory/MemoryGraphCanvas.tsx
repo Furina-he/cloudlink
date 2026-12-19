@@ -100,6 +100,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
 
   const graph = useMemoryStore((s) => s.graph)
   const layoutNodes = useMemoryStore((s) => s.layoutNodes)
+  const graphFocus = useMemoryStore((s) => s.graphFocus)
   const graphStatus = useMemoryStore((s) => s.graphStatus)
   const entries = useMemoryStore((s) => s.entries)
   const sideNav = useUIStore((s) => s.navPosition === "side")
@@ -134,6 +135,8 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     }
   }, [searchFocusSeq])
 
+  const emptyGraph = graph?.nodes.length === 0
+
   // 监测画布尺寸
   useEffect(() => {
     const el = stageRef.current
@@ -150,7 +153,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     const observer = new ResizeObserver(update)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [])
+  }, [emptyGraph])
 
   // 根据 localFocus 拉取对应图谱快照
   useEffect(() => {
@@ -158,6 +161,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
   }, [localFocus])
 
   const localCenterKey = localFocus ? `${localFocus.kind}:${localFocus.id}` : null
+  const focusMatches = graphFocus?.kind === localFocus?.kind && graphFocus?.id === localFocus?.id
   const rawNodes = useMemo(() => graph?.nodes ?? [], [graph])
   const rawEdges = useMemo(() => graph?.edges ?? [], [graph])
 
@@ -215,15 +219,15 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
 
   // 自动适配全图（首次打开、切换局部/全图或点击「适配全图」时执行）
   useEffect(() => {
+    if (!focusMatches || graphStatus !== "ready") return
     if (!viewport.autoFit || stageSize.w <= 0 || stageSize.h <= 0 || layoutNodes.length === 0) return
     const fit = computeFitTransform(layoutNodes, stageSize.w, stageSize.h)
     useUIStore.getState().setMemoryViewport({ ...fit, autoFit: false })
-  }, [viewport.autoFit, stageSize.w, stageSize.h, layoutNodes])
+  }, [focusMatches, graphStatus, viewport.autoFit, stageSize.w, stageSize.h, layoutNodes])
 
   // 从详情返回图谱后，将键盘焦点精确还原到原节点（若该节点已消失则聚焦搜索框）
   useEffect(() => {
-    if (!restorePending) return
-    if (displayNodes.length === 0 && graphStatus !== "ready") return
+    if (!restorePending || !focusMatches || graphStatus !== "ready" || stageSize.w <= 0) return
     useUIStore.getState().consumeMemoryRestore()
     if (focusKey) {
       const btn = stageRef.current?.querySelector<HTMLButtonElement>(
@@ -235,7 +239,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
       }
     }
     searchInputRef.current?.focus({ preventScroll: true })
-  }, [restorePending, focusKey, displayNodes.length, graphStatus])
+  }, [restorePending, focusKey, focusMatches, stageSize.w, graphStatus])
 
   // 搜索匹配（始终在所有可见节点上搜索，包括当前被聚合的知识页，且覆盖知识正文与依据）
   const entryById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries])
@@ -259,8 +263,13 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
           .toLowerCase()
         return tokens.every((t) => hay.includes(t))
       })
-      .slice(0, 10)
   }, [rawNodes, trimmedQuery, entryById])
+
+  const clampedSearchIdx = Math.min(searchIdx, Math.max(0, searchMatches.length - 1))
+  const selectedOption = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (searchOpen) selectedOption.current?.scrollIntoView({ block: "nearest" })
+  }, [clampedSearchIdx, searchOpen, searchMatches])
 
   const matchKeySet = useMemo(() => {
     const set = new Set<string>()
@@ -427,7 +436,6 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     }
   }
 
-  const emptyGraph = graphStatus === "ready" && rawNodes.length === 0
   if (emptyGraph) {
     return (
       <>
@@ -464,7 +472,6 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
   }
 
   const localNode = localCenterKey ? rawNodes.find((n) => n.key === localCenterKey) : null
-  const clampedSearchIdx = Math.min(searchIdx, Math.max(0, searchMatches.length - 1))
   const compactHud = stageSize.w > 0 && stageSize.w < 680
 
   return (
@@ -700,47 +707,51 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
         </div>
 
         {searchOpen && trimmedQuery && (
-          <div
-            role="listbox"
-            aria-label={copy.memory.graph.searchResultsLabel}
-            className="mg-hud-surface max-h-64 overflow-y-auto rounded-[10px] p-1 shadow-md"
-          >
-            {searchMatches.length === 0 ? (
-              <div className="flex flex-col items-center gap-2 px-2.5 py-3 text-center text-xs text-muted-foreground">
-                <span>{copy.memory.graph.searchEmpty}</span>
-                <Button type="button" variant="outline" size="xs" onClick={clearSearch}>
-                  {copy.memory.graph.clearSearch}
-                </Button>
+          <div className="mg-hud-surface rounded-[10px] p-1 shadow-md">
+            {searchMatches.length > 0 && (
+              <div className="px-2 py-1 text-xs text-muted-foreground" role="status">
+                {copy.memory.graph.searchCount(searchMatches.length)}
               </div>
-            ) : (
-              searchMatches.map((m, idx) => (
-                <button
-                  key={m.key}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === clampedSearchIdx}
-                  data-mg-pick={m.key}
-                  onMouseEnter={() => setSearchIdx(idx)}
-                  onClick={() => handlePickSearch(m)}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-button px-2 py-1.5 text-left outline-none",
-                    idx === clampedSearchIdx ? "bg-pill" : "hover:bg-pill"
-                  )}
-                >
-                  {kindLegendDot(m.kind)}
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="truncate text-[12.5px] font-medium text-foreground">
-                      {m.title}
-                    </span>
-                    {m.subtitle && (
-                      <span className="truncate text-[11.5px] text-muted-foreground">
-                        {m.subtitle}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              ))
             )}
+            <div role="listbox" aria-label={copy.memory.graph.searchResultsLabel} className="max-h-60 overflow-y-auto">
+              {searchMatches.length === 0 ? (
+                <div className="flex flex-col items-center gap-2 px-2.5 py-3 text-center text-xs text-muted-foreground">
+                  <span>{copy.memory.graph.searchEmpty}</span>
+                  <Button type="button" variant="outline" size="xs" onClick={clearSearch}>
+                    {copy.memory.graph.clearSearch}
+                  </Button>
+                </div>
+              ) : (
+                searchMatches.map((m, idx) => (
+                  <button
+                    key={m.key}
+                    type="button"
+                    ref={idx === clampedSearchIdx ? selectedOption : undefined}
+                    role="option"
+                    aria-selected={idx === clampedSearchIdx}
+                    data-mg-pick={m.key}
+                    onMouseMove={() => setSearchIdx(idx)}
+                    onClick={() => handlePickSearch(m)}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-button px-2 py-1.5 text-left outline-none",
+                      idx === clampedSearchIdx ? "bg-pill" : "hover:bg-pill"
+                    )}
+                  >
+                    {kindLegendDot(m.kind)}
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate text-[12.5px] font-medium text-foreground">
+                        {m.title}
+                      </span>
+                      {m.subtitle && (
+                        <span className="truncate text-[11.5px] text-muted-foreground">
+                          {m.subtitle}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
           </div>
         )}
       </div>

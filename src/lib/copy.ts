@@ -2684,6 +2684,7 @@ export const copy = {
       "local-tunnel": "电脑在线时经用户托管的 cloudflared 隧道直连本机，零服务器成本。",
       "self-hosted-hub": "部署或配对你自己的无头 cloudlink-hub。电脑在线时经双向认证 wss:// 透传工作区与资源，关机后仍可查已同步任务、记忆和已启用离机的资源。",
     } satisfies Record<RemoteRunningMode, string>,
+    directUrlPendingSync: "地址待同步",
     clientRevokePendingSync: "撤销待同步",
     enabledToast: "已开启远程接入（现有资源默认未授权远程客户端）",
     disabledToast: "已关闭远程接入并停止隧道",
@@ -3116,7 +3117,15 @@ export const copy = {
     } satisfies Record<HubSyncEntityKind, string>,
     conflictHint: (localRev: number, remoteRev: number) =>
       `本机 v${localRev} 与 Hub v${remoteRev} 并发修改，双方内容均已保留`,
-    linkConflictHint: (local: string, remote: string) => ["本机 · " + local, "Hub · " + remote].join("\n"),
+    linkConflictHint: (local: string, remote: string): string => {
+      const describe = (summary: string) => {
+        const [endpoints, relation, verification, ...evidence] = summary.split(" · ")
+        const meaning = copy.memory.linkRelation[relation as MemoryLinkRelation] ?? relation
+        const status = verification === "Verified" ? copy.memory.linkVerification.verified : copy.memory.linkVerification.unverified
+        return [endpoints, meaning, status, ...evidence].filter(Boolean).join(" · ")
+      }
+      return ["本机 · " + describe(local), "Hub · " + describe(remote)].join("\n")
+    },
     conflictKeepLocal: "保留本机",
     conflictKeepRemote: "采用 Hub",
     conflictKeepBoth: "保留两版",
@@ -3258,6 +3267,7 @@ export const copy = {
       searchPlaceholder: "搜索项目、资源或知识…",
       searchLabel: "搜索可见节点",
       searchResultsLabel: "匹配节点",
+      searchCount: (count: number) => count + " 个匹配节点",
       searchEmpty: "没有匹配的节点",
       clearSearch: "清除搜索",
       legendLabel: "图例",

@@ -28,6 +28,20 @@ pub fn service_name(data_dir: &Path) -> String {
     format!("cloudlink.password.v1.{hex}")
 }
 
+fn valid_credential_key(key: &str) -> bool {
+    let valid_id = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if matches!(key, "hub:pairing-secret" | "remote:named-tunnel-token") {
+        return true;
+    }
+    if let Some(client) = key.strip_prefix("remote:direct-url:rc_") {
+        return valid_id(client.strip_suffix(":alternate").unwrap_or(client));
+    }
+    key.strip_prefix("hub:cloud:")
+        .unwrap_or(key)
+        .strip_prefix("ast_")
+        .is_some_and(valid_id)
+}
+
 pub struct OsCredentialStore {
     service: String,
 }
@@ -45,7 +59,7 @@ impl OsCredentialStore {
                 "native credential storage is disabled in unit tests; inject a mock",
             ));
         }
-        if !asset_id.starts_with("ast_") || !asset_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !valid_credential_key(asset_id) {
             return Err(AppError::internal("invalid credential key"));
         }
         keyring::Entry::new(&self.service, asset_id).map_err(|e| AppError::internal(format!("keyring: {e}")))
@@ -107,6 +121,30 @@ impl CredentialStore for MemoryCredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_accepts_only_known_scoped_keys() {
+        for key in [
+            "ast_server_01",
+            "hub:pairing-secret",
+            "hub:cloud:ast_cloudflare",
+            "remote:named-tunnel-token",
+            "remote:direct-url:rc_01",
+            "remote:direct-url:rc_01:alternate",
+        ] {
+            assert!(valid_credential_key(key));
+        }
+        for key in [
+            "",
+            "rc_01",
+            "remote:direct-url:rc_",
+            "remote:direct-url:rc_01:other",
+            "ast_01/path",
+            "remote:direct-url:ast_01",
+        ] {
+            assert!(!valid_credential_key(key));
+        }
+    }
 
     #[test]
     fn native_store_is_disabled_in_tests() {

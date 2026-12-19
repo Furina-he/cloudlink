@@ -181,6 +181,7 @@ export const db = {
   notes: structuredClone(fx.notes),
   memoryEntries: [] as MemoryEntry[],
   memoryLinks: [] as MemoryLink[],
+  deletedLinkRevisions: new Map<string, number>(),
   memoryRequests: new Map<string, string>(),
   taskRequests: new Map<string, string>(),
   collectionRevision: 0,
@@ -282,6 +283,7 @@ if (scenario === "empty" || scenario === "memory-empty") {
   db.notes = []
   db.memoryEntries = []
   db.memoryLinks = []
+  db.deletedLinkRevisions.clear()
   db.memoryRequests.clear()
   db.taskRequests.clear()
   db.memoryRevisions = {}

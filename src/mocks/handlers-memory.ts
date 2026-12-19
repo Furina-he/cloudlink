@@ -241,6 +241,10 @@ function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
     db.memoryLinks = previousLinks
     throw error
   }
+  if (input.removeLinkIds?.length) {
+    const removed = new Set(input.removeLinkIds)
+    previousLinks.filter((link) => removed.has(link.id)).forEach(rememberLinkDeletion)
+  }
   if (existing) {
     Object.assign(existing, entry)
   } else {
@@ -262,6 +266,10 @@ function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
   })
   void emit("memory://changed", { entryId: entry.id, revision: entry.revision })
   return entry
+}
+
+function rememberLinkDeletion(link: MemoryLink) {
+  db.deletedLinkRevisions.set(link.id, link.revision + 1)
 }
 
 function revertMemoryEntry(req: MemoryRevertRequest): MemoryEntry {
@@ -289,11 +297,16 @@ function revertMemoryEntry(req: MemoryRevertRequest): MemoryEntry {
   entry.updatedAt = ts
 
   if (target.links) {
-    db.memoryLinks = db.memoryLinks.filter(
-      (l) => !((l.fromKind === "memory" && l.fromId === entry.id) || (l.toKind === "memory" && l.toId === entry.id))
-    )
+    db.memoryLinks = db.memoryLinks.filter((link) => {
+      const incident = (link.fromKind === "memory" && link.fromId === entry.id) ||
+        (link.toKind === "memory" && link.toId === entry.id)
+      if (incident) rememberLinkDeletion(link)
+      return !incident
+    })
     for (const saved of target.links) {
-      db.memoryLinks.push({ ...structuredClone(saved), revision: saved.revision + 1, updatedAt: ts })
+      const revision = Math.max(saved.revision, db.deletedLinkRevisions.get(saved.id) ?? 0) + 1
+      db.deletedLinkRevisions.delete(saved.id)
+      db.memoryLinks.push({ ...structuredClone(saved), revision, updatedAt: ts })
     }
   }
   const rev: MemoryRevision = {
@@ -819,7 +832,7 @@ function saveMemoryLink(input: MemoryLinkInput): MemoryLink {
     params: { relation: link.relation, from: link.fromId, to: link.toId },
     ok: true,
   })
-  void emit("memory://changed", { entryId: link.fromKind === "memory" ? link.fromId : link.toId, revision: link.revision })
+  void emit("memory://changed", { entryId: "*", revision: ++db.collectionRevision })
   return link
 }
 
@@ -827,16 +840,14 @@ function deleteMemoryLink(id: string) {
   const idx = db.memoryLinks.findIndex((l) => l.id === id)
   if (idx < 0) fail("not-found", { id })
   const [removed] = db.memoryLinks.splice(idx, 1)
+  rememberLinkDeletion(removed)
   logActivity({
     kind: "memory",
     messageId: "memory-link-deleted",
     params: { relation: removed.relation, from: removed.fromId, to: removed.toId },
     ok: true,
   })
-  void emit("memory://changed", {
-    entryId: removed.fromKind === "memory" ? removed.fromId : removed.toId,
-    revision: removed.revision + 1,
-  })
+  void emit("memory://changed", { entryId: "*", revision: ++db.collectionRevision })
 }
 
 type Args = Record<string, unknown>

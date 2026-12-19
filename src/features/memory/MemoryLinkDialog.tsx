@@ -46,6 +46,7 @@ export function MemoryLinkDialog({
   const assetsById = useAssetStore((s) => s.byId)
   const entries = useMemoryStore((s) => s.entries)
 
+  const [initialLinks] = useState(() => useMemoryStore.getState().detailById[entryId]?.links ?? [])
   const [targetKind, setTargetKind] = useState<MemoryNodeKind>(() =>
     projectIds.length > 0 ? "project" : assetIds.length > 0 ? "asset" : "memory"
   )
@@ -83,7 +84,13 @@ export function MemoryLinkDialog({
     setBusy(true)
     setError(null)
     try {
+      const existing = initialLinks.find((link) =>
+        link.removable && link.direction === "outgoing" && link.peerKind === targetKind &&
+        link.peerId === effectiveTargetId && link.relation === relation
+      )
       await useMemoryStore.getState().saveLink({
+        id: existing?.linkId,
+        expectedRevision: existing?.revision,
         fromKind: "memory",
         fromId: entryId,
         toKind: targetKind,

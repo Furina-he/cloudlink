@@ -23,6 +23,7 @@ import { ipc, toIpcError } from "@/lib/ipc"
 import { layoutGraph, type Point, type PositionedNode } from "@/features/memory/layout"
 import type { LoadStatus } from "./assets"
 import { useNotesStore } from "./notes"
+import { useUIStore } from "./ui"
 
 export interface MemoryGraphFocus {
   kind: MemoryNodeKind
@@ -71,6 +72,12 @@ function computeGraphLayout(
   }
 }
 
+// Keep the requested focus separate from the last rendered snapshot while IPC is in flight.
+let requestedFocus: MemoryGraphFocus | null = null
+let graphRequest = 0
+let overviewRequest = 0
+const detailRequests = new Map<string, symbol>()
+
 export const useMemoryStore = create<MemoryState>()((set, get) => ({
   overview: null,
   entries: [],
@@ -86,48 +93,30 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
   maintaining: false,
 
   load: async () => {
-    set({ status: "loading", graphStatus: "loading", error: null, graphError: null })
-    try {
-      const [overview, graph] = await Promise.all([ipc.getMemoryOverview(), ipc.getMemoryGraph()])
-      const { layoutNodes, stablePositions } = computeGraphLayout(graph, get().stablePositions, null)
-      set({
-        overview,
-        entries: overview.entries,
-        graph,
-        layoutNodes,
-        stablePositions,
-        graphFocus: null,
-        status: "ready",
-        graphStatus: "ready",
-        error: null,
-        graphError: null,
-      })
-    } catch (e) {
-      const err = toIpcError(e)
-      set({ status: "error", graphStatus: "error", error: err, graphError: err })
-    }
+    set({ status: "loading", error: null })
+    requestedFocus = useUIStore.getState().memoryLocalFocus
+    await get().refresh()
   },
 
   loadGraph: async (focus = null) => {
+    const request = ++graphRequest
+    requestedFocus = focus
     set({ graphStatus: "loading", graphError: null })
     try {
       const graph = await ipc.getMemoryGraph(focus?.kind, focus?.id)
-      const { layoutNodes, stablePositions } = computeGraphLayout(graph, get().stablePositions, focus)
-      set({ graph, layoutNodes, stablePositions, graphFocus: focus, graphStatus: "ready", graphError: null })
+      if (request !== graphRequest) return null
+      const layout = computeGraphLayout(graph, get().stablePositions, focus)
+      set({ graph, ...layout, graphFocus: focus, graphStatus: "ready", graphError: null })
       return graph
     } catch (e) {
+      if (request !== graphRequest) return null
       const err = toIpcError(e)
-      if (focus && err.id === "not-found") {
-        // 局部聚焦的目标已被删除或撤权，自动退回全图
-        try {
-          const full = await ipc.getMemoryGraph()
-          const { layoutNodes, stablePositions } = computeGraphLayout(full, get().stablePositions, null)
-          set({ graph: full, layoutNodes, stablePositions, graphFocus: null, graphStatus: "ready", graphError: null })
-          return full
-        } catch (fallbackErr) {
-          set({ graphStatus: "error", graphError: toIpcError(fallbackErr) })
-          return null
+      if (focus && (err.id === "not-found" || err.id === "scope-denied")) {
+        const ui = useUIStore.getState()
+        if (ui.memoryLocalFocus?.id === focus.id && ui.memoryLocalFocus.kind === focus.kind) {
+          ui.clearMemoryLocalGraph()
         }
+        return get().loadGraph(null)
       }
       set({ graphStatus: "error", graphError: err })
       return null
@@ -135,56 +124,46 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
   },
 
   refresh: async (activeDetailId) => {
+    const request = ++overviewRequest
+    const graph = get().loadGraph(requestedFocus)
     try {
-      let focus = get().graphFocus
-      const [overview, graph] = await Promise.all([
-        ipc.getMemoryOverview(),
-        ipc.getMemoryGraph(focus?.kind, focus?.id).catch(async (e) => {
-          if (focus && toIpcError(e).id === "not-found") {
-            focus = null
-            set({ graphFocus: null })
-            return ipc.getMemoryGraph()
-          }
-          throw e
-        }),
-      ])
-      const { layoutNodes, stablePositions } = computeGraphLayout(graph, get().stablePositions, focus)
-      const validIds = new Set(overview.entries.map((e) => e.id))
-      const nextDetails: Record<string, MemoryEntryDetail> = {}
-      for (const [id, detail] of Object.entries(get().detailById)) {
-        if (validIds.has(id)) nextDetails[id] = detail
-      }
+      const overview = await ipc.getMemoryOverview()
+      if (request !== overviewRequest) return
+      const { memoryNode } = useUIStore.getState()
+      const refreshId = memoryNode?.kind === "memory" ? memoryNode.id : activeDetailId
+      const active = overview.entries.find((entry) => entry.id === refreshId && entry.status !== "archived")
+      const cached = active && get().detailById[active.id]
+      // Links and peer names may change without incrementing the page revision.
+      detailRequests.clear()
       set({
         overview,
         entries: overview.entries,
-        graph,
-        layoutNodes,
-        stablePositions,
-        detailById: nextDetails,
+        detailById: active && cached?.entry.revision === active.revision ? { [active.id]: cached } : {},
         status: "ready",
-        graphStatus: "ready",
         error: null,
-        graphError: null,
       })
-      const refreshId = activeDetailId ?? Object.keys(nextDetails)[0]
-      if (refreshId && validIds.has(refreshId)) {
-        void get()
-          .loadDetail(refreshId)
-          .catch(() => undefined)
+      if (active) await get().loadDetail(active.id).catch(() => undefined)
+    } catch (e) {
+      if (request === overviewRequest && get().status === "loading") {
+        set({ status: "error", error: toIpcError(e) })
       }
-    } catch {
-      // 静默刷新失败不打断用户当前界面
+    } finally {
+      await graph
     }
   },
 
   loadDetail: async (entryId) => {
+    const request = Symbol()
+    detailRequests.set(entryId, request)
     try {
       const detail = await ipc.getMemoryDetail(entryId)
-      set((s) => ({ detailById: { ...s.detailById, [entryId]: detail } }))
+      if (detailRequests.get(entryId) === request) {
+        set((s) => ({ detailById: { ...s.detailById, [entryId]: detail } }))
+      }
       return detail
     } catch (e) {
       const err = toIpcError(e)
-      if (err.id === "not-found") {
+      if (detailRequests.get(entryId) === request && (err.id === "not-found" || err.id === "scope-denied")) {
         set((s) => {
           const next = { ...s.detailById }
           delete next[entryId]
@@ -192,6 +171,8 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
         })
       }
       throw err
+    } finally {
+      if (detailRequests.get(entryId) === request) detailRequests.delete(entryId)
     }
   },
 
@@ -236,18 +217,7 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
     set({ maintaining: true })
     try {
       const overview = await ipc.runMemoryMaintenance(req)
-      const focus = get().graphFocus
-      const graph = await ipc.getMemoryGraph(focus?.kind, focus?.id).catch(() => get().graph)
-      const computed = graph ? computeGraphLayout(graph, get().stablePositions, focus) : null
-      set({
-        overview,
-        entries: overview.entries,
-        graph,
-        ...(computed ?? {}),
-        status: "ready",
-        graphStatus: graph ? "ready" : get().graphStatus,
-        error: null,
-      })
+      await get().refresh()
       return overview
     } finally {
       set({ maintaining: false })

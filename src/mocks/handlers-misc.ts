@@ -74,6 +74,7 @@ function resetData() {
   db.notes = []
   db.memoryEntries = []
   db.memoryLinks = []
+  db.deletedLinkRevisions.clear()
   db.memoryRequests.clear()
   db.taskRequests.clear()
   db.memoryRevisions = {}

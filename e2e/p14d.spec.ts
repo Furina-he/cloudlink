@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url"
 
 import { collectConsoleErrors, openServer, ready, toastText } from "./helpers"
 
+test.use({ viewport: { width: 1000, height: 680 } })
+
 const P14_SHOTS = fileURLToPath(new URL("../test-results/p14/app", import.meta.url))
 const p14Shot = (page: Page, name: string) =>
   page.screenshot({ path: `${P14_SHOTS}/${name}.png`, animations: "disabled" })
@@ -199,8 +201,8 @@ test.describe("P14d MCP 专属地址直连（免 OAuth 默认流程）", () => {
     await hubRemoteSec.getByRole("button", { name: "默认专属地址 的更多操作" }).click()
     await page.getByRole("menuitem", { name: "重置地址" }).click()
     await page.getByRole("alertdialog").getByRole("button", { name: "立即重置" }).click()
-    await expect(toastText(page, /待自托管 Hub 重连后同步生效/)).toBeVisible()
-    await expect(hubRemoteSec.getByText(/撤销待同步/).first()).toBeVisible()
+    await expect(toastText(page, /等待自托管 Hub 确认新地址/)).toBeVisible()
+    await expect(hubRemoteSec.getByText(/地址待同步/).first()).toBeVisible()
 
     // 4. 深色主题 + 侧栏导航（1000x680 与 760x520 无横向溢出）
     await ready(page, "?mock=p14d")
@@ -227,4 +229,27 @@ test.describe("P14d MCP 专属地址直连（免 OAuth 默认流程）", () => {
     expect(overflow).toBe(false)
     expect(errors).toEqual([])
   })
+})
+
+test("Hub 关联冲突展示双方依据并保留两版", async ({ page }) => {
+  await ready(page, "?mock=p13")
+  await page.evaluate(async () => {
+    const { db } = await import("/src/mocks/state.ts")
+    const { useHubStore } = await import("/src/stores/hub.ts")
+    Object.assign(db.hubConflicts[0], {
+      entityKind: "memory-link",
+      title: "安装包来源",
+      localSummary: "mem_release → ast_github · depends-on · Verified · 已核实安装包名称",
+      remoteSummary: "mem_release → ast_github · depends-on · Unverified · 直链返回 404",
+    })
+    await useHubStore.getState().refresh()
+  })
+  await page.keyboard.press("Control+2")
+  await expect(page.getByText(/并发同步冲突 · 知识关联/)).toBeVisible()
+  const evidence = page.getByText(/已核实安装包名称/)
+  await expect(evidence).toContainText("直链返回 404")
+  await evidence.scrollIntoViewIfNeeded()
+  await p14Shot(page, "p14b-link-conflict-1000")
+  await page.getByRole("button", { name: "保留两版" }).click()
+  await expect(evidence).toHaveCount(0)
 })

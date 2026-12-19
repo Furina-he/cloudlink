@@ -306,7 +306,12 @@ impl Backend {
         let offline_servers = db.list_offline_servers()?;
         let offline_clouds = db.list_offline_clouds()?;
         let conflicts = db.list_hub_conflicts(false)?;
-        let pending_revocations = db.list_pending_revocations(true)?.len() as u32;
+        let pending_revocations = db
+            .list_pending_revocations(true)?
+            .into_iter()
+            .map(|pending| pending.auth_revision)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u32;
         let unresolved_conflicts = conflicts.len() as u32;
         let status = self.hub_runtime_status(&config, pending_revocations, unresolved_conflicts);
         let previews = compute_offline_previews(&db, &config, &status)?;
@@ -652,10 +657,7 @@ impl Backend {
         drop(_edit);
 
         if mem_changed {
-            self.emit(
-                "memory://changed",
-                &json!({ "entryId": "*", "revision": outcome.applied_seq + 1 }),
-            );
+            self.emit_memory_snapshot(false);
         }
         if task_changed {
             self.emit(
@@ -1048,10 +1050,7 @@ impl Backend {
         self.emit_hub_changed();
         match resolved.entity_kind {
             HubSyncEntityKind::MemoryLink => {
-                self.emit(
-                    "memory://changed",
-                    &json!({ "entryId": "*", "revision": resolved.local_revision + 1 }),
-                );
+                self.emit_memory_snapshot(false);
                 self.request_hub_sync();
             }
             HubSyncEntityKind::Memory => {

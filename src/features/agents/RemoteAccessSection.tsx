@@ -487,7 +487,7 @@ export function RemoteAccessSection() {
                       <span className="text-xs font-normal text-muted-foreground">· {scopeText}</span>
                       {client.hubSyncState === "pending-sync" && (
                         <span className="text-xs font-normal text-warning">
-                          · {copy.remote.clientRevokePendingSync}
+                          · {client.revoked ? copy.remote.clientRevokePendingSync : copy.remote.directUrlPendingSync}
                         </span>
                       )}
                     </span>

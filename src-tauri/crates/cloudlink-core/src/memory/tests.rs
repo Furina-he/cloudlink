@@ -1829,6 +1829,13 @@ fn history_and_hub_project_links_without_mutating_local_snapshots() {
     assert!(detail.revisions[0].links.as_ref().unwrap().is_empty());
     let bundle = crate::hub::sync::build_desktop_sync_bundle(&db, &entry.updated_at).unwrap();
     assert!(bundle.memory_revisions[0].links.as_ref().unwrap().is_empty());
+    let hub = Db::open_in_memory().unwrap();
+    hub.upsert_memory_entry_synced(&entry).unwrap();
+    let original = db.list_memory_revisions(&entry.id).unwrap().pop().unwrap();
+    hub.insert_memory_revision_ignore(&original).unwrap();
+    let result = crate::hub::sync::apply_sync_bundle_on_hub(&hub, &bundle, "narrow", &entry.updated_at).unwrap();
+    assert!(result.delta.memory_revisions[0].links.as_ref().unwrap().is_empty());
+    assert_eq!(hub.list_memory_revisions(&entry.id).unwrap().len(), 1);
     assert_eq!(
         db.list_memory_revisions(&entry.id).unwrap()[0]
             .links
@@ -1837,4 +1844,60 @@ fn history_and_hub_project_links_without_mutating_local_snapshots() {
             .len(),
         1
     );
+}
+
+#[test]
+fn sync_after_reverting_a_deleted_link_restores_both_databases() {
+    use crate::hub::sync::{apply_hub_delta_on_desktop, apply_sync_bundle_on_hub, build_desktop_sync_bundle};
+    let (_dir, paths, db) = setup();
+    let hub = Db::open_in_memory().unwrap();
+    let scope = VisibilityScope::desktop();
+    let now = 1_798_000_000;
+    let page = |title: &str| base_entry_input(MemoryScope::Global, None, title, "General notes");
+    let peer = save_entry(&paths, &db, page("Peer"), MemorySource::User, None, &scope, now).unwrap();
+    let mut input = page("Source");
+    input.links = Some(
+        serde_json::from_value(serde_json::json!([{
+            "toKind":"memory", "toId":peer.id, "relation":"documents"
+        }]))
+        .unwrap(),
+    );
+    let entry = save_entry(&paths, &db, input, MemorySource::User, None, &scope, now).unwrap();
+    let sync = |delivery: &str| {
+        let bundle = build_desktop_sync_bundle(&db, &entry.updated_at).unwrap();
+        let ack = apply_sync_bundle_on_hub(&hub, &bundle, delivery, &entry.updated_at).unwrap();
+        apply_hub_delta_on_desktop(&db, &ack.delta, delivery, &entry.updated_at).unwrap();
+    };
+    sync("initial");
+    let link = hub.list_memory_links().unwrap().pop().unwrap();
+    delete_link(&paths, &db, &link.id, &scope, now + 1).unwrap();
+    sync("removed");
+    assert!(hub.get_memory_link(&link.id).unwrap().is_none());
+    revert_entry(
+        &paths,
+        &db,
+        MemoryRevertRequest {
+            entry_id: entry.id.clone(),
+            target_revision: 1,
+            expected_revision: Some(1),
+        },
+        now + 2,
+    )
+    .unwrap();
+    sync("reverted");
+    sync("repeat");
+    assert_eq!(hub.get_memory_link(&link.id).unwrap().unwrap().revision, 3);
+    assert_eq!(hub.list_memory_links().unwrap(), db.list_memory_links().unwrap());
+
+    // Reuse the same graph across the batch, including nodes without any backlinks.
+    for index in 0..200 {
+        let mut isolated = peer.clone();
+        isolated.id = format!("mem_isolated_{index}");
+        db.upsert_memory_entry_synced(&isolated).unwrap();
+    }
+    let batch = read_entry_relations(&db, &scope, &db.list_memory_entries().unwrap(), false, now).unwrap();
+    assert_eq!(batch.len(), 202);
+    assert_eq!(batch[&peer.id].links[0].peer_id, entry.id);
+    assert_eq!(batch[&entry.id].links[0].revision, Some(3));
+    assert!(batch["mem_isolated_199"].links.is_empty());
 }

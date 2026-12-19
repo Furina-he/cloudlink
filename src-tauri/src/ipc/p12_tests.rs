@@ -854,6 +854,8 @@ fn p14d_direct_url_upgrade_isolation_https_copy_quick_change_reset_and_hub_pendi
     let copied_after_reset = f.backend.copy_remote_direct_url(&default_direct.id).unwrap();
     let secret_v2 = copied_after_reset.url.rsplit("/mcp/").next().unwrap().to_string();
     assert_ne!(secret_v1, secret_v2);
+    let alternate = format!("remote:direct-url:{}:alternate", default_direct.id);
+    assert!(f.backend.credentials.get(&alternate).unwrap().is_some());
 
     // 6. 配置离线 Hub 后重置专属地址，必须诚实标出 pending-sync，且 HTTP 协议 Hub 拒绝复制
     {
@@ -900,6 +902,7 @@ fn p14d_direct_url_upgrade_isolation_https_copy_quick_change_reset_and_hub_pendi
     assert!(f.backend.credentials.get(&key1).unwrap().is_some());
     assert!(f.backend.credentials.get(&key2).unwrap().is_some());
     f.backend.reset_data().unwrap();
+    assert!(f.backend.credentials.get(&alternate).unwrap().is_none());
     assert!(f.backend.credentials.get(&key1).unwrap().is_none());
     assert!(f.backend.credentials.get(&key2).unwrap().is_none());
 }

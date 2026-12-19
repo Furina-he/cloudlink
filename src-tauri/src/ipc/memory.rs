@@ -112,17 +112,7 @@ impl Backend {
             },
             true,
         );
-        let entry_id = if link.from_kind == MemoryNodeKind::Memory {
-            link.from_id.as_str()
-        } else if link.to_kind == MemoryNodeKind::Memory {
-            link.to_id.as_str()
-        } else {
-            "*"
-        };
-        self.emit(
-            "memory://changed",
-            &serde_json::json!({ "entryId": entry_id, "revision": link.revision }),
-        );
+        self.emit_memory_snapshot(false);
         Ok(link)
     }
 
@@ -153,17 +143,7 @@ impl Backend {
             },
             true,
         );
-        let entry_id = if existing.from_kind == MemoryNodeKind::Memory {
-            existing.from_id.as_str()
-        } else if existing.to_kind == MemoryNodeKind::Memory {
-            existing.to_id.as_str()
-        } else {
-            "*"
-        };
-        self.emit(
-            "memory://changed",
-            &serde_json::json!({ "entryId": entry_id, "revision": existing.revision + 1 }),
-        );
+        self.emit_memory_snapshot(false);
         Ok(())
     }
 

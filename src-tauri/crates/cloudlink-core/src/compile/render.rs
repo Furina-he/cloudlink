@@ -13,7 +13,7 @@ use crate::model::env::EnvId;
 use crate::model::github::GithubScopeMode;
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 
-pub const TEMPLATE_VERSION: u32 = 11;
+pub const TEMPLATE_VERSION: u32 = 12;
 pub const DESCRIPTION_LIMIT: usize = 1024;
 pub const HEALTH_CHECK: &str = include_str!("templates/health-check.md");
 /// 等待审批、超时和结果不明时怎么办；正文只留一句指向它

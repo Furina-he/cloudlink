@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url"
 
 import { collectConsoleErrors, openServer, ready, toastText } from "./helpers"
 
+test.use({ viewport: { width: 1000, height: 680 } })
+
 const P14_SHOTS = fileURLToPath(new URL("../test-results/p14/app", import.meta.url))
 const p14Shot = async (page: Page, name: string) => {
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
@@ -128,11 +130,22 @@ test.describe("P14c 全画布记忆图谱与独立知识详情", () => {
     await expect(stage.locator('[data-mg-node="project:prj_website"]')).toBeVisible()
     // 孤立节点不在项目局部 1-hop 子图内
     await expect(stage.locator('[data-mg-node="memory:mem_orphan_note"]')).toHaveCount(0)
+    const transform = () => stage.locator("[data-mg-viewport]").evaluate((el) =>
+      ["data-scale", "data-tx", "data-ty"].map((key) => el.getAttribute(key))
+    )
+    const local = await transform()
+    await stage.getByRole("button", { name: "适配全图" }).click()
+    expect(await transform()).toEqual(local)
     await p14Shot(page, "p14c-local-graph-light-top-1000")
 
     // 回到全图
     await stage.getByRole("button", { name: "回到全图" }).click()
     await expect(stage.locator('[data-mg-node="memory:mem_orphan_note"]')).toBeVisible()
+
+    const full = await transform()
+    expect(full).not.toEqual(local)
+    await stage.getByRole("button", { name: "适配全图" }).click()
+    expect(await transform()).toEqual(full)
 
     // 从资源详情进入局部图谱
     await page.keyboard.press("Control+1")
@@ -254,3 +267,95 @@ test.describe("P14c 全画布记忆图谱与独立知识详情", () => {
     await context.close()
   })
 })
+
+test("阅读第二篇知识时自动刷新外部修订", async ({ page }) => {
+  await ready(page, "?mock=p14")
+  await openMemoryNav(page)
+  await page.locator('[data-mg-node="memory:mem_prj_release"]').click()
+  await expect(page.locator("#detail-title")).toContainText("安装包直链")
+  await page.keyboard.press("Escape")
+  await page.locator('[data-mg-node="memory:mem_worker_cache"]').click()
+  await expect(page.locator("#detail-title")).toContainText("Worker 边缘缓存")
+  await page.evaluate(async () => {
+    const { useMemoryStore } = await import("/src/stores/memory.ts")
+    const { ipc } = await import("/src/lib/ipc.ts")
+    const store = useMemoryStore.getState()
+    const { entry } = await store.loadDetail("mem_worker_cache")
+    await ipc.saveMemoryEntry({ ...entry, title: "Worker 缓存已重新核实", expectedRevision: entry.revision })
+    await store.refresh()
+  })
+  await expect(page.locator("#detail-title")).toHaveText("Worker 缓存已重新核实")
+})
+
+test("乱序返回的局部图与刷新均不能覆盖最后选择", async ({ page }) => {
+  await ready(page, "?mock=p14")
+  const result = await page.evaluate(async () => {
+    const { useMemoryStore } = await import("/src/stores/memory.ts")
+    const { ipc } = await import("/src/lib/ipc.ts")
+    const { loadGraph, refresh } = useMemoryStore.getState()
+    const original = ipc.getMemoryGraph
+    const first = { kind: "project", id: "prj_website" }
+    await loadGraph(first)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    ipc.getMemoryGraph = async (kind: string, id: string) => {
+      const snapshot = await original(kind, id)
+      if (id === first.id) await gate
+      return snapshot
+    }
+    const old = [refresh(), loadGraph(first)]
+    await loadGraph({ kind: "asset", id: "ast_hk_edge" })
+    release()
+    await Promise.all(old)
+    const { graphFocus, layoutNodes } = useMemoryStore.getState()
+    return { focus: graphFocus?.id, hasAsset: layoutNodes.some((n: { id: string }) => n.id === "ast_hk_edge") }
+  })
+  expect(result).toEqual({ focus: "ast_hk_edge", hasAsset: true })
+})
+
+test("密集图搜索能用键盘打开第十一项", async ({ page }) => {
+  await ready(page, "?mock=memory-dense")
+  await openMemoryNav(page)
+  const search = page.locator("[data-mg-search]")
+  await search.fill("mem_")
+  const options = page.getByRole("option")
+  await expect(options.nth(10)).toBeAttached()
+  const count = await options.count()
+  await expect(page.getByText(String(count) + " 个匹配节点")).toBeVisible()
+  for (let i = 0; i < 10; i++) await search.press("ArrowDown")
+  const target = options.nth(10)
+  await expect(target).toHaveAttribute("aria-selected", "true")
+  await expect(target).toBeInViewport()
+  const title = await target.locator(".truncate").first().innerText()
+  await p14Shot(page, "p14c-search-dense-1000")
+  await search.press("Enter")
+  await expect(page.locator("#detail-title")).toHaveText(title)
+})
+
+for (const [width, height] of [[1000, 680], [760, 520]]) {
+  for (const nav of ["top", "side"]) {
+    for (const theme of ["light", "dark"] as const) {
+      test(`图谱布局 ${width}×${height} ${nav} ${theme}`, async ({ page }) => {
+        await page.setViewportSize({ width, height })
+        await page.emulateMedia({ colorScheme: theme })
+        await page.addInitScript((position) => localStorage.setItem("cloudlink-nav-position", position), nav)
+        await ready(page, "?mock=p14")
+        await openMemoryNav(page)
+        const stage = page.locator("[data-mg-stage]")
+        await expect(page.locator("html")).toHaveClass(new RegExp(theme))
+        await expect(stage.locator('[data-mg-node="memory:mem_prj_release"]')).toBeInViewport()
+        const box = (await stage.boundingBox())!
+        expect(box.width).toBe(nav === "top" ? width : width - 200)
+        expect(box.x + box.width).toBeLessThanOrEqual(width)
+        expect(box.y + box.height).toBeLessThanOrEqual(height)
+        await p14Shot(page, `p14c-graph-${theme}-${nav}-${width}`)
+        await stage.locator("[data-mg-search]").fill("安装包直链")
+        await page.keyboard.press("Enter")
+        await expect(page.locator("#detail-title")).toContainText("安装包直链")
+        await page.keyboard.press("Escape")
+        await expect(stage.locator("[data-mg-search]")).toHaveValue("安装包直链")
+        await expect(stage.locator('[data-mg-node="memory:mem_prj_release"]')).toBeFocused()
+      })
+    }
+  }
+}

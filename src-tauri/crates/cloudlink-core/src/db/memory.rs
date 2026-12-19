@@ -305,10 +305,12 @@ impl Db {
 
     /// Only the Hub cache follows changes in the desktop's authorized link projection.
     pub(crate) fn upsert_hub_revision_projection(&self, rev: &MemoryRevision) -> Result<()> {
-        self.insert_memory_revision_ignore(rev)?;
         self.conn.execute(
-            "UPDATE memory_revisions SET json = json_set(json, '$.links', json_extract(?2, '$.links')) WHERE id = ?1",
-            params![rev.id, to_json(rev)?],
+            "INSERT OR IGNORE INTO memory_revisions (id, entry_id, revision, created_at, json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET json = json_set(memory_revisions.json, '$.links', json_extract(excluded.json, '$.links'))
+             WHERE json_extract(memory_revisions.json, '$.links') IS NOT json_extract(excluded.json, '$.links')",
+            params![rev.id, rev.entry_id, rev.revision as i64, rev.created_at, to_json(rev)?],
         )?;
         Ok(())
     }

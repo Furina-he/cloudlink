@@ -57,11 +57,6 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
 
     let all_assets = db.list_assets()?;
     let all_projects = db.list_projects()?;
-    let hub_scope = crate::memory::VisibilityScope::restricted_with_projects(
-        allowed_assets.iter().cloned(),
-        allowed_projects.iter().cloned(),
-    );
-
     let assets: Vec<Asset> = all_assets
         .iter()
         .filter(|a| allowed_assets.contains(a.id()))
@@ -75,14 +70,18 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         .cloned()
         .collect();
 
+    let allowed_assets: BTreeSet<String> = assets.iter().map(|a| a.id().to_owned()).collect();
+    let allowed_projects: BTreeSet<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let hub_scope = crate::memory::VisibilityScope::restricted_with_projects(
+        allowed_assets.iter().cloned(),
+        allowed_projects.iter().cloned(),
+    );
     let memory_entries: Vec<MemoryEntry> = db
         .list_memory_entries()?
         .into_iter()
         .filter(|m| {
             memory_visible_for_hub(m, &allowed_assets, &allowed_projects)
-                && hub_scope
-                    .check_memory_text(&all_assets, &m.title, &m.content, m.verification_evidence.as_deref())
-                    .is_ok()
+                && hub_scope.entry_visible(m, &all_assets, &all_projects)
         })
         .collect();
     let visible_memory_ids: BTreeSet<String> = memory_entries.iter().map(|m| m.id.clone()).collect();
@@ -277,13 +276,19 @@ pub fn apply_sync_bundle_on_hub(
             applied_seq: cfg.last_sync_seq,
             auth_revision: current_auth_rev,
             conflicts: db.list_hub_conflicts(false)?,
-            acked_revocation_ids: bundle.pending_revocation_ids.clone(),
+            acked_revocation_ids: if bundle.auth_revision == current_auth_rev {
+                bundle.pending_revocation_ids.clone()
+            } else {
+                Vec::new()
+            },
             delta,
         });
     }
 
     // 1. 授权与客户端：只接受 auth_revision >= current_auth_rev，绝不让旧快照复活已撤销客户端或扩宽范围
     let auth_applied = bundle.auth_revision >= current_auth_rev;
+    // Keep the previous inventory until evidence mentioning a just-revoked asset has been checked.
+    let previous_assets = db.list_assets()?;
     let effective_auth_rev = if auth_applied {
         db.advance_hub_auth_revision(bundle.auth_revision)?;
         // 同步管理端权威客户端状态；已撤销客户端永远不能被同版本或更旧版本还原
@@ -340,7 +345,7 @@ pub fn apply_sync_bundle_on_hub(
     // 2. 资产与项目：移除已不在本次权威授权列表中的离线同步资产（避免撤权后残留）
     if auth_applied {
         let incoming_asset_ids: BTreeSet<&str> = bundle.assets.iter().map(|a| a.id()).collect();
-        for old in db.list_assets()? {
+        for old in &previous_assets {
             if !incoming_asset_ids.contains(old.id()) {
                 let _ = db.delete_asset(old.id());
             }
@@ -395,14 +400,19 @@ pub fn apply_sync_bundle_on_hub(
         // 移除已撤权端点残留的离机知识关联，防止撤权后反向引用残留
         let hub_assets: BTreeSet<String> = db.list_assets()?.into_iter().map(|a| a.id().to_string()).collect();
         let hub_projects: BTreeSet<String> = db.list_projects()?.into_iter().map(|p| p.id).collect();
-        let hub_memories: BTreeSet<String> = db.list_memory_entries()?.into_iter().map(|m| m.id).collect();
+        let hub_memories: BTreeSet<String> = db.list_memory_entries()?.into_iter()
+            .filter(|m| memory_visible_for_hub(m, &hub_assets, &hub_projects))
+            .map(|m| m.id).collect();
+        let scope = crate::memory::VisibilityScope::restricted_with_projects(
+            hub_assets.iter().cloned(), hub_projects.iter().cloned(),
+        );
         for existing in db.list_memory_links()? {
-            if !link_endpoint_allowed(existing.from_kind, &existing.from_id, &hub_projects, &hub_assets, &hub_memories)
-                || !link_endpoint_allowed(existing.to_kind, &existing.to_id, &hub_projects, &hub_assets, &hub_memories)
-            {
-                let _ = db.delete_memory_link(&existing.id);
-                // 仅因 Hub 撤权裁剪移除的离机副本不应作为用户删除墓碑回流删掉桌面本机关联
-                let _ = db.clear_hub_deletion("memory_link", &existing.id);
+            if !crate::memory::wiki::link_visible(&scope, &previous_assets, &existing, |kind, id| {
+                link_endpoint_allowed(kind, id, &hub_projects, &hub_assets, &hub_memories)
+            }) {
+                db.delete_memory_link(&existing.id)?;
+                // Scope pruning must never become a desktop deletion.
+                db.clear_hub_deletion("memory_link", &existing.id)?;
             }
         }
     }
