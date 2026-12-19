@@ -18,6 +18,7 @@ pub use platform::{CollectorState, collect_capabilities, collect_host_sample, cu
 
 /// Computes CPU usage percentage (0..=100) from cumulative kernel CPU ticks.
 /// Returns `None` if counters reset or total delta is zero (never fabricates zero on reset).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn compute_cpu_pct(prev_total: u64, prev_idle: u64, curr_total: u64, curr_idle: u64) -> Option<f64> {
     if curr_total <= prev_total || curr_idle < prev_idle {
         return None;
@@ -33,6 +34,7 @@ pub fn compute_cpu_pct(prev_total: u64, prev_idle: u64, curr_total: u64, curr_id
 }
 
 /// Computes bytes/sec rate across monotonic elapsed seconds, rejecting counter resets.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn compute_rate(prev: u64, curr: u64, elapsed_secs: f64) -> Option<f64> {
     if curr < prev || elapsed_secs <= 0.0 || !elapsed_secs.is_finite() {
         return None;
@@ -41,6 +43,7 @@ pub fn compute_rate(prev: u64, curr: u64, elapsed_secs: f64) -> Option<f64> {
 }
 
 /// Evaluates whether a Linux block device name represents a physical disk rather than loop/ram/partition.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn is_physical_block_device(name: &str) -> bool {
     if name.is_empty()
         || name.starts_with("loop")
@@ -67,6 +70,7 @@ pub fn is_physical_block_device(name: &str) -> bool {
 }
 
 /// Evaluates whether a Linux network interface should be counted in host network throughput.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn is_counted_network_interface(name: &str) -> bool {
     if name.is_empty() || name == "lo" {
         return false;

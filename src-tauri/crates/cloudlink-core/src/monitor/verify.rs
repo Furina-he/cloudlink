@@ -119,10 +119,10 @@ pub fn verify_signed_manifest(
     Ok(manifest)
 }
 
-pub fn select_artifact<'a>(
-    manifest: &'a ProbeArtifactManifest,
+pub fn select_artifact(
+    manifest: &ProbeArtifactManifest,
     arch: ProbeArch,
-) -> Result<&'a ProbeArtifactEntry, ProbeErrorCode> {
+) -> Result<&ProbeArtifactEntry, ProbeErrorCode> {
     manifest
         .artifacts
         .iter()

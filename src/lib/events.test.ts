@@ -11,6 +11,7 @@ const fake = vi.hoisted(() => ({
   hub: vi.fn(),
   executors: vi.fn(),
   projects: vi.fn(),
+  monitor: vi.fn(),
   update: vi.fn(),
 }))
 
@@ -50,6 +51,9 @@ vi.mock("@/stores/delegation", () => ({
 }))
 vi.mock("@/stores/projects", () => ({
   useProjectStore: { getState: () => ({ refresh: fake.projects }) },
+}))
+vi.mock("@/stores/monitor", () => ({
+  useMonitorStore: { getState: () => ({ _onChanged: fake.monitor }) },
 }))
 vi.mock("@/stores/operations", () => ({
   useOperationStore: { getState: () => ({ _onNew: vi.fn() }) },
@@ -137,6 +141,7 @@ describe("后端事件订阅", () => {
       handlers.get("hub://changed")!({ payload: { revision } })
       handlers.get("executors://changed")!({ payload: { revision } })
       handlers.get("projects://changed")!({ payload: { projectId: "prj_1", revision } })
+      handlers.get("monitor://changed")!({ payload: { assetId: "ast_1", status: { assetId: "ast_1" }, revision } })
     }
     expect(fake.connection).toHaveBeenCalledExactlyOnceWith(connection)
     expect(fake.guard).toHaveBeenCalledExactlyOnceWith(statuses)
@@ -149,9 +154,10 @@ describe("后端事件订阅", () => {
     expect(fake.hub).toHaveBeenCalledTimes(1)
     expect(fake.executors).toHaveBeenCalledTimes(1)
     expect(fake.projects).toHaveBeenCalledTimes(1)
+    expect(fake.monitor).toHaveBeenCalledTimes(1)
     expect(handlers.has("execution://changed")).toBe(false)
     expect(handlers.has("execution://focus")).toBe(false)
-    expect(activeOffs).toHaveLength(19)
+    expect(activeOffs).toHaveLength(20)
     unsubscribe()
     for (const off of [...failedOffs, ...activeOffs])
       expect(off).toHaveBeenCalledTimes(1)

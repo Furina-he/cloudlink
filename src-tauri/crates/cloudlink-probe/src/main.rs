@@ -5,7 +5,7 @@
 mod collector;
 mod storage;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -232,7 +232,7 @@ fn version_info() -> ProbeVersionInfo {
     }
 }
 
-async fn build_health_report(db: &PathBuf, max_age_secs: Option<u64>) -> Result<ProbeHealthReport, String> {
+async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<ProbeHealthReport, String> {
     let storage = ProbeStorage::open_ro(db)?;
     let db_schema_version = storage.schema_version()?;
     let sample_count = storage.sample_count()?;

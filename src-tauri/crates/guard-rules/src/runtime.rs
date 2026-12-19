@@ -699,7 +699,7 @@ mod platform {
             if fields.first() == Some(&"Z") {
                 return Ok(None);
             }
-            return fields.get(19).map(|s| Some((*s).into())).ok_or_else(invalid);
+            fields.get(19).map(|s| Some((*s).into())).ok_or_else(invalid)
         }
         #[cfg(not(target_os = "linux"))]
         Err(io::Error::new(
@@ -717,7 +717,7 @@ mod platform {
                 .1
                 .split_whitespace()
                 .collect::<Vec<_>>();
-            return Ok(fields.get(1).and_then(|s| s.parse::<u32>().ok()).filter(|pid| *pid > 0));
+            Ok(fields.get(1).and_then(|s| s.parse::<u32>().ok()).filter(|pid| *pid > 0))
         }
         #[cfg(not(target_os = "linux"))]
         Ok(None)
