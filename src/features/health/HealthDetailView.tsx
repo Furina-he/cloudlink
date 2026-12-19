@@ -131,8 +131,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
       const res = await useMonitorStore.getState().sync({ assetId: asset.id, mode: "incremental" })
       await useMonitorStore.getState().loadHistory({
         assetId: asset.id,
-        fromMs: windowBounds.fromMs,
-        toMs: windowBounds.toMs,
+        ...rangeWindowMs(useUIStore.getState().healthRange),
         includeContainers: true,
         includeServices: true,
         includeEvents: true,
@@ -219,17 +218,17 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
           </Button>
           <div className="flex flex-wrap items-center gap-1.5">
             <ToggleGroup
-              variant="outline"
-              size="sm"
+              variant="nav"
+              size="nav"
               spacing={0}
-              aria-label="时间范围"
+              aria-label={hCopy.timeRange}
               value={[range]}
               onValueChange={(next) => {
                 if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
               }}
             >
               {HEALTH_RANGES.map((r) => (
-                <ToggleGroupItem key={r} value={r} className="px-2.5 text-xs">
+                <ToggleGroupItem key={r} value={r} className="rounded-control! px-2.5 text-xs">
                   {hCopy.ranges[r]}
                 </ToggleGroupItem>
               ))}
@@ -346,8 +345,8 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
           series={history?.hostSeries ?? []}
           gaps={gaps}
           events={events}
-          fromMs={windowBounds.fromMs}
-          toMs={windowBounds.toMs}
+          fromMs={history?.fromMs ?? windowBounds.fromMs}
+          toMs={history?.toMs ?? windowBounds.toMs}
           focusedEvent={focusedEvent}
           onSelectEvent={selectEvent}
           onClearFocus={() => useUIStore.getState().setHealthFocusedEvent(null)}

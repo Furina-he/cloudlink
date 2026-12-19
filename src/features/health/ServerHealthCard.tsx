@@ -1,9 +1,22 @@
-// P15c / P15g 服务器运行状况卡片（Quiet Steel 白底细边卡片、CPU 迷你曲线、内存/磁盘进度条、OCI 实例去重条、按台刷新）
-import { AlertTriangleIcon, CloudIcon, RefreshCwIcon, ServerIcon } from "lucide-react"
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ChevronRightIcon,
+  CpuIcon,
+  HardDriveIcon,
+  MemoryStickIcon,
+  RefreshCwIcon,
+  ServerIcon,
+} from "lucide-react"
 
-import type { MonitorCloudLink, MonitorHistoryResponse, ServerAsset, ServerMonitorStatus } from "@/bindings"
+import type {
+  MonitorCloudLink,
+  MonitorHistoryResponse,
+  ServerAsset,
+  ServerMonitorStatus,
+} from "@/bindings"
+import { ProviderMark } from "@/components/app/ProviderMark"
 import { StatusDot } from "@/components/app/StatusDot"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
@@ -20,14 +33,58 @@ import {
 } from "./formatters"
 import { MiniSparklineSvg } from "./HealthChart"
 
+function CapacityMeter({
+  kind,
+  used,
+  total,
+}: {
+  kind: "memory" | "disk"
+  used: number
+  total: number
+}) {
+  const pct = ratioPct(used, total)
+  const Icon = kind === "memory" ? MemoryStickIcon : HardDriveIcon
+  const label = copy.health.card[kind]
+  const tone =
+    kind === "memory" ? meterTone(pct, 75, 88) : meterTone(pct, 70, 85)
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <div className="flex items-center gap-1.5 text-xs text-fg-2">
+        <Icon className="size-3.5" aria-hidden />
+        {label}
+        <span className="ml-auto text-[13px] font-semibold text-foreground">
+          {pct == null ? "—" : pct + "%"}
+        </span>
+      </div>
+      {pct != null && (
+        <>
+          <Progress
+            aria-label={label}
+            value={pct}
+            tone={tone}
+            className={cn(
+              "[&_[data-slot=progress-track]]:h-1.5",
+              tone === "default" &&
+                (kind === "memory"
+                  ? "[&_[data-slot=progress-indicator]]:bg-chart-3"
+                  : "[&_[data-slot=progress-indicator]]:bg-fg-2")
+            )}
+          />
+          <div className="text-xs text-muted-foreground">
+            {formatBytes(used)} / {formatBytes(total)}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 export function ServerHealthCard({
   asset,
   monitor,
   history,
   cloudLink,
   busy,
-  fromMs,
-  toMs,
   onOpen,
   onRefreshOne,
 }: {
@@ -36,26 +93,28 @@ export function ServerHealthCard({
   history?: MonitorHistoryResponse
   cloudLink?: MonitorCloudLink
   busy?: boolean
-  fromMs: number
-  toMs: number
   onOpen: () => void
   onRefreshOne: () => void
 }) {
   const st = deriveServerHealthStatus(monitor)
   const sample = monitor?.lastSample
-  const memPct = ratioPct(sample?.memUsedBytes, sample?.memTotalBytes)
-  const diskPct = ratioPct(sample?.diskRootUsedBytes, sample?.diskRootTotalBytes)
   const c = copy.health.card
-  const sshDownOciRunning =
-    st.isUnreachable && cloudLink?.lifecycleState?.toUpperCase() === "RUNNING"
-
-  const cpuPct = sample?.cpuUsagePct
-  const cpuBadgeVariant =
-    cpuPct != null && cpuPct >= 85
-      ? "destructive"
-      : cpuPct != null && cpuPct >= 65
-        ? "warning"
-        : "secondary"
+  const hasHistory = Boolean(history?.hostSeries.length)
+  const compact = !sample && !hasHistory
+  const verified = asset.connection.verified?.ok
+  const refreshLabel =
+    monitor?.enabled && monitor.installedVersion
+      ? copy.health.syncNow
+      : c.snapshot
+  const cpu = sample?.cpuUsagePct
+  const peak = history?.hostSeries.reduce(
+    (max, p) => Math.max(max, p.cpuMaxPct ?? p.cpuAvgPct ?? -1),
+    -1
+  )
+  const linkedState = cloudLink?.lifecycleState ?? c.unknown
+  const active = linkedState.toUpperCase() === "RUNNING"
+  const source = sourceDisplayText(monitor, history?.sourceCacheUpdatedAt)
+  const observedAt = monitor?.lastSampleAt ?? sample?.collectedAt
 
   return (
     <div
@@ -63,6 +122,7 @@ export function ServerHealthCard({
       tabIndex={0}
       onClick={onOpen}
       onKeyDown={(e) => {
+        if (e.currentTarget !== e.target) return
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault()
           onOpen()
@@ -70,127 +130,157 @@ export function ServerHealthCard({
       }}
       data-testid={`health-server-card-${asset.id}`}
       className={cn(
-        "flex flex-col gap-2.5 rounded-list border border-line bg-card p-3.5 text-left transition-colors",
-        "hover:border-signal/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        "flex min-w-0 flex-col gap-3 overflow-hidden rounded-list border border-line bg-card p-3.5 text-left tabular-nums transition-colors",
+        "hover:border-signal/45 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+        compact && "col-span-full py-2.5"
       )}
     >
-      {/* Header: brand tile + name + status + CPU badge + per-server refresh */}
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="grid size-8 shrink-0 place-items-center rounded-tile bg-pill text-fg-2">
-            <ServerIcon className="size-4" aria-hidden />
-          </div>
-          <div className="min-w-0">
-            <div className="truncate text-[13.5px] font-medium text-foreground">{asset.name}</div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
-              <StatusDot tone={st.tone} />
-              <span>{st.label}</span>
-              {sample && (
-                <>
-                  <span aria-hidden className="text-faint">·</span>
-                  <span>{c.uptime(formatUptime(sample.uptimeSecs))}</span>
-                </>
-              )}
-            </div>
+      <div className="flex items-center gap-2.5">
+        <div
+          className={cn(
+            "grid size-8 shrink-0 place-items-center rounded-tile",
+            compact ? "bg-pill text-ctl-fg" : "bg-ink text-card"
+          )}
+        >
+          <ServerIcon className="size-4" aria-hidden />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[13px] font-semibold">{asset.name}</div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+            <StatusDot tone={st.tone} />
+            <span>{st.label}</span>
+            {sample && (
+              <span>· {c.uptime(formatUptime(sample.uptimeSecs))}</span>
+            )}
+            {compact && !verified && <span>· {c.verify}</span>}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <Badge variant={cpuBadgeVariant} className="font-mono tabular-nums">
-            {cpuPct != null ? `${c.cpu} ${cpuPct.toFixed(1)}%` : c.unavailable}
-          </Badge>
+        {verified && (
           <Button
-            variant="toolbar"
-            size="icon-xs"
-            disabled={busy || !asset.connection.verified?.ok}
-            aria-label={`${copy.health.syncNow} ${asset.name}`}
+            variant={compact ? "secondary" : "toolbar"}
+            size={compact ? "xs" : "icon-sm"}
+            disabled={busy}
+            aria-label={refreshLabel + " " + asset.name}
+            title={refreshLabel}
             data-testid={`health-refresh-one-${asset.id}`}
             onClick={(e) => {
               e.stopPropagation()
               onRefreshOne()
             }}
           >
-            {busy ? <Spinner className="size-3.5" aria-hidden /> : <RefreshCwIcon className="size-3.5" />}
+            {busy ? (
+              <Spinner className="size-3.5" aria-hidden />
+            ) : (
+              <RefreshCwIcon className="size-3.5" />
+            )}
+            {compact && refreshLabel}
           </Button>
-        </div>
+        )}
+        <ChevronRightIcon className="size-4 shrink-0 text-faint" aria-hidden />
       </div>
 
-      {/* Confirmed OCI cloud instance dedup strip (P15g) */}
-      {cloudLink && (
-        <div
-          className={cn(
-            "flex flex-wrap items-center justify-between gap-2 rounded-control border px-2.5 py-1.5 text-xs",
-            sshDownOciRunning
-              ? "border-warning/35 bg-warning/5 text-foreground"
-              : "border-line-2 bg-card-2 text-fg-2"
-          )}
-          data-testid={`health-oci-strip-${asset.id}`}
-        >
-          <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-            <CloudIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-            <span className="truncate">
-              {c.ociLinked(cloudLink.instanceName)}
-              {cloudLink.region ? ` · ${cloudLink.region}` : ""}
-              {cloudLink.shape ? ` · ${cloudLink.shape}` : ""}
+      {!compact && (
+        <div className="-mx-3.5 bg-gradient-to-b from-card to-chart-2/5">
+          <div className="flex items-center gap-1.5 px-3.5 text-xs text-fg-2">
+            <CpuIcon className="size-3.5" aria-hidden />
+            {c.cpu}
+            <span
+              className={cn(
+                "text-lg leading-tight font-semibold text-foreground",
+                cpu != null && cpu >= 65 && "text-warning",
+                cpu != null && cpu >= 85 && "text-destructive"
+              )}
+            >
+              {cpu != null ? cpu.toFixed(1) + "%" : "—"}
             </span>
-          </span>
-          <Badge variant={cloudLink.lifecycleState?.toUpperCase() === "RUNNING" ? "success" : "secondary"}>
-            {cloudLink.lifecycleState ?? "UNKNOWN"}
-          </Badge>
-          {sshDownOciRunning && (
-            <div className="flex w-full items-center gap-1 text-warning">
-              <AlertTriangleIcon className="size-3 shrink-0" aria-hidden />
-              <span>{c.ociRunningWhileSshDown}</span>
-            </div>
+            {peak != null && peak >= 0 && (
+              <span
+                className={cn(
+                  "ml-1 text-muted-foreground",
+                  peak >= 85 && "text-destructive"
+                )}
+              >
+                {c.peak} {peak.toFixed(1)}%
+              </span>
+            )}
+            {history?.gaps.length ? (
+              <span className="ml-auto text-warning">
+                {copy.health.charts.gapNotice(history.gaps.length)}
+              </span>
+            ) : null}
+          </div>
+          {history && hasHistory ? (
+            <MiniSparklineSvg
+              series={history.hostSeries}
+              gaps={history.gaps}
+              fromMs={history.fromMs}
+              toMs={history.toMs}
+              label={c.cpuTrend(asset.name)}
+            />
+          ) : (
+            <p className="px-3.5 py-2 text-xs text-muted-foreground">
+              {sample?.source === "ssh-snapshot" && !monitor?.enabled
+                ? c.snapshotHint
+                : c.noTrend}
+            </p>
           )}
         </div>
       )}
 
-      {/* Native SVG CPU Sparkline (gaps explicitly preserved) */}
-      <MiniSparklineSvg
-        series={history?.hostSeries ?? []}
-        gaps={history?.gaps ?? []}
-        fromMs={fromMs}
-        toMs={toMs}
-        label={`${asset.name} CPU 趋势`}
-      />
-
-      {/* Memory & Disk usage bars */}
-      <div className="grid grid-cols-2 gap-3">
-        <div className="space-y-1">
-          <div className="flex items-baseline justify-between text-xs tabular-nums">
-            <span className="text-muted-foreground">{c.memory}</span>
-            <span className="font-mono text-fg-2">
-              {sample && memPct != null
-                ? `${formatBytes(sample.memUsedBytes)} (${memPct}%)`
-                : c.unavailable}
+      {sample && (
+        <>
+          <div className="grid grid-cols-2 gap-5">
+            <CapacityMeter
+              kind="memory"
+              used={sample.memUsedBytes}
+              total={sample.memTotalBytes}
+            />
+            <CapacityMeter
+              kind="disk"
+              used={sample.diskRootUsedBytes}
+              total={sample.diskRootTotalBytes}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-2">
+            <span className="inline-flex items-center gap-1">
+              <ArrowDownIcon className="size-3.5 text-signal" aria-hidden />
+              <span className="sr-only">{c.download}</span>
+              {formatRate(sample.netRxBytesPerSec)}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <ArrowUpIcon className="size-3.5" aria-hidden />
+              <span className="sr-only">{c.upload}</span>
+              {formatRate(sample.netTxBytesPerSec)}
+            </span>
+            <span className="ml-auto text-muted-foreground">
+              {source}
+              {observedAt && " · " + formatRelative(observedAt)}
             </span>
           </div>
-          <Progress value={memPct ?? 0} tone={meterTone(memPct, 75, 88)} />
-        </div>
-        <div className="space-y-1">
-          <div className="flex items-baseline justify-between text-xs tabular-nums">
-            <span className="text-muted-foreground">{c.disk}</span>
-            <span className="font-mono text-fg-2">
-              {sample && diskPct != null
-                ? `${formatBytes(sample.diskRootUsedBytes)} (${diskPct}%)`
-                : c.unavailable}
-            </span>
-          </div>
-          <Progress value={diskPct ?? 0} tone={meterTone(diskPct, 70, 85)} />
-        </div>
-      </div>
+        </>
+      )}
 
-      {/* Footer: Network + observed time + source */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-2 pt-2 text-xs text-muted-foreground tabular-nums">
-        <span className="font-mono">
-          {sample ? `↓ ${formatRate(sample.netRxBytesPerSec)} · ↑ ${formatRate(sample.netTxBytesPerSec)}` : "—"}
-        </span>
-        <span className="truncate">
-          {monitor?.lastSampleAt ? c.observed(formatRelative(monitor.lastSampleAt)) : c.unavailable}
-          {" · "}
-          {sourceDisplayText(monitor, history?.sourceCacheUpdatedAt)}
-        </span>
-      </div>
+      {cloudLink && (
+        <div
+          className={cn(
+            "-mx-3.5 mt-auto flex items-center gap-2 border-t border-line-2 bg-card-2 px-3.5 py-2 text-xs text-fg-2",
+            compact ? "-mb-2.5" : "-mb-3.5"
+          )}
+          data-testid={`health-oci-strip-${asset.id}`}
+          title={[cloudLink.instanceName, cloudLink.region, cloudLink.shape]
+            .filter(Boolean)
+            .join(" · ")}
+        >
+          <ProviderMark provider="oracle" className="size-3.5" />
+          <span className="truncate">
+            {cloudLink.instanceName}
+            {cloudLink.region && " · " + cloudLink.region}
+          </span>
+          <span className={cn("ml-auto font-medium", active && "text-success")}>
+            {linkedState}
+          </span>
+        </div>
+      )}
     </div>
   )
 }

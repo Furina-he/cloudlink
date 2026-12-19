@@ -1,5 +1,5 @@
 // P15c–g 运行状况主视图（服务器自适应卡片网格、缓存优先首屏、按台增量刷新、关注服务、网站与接口、云平台去重）
-import { ActivityIcon, BellIcon, ChevronRightIcon, CloudIcon, RefreshCwIcon, ServerIcon } from "lucide-react"
+import { ActivityIcon, BellIcon, BoxIcon, ChevronRightIcon, CloudIcon, GlobeIcon, RefreshCwIcon, ServerIcon, TriangleAlertIcon } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -27,6 +27,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
   useViewTitleFocus(titleRef, focusTitle)
   const selectedId = useUIStore((s) => s.selectedHealthAssetId)
+  const sideNav = useUIStore((s) => s.navPosition === "side")
   const range = useUIStore((s) => s.healthRange)
   const savedScroll = useUIStore((s) => s.healthOverviewScroll)
 
@@ -124,8 +125,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
         await useMonitorStore.getState().sync({ assetId: srv.id, mode: "incremental" })
         await useMonitorStore.getState().loadHistory({
           assetId: srv.id,
-          fromMs: windowBounds.fromMs,
-          toMs: windowBounds.toMs,
+          ...rangeWindowMs(useUIStore.getState().healthRange),
           includeContainers: false,
           includeServices: false,
           includeEvents: true,
@@ -154,6 +154,16 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
     return acc + evs.filter((e) => e.severity === "critical" || e.severity === "warning").length
   }, 0)
 
+  const hasData = (srv: ServerAsset) => Boolean(monitors[srv.id]?.lastSample || histories[srv.id]?.hostSeries.length)
+  const sampled = servers.filter(hasData)
+  const displayServers = [...sampled, ...servers.filter((s) => !hasData(s))]
+  const summary = [
+    { icon: ServerIcon, label: hCopy.summary.servers, count: servers.length },
+    { icon: BoxIcon, label: hCopy.summary.watchedServices, count: watchedServices.length },
+    { icon: GlobeIcon, label: hCopy.summary.endpoints, count: endpoints.length },
+    { icon: TriangleAlertIcon, label: hCopy.summary.anomalies, count: anomalyCount, warn: anomalyCount > 0 },
+  ]
+
   // Confirmed linked OCI instances are deduplicated into the server card; compute remaining standalone cloud items
   const linkedInstanceKeys = new Set(
     Object.values(cloudLinks).map((l) => `${l.cliAssetId}:${l.instanceId}`)
@@ -162,41 +172,16 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
   return (
     <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-4xl space-y-4 px-4 pt-5 pb-10" data-testid="health-overview">
-        <h1 ref={titleRef} id="view-title" tabIndex={-1} className="sr-only">
-          {hCopy.pageTitle}
-        </h1>
-
-        {/* Top Summary + Controls Row */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
-            <span>
-              {hCopy.summary.servers} <strong className="font-semibold text-foreground">{servers.length}</strong>
-            </span>
-            <span aria-hidden className="text-faint">·</span>
-            <span>
-              {hCopy.summary.watchedServices}{" "}
-              <strong className="font-semibold text-foreground">{watchedServices.length}</strong>
-            </span>
-            <span aria-hidden className="text-faint">·</span>
-            <span>
-              {hCopy.summary.endpoints}{" "}
-              <strong className="font-semibold text-foreground">{endpoints.length}</strong>
-            </span>
-            <span aria-hidden className="text-faint">·</span>
-            <span>
-              {hCopy.summary.anomalies}{" "}
-              <strong className={anomalyCount > 0 ? "font-semibold text-destructive" : "font-semibold text-foreground"}>
-                {anomalyCount}
-              </strong>
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
+          <h1 ref={titleRef} id="view-title" tabIndex={-1} className={sideNav ? "sr-only" : "text-lg font-semibold outline-none"}>
+            {hCopy.pageTitle}
+          </h1>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
             <ToggleGroup
-              variant="outline"
-              size="sm"
+              variant="nav"
+              size="nav"
               spacing={0}
-              aria-label="时间范围"
+              aria-label={hCopy.timeRange}
               value={[range]}
               onValueChange={(next) => {
                 if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
@@ -204,7 +189,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
               data-testid="health-range-group"
             >
               {HEALTH_RANGES.map((r) => (
-                <ToggleGroupItem key={r} value={r} className="px-2.5 text-xs">
+                <ToggleGroupItem key={r} value={r} className="rounded-control! px-2.5 text-xs">
                   {hCopy.ranges[r]}
                 </ToggleGroupItem>
               ))}
@@ -231,20 +216,30 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
           </div>
         </div>
 
-        {/* Unread Alerts & Windows OS Notification Fallback Banner */}
+        <div className="grid grid-cols-4 divide-x divide-line-2 rounded-list border border-line bg-card py-3">
+          {summary.map(({ icon: Icon, label, count, warn }) => (
+            <div key={label} className="flex items-center justify-center gap-2.5 px-2">
+              <Icon className={warn ? "size-4 text-warning" : "size-4 text-ctl-fg"} aria-hidden />
+              <span className="text-xs text-fg-2">{label}</span>
+              <strong className={warn ? "text-lg font-semibold text-warning" : "text-lg font-semibold"}>{count}</strong>
+            </div>
+          ))}
+        </div>
         <HealthAlertsBar alerts={alerts} prefs={alertPrefs} />
 
         {/* Adaptive 2-column / 1-column Server Health Cards */}
-        <section>
-          <div className="mb-2 flex items-center gap-1.5 px-0.5">
-            <h2 className="text-[13px] font-semibold text-foreground">{hCopy.summary.servers}</h2>
-            <span className="text-xs text-muted-foreground tabular-nums">{servers.length}</span>
-          </div>
+        <section aria-label={hCopy.summary.servers}>
+          {sampled.length === 0 && servers.every((s) => !monitors[s.id]?.enabled) && (
+            <p className="mb-2 flex items-center gap-2 px-1 text-xs text-fg-2">
+              <ActivityIcon className="size-4 shrink-0 text-signal" aria-hidden />
+              {hCopy.firstReading}
+            </p>
+          )}
           <div
-            className="grid grid-cols-1 gap-3 min-[840px]:grid-cols-2"
+            className={sampled.length > 1 ? "grid grid-cols-[repeat(auto-fit,minmax(min(100%,365px),1fr))] gap-3" : "grid grid-cols-1 gap-3"}
             data-testid="health-server-grid"
           >
-            {servers.map((srv) => (
+            {displayServers.map((srv) => (
               <ServerHealthCard
                 key={srv.id}
                 asset={srv}
@@ -252,8 +247,6 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
                 history={histories[srv.id]}
                 cloudLink={cloudLinks[srv.id]}
                 busy={Boolean(busyByAsset[srv.id])}
-                fromMs={windowBounds.fromMs}
-                toMs={windowBounds.toMs}
                 onOpen={() =>
                   useUIStore
                     .getState()
@@ -312,7 +305,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
 
         {/* Compact Cloud Platform Status List (deduplicated against confirmed OCI links) */}
         {cliAssets.length > 0 && (
-          <ListGroup id="health-cloud-platforms" title="云平台" count={cliAssets.length}>
+          <ListGroup id="health-cloud-platforms" title={hCopy.platformTitle} count={cliAssets.length}>
             {cliAssets.map((cli) => {
               const instances = (cli.cli.scope ?? []).filter((i) => i.kind === "instance")
               const linkedCount = instances.filter((i) => linkedInstanceKeys.has(`${cli.id}:${i.id}`)).length
@@ -329,13 +322,13 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
                   hint={
                     <span className="inline-flex flex-wrap items-center gap-1.5">
                       <StatusDot tone={envReady ? "ok" : "warn"} />
-                      <span>{cli.account ?? (envReady ? "已就绪" : "待登录")}</span>
+                      <span>{cli.account ?? (envReady ? hCopy.platformReady : hCopy.platformLogin)}</span>
                       {linkedCount > 0 && (
                         <>
                           <span>·</span>
                           <span className="inline-flex items-center gap-1">
                             <CloudIcon className="size-3" aria-hidden />
-                            {linkedCount} 台实例已合并到服务器卡片
+                            {hCopy.platformMerged(linkedCount)}
                           </span>
                         </>
                       )}
@@ -347,7 +340,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
                     size="sm"
                     onClick={() => useUIStore.getState().openAssetDetail(cli.id)}
                   >
-                    查看资源
+                    {hCopy.viewResource}
                   </Button>
                 </PrefRow>
               )

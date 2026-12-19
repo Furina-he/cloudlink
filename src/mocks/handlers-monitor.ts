@@ -836,10 +836,13 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       ...cached,
       fromMs: q.fromMs,
       toMs: q.toMs,
+      hostSeries: cached.hostSeries.filter((p) => p.bucketStartMs >= q.fromMs && p.bucketStartMs <= q.toMs),
       containers: q.includeContainers ? cached.containers : [],
       services: q.includeServices ? cached.services : [],
-      events: q.includeEvents ? cached.events : [],
-      gaps: q.includeEvents ? cached.gaps : [],
+      events: q.includeEvents
+        ? cached.events.filter((e) => e.observedAtMs >= q.fromMs && e.observedAtMs <= q.toMs)
+        : [],
+      gaps: q.includeEvents ? cached.gaps.filter((g) => g.endMs >= q.fromMs && g.startMs <= q.toMs) : [],
     } satisfies MonitorHistoryResponse
   },
 

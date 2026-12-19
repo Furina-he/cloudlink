@@ -40,6 +40,14 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
     await expect(page.getByTestId("health-oci-strip-ast_sg_db")).toContainText("sg-db-primary")
     await expect(page.getByTestId("health-oci-strip-ast_sg_db")).toContainText("RUNNING")
     await expect(sgCard).toContainText("SSH")
+    await expect(hkCard).toContainText("峰值 96.2%")
+    await expect(hkCard).toContainText("1 段采集缺口")
+    const range = page.getByTestId("health-range-group")
+    await range.getByRole("button", { name: "1 小时", exact: true }).click()
+    await expect(hkCard).not.toContainText("采集缺口")
+    await expect(hkCard).not.toContainText("96.2%")
+    await range.getByRole("button", { name: "24 小时", exact: true }).click()
+    await expect(hkCard).toContainText("1 段采集缺口")
 
     // 4. 网站与接口检查：分别呈现本机与外部结果，支持手动检查与新增目标
     await expect(page.getByTestId("health-endpoint-ep_mock_site")).toBeVisible()
@@ -167,6 +175,16 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
     ).toHaveAttribute("aria-pressed", "true")
 
     expect(errors).toEqual([])
+  })
+
+  test("未开启持续监测时，键盘读取快照留在总览，单次读数不生成历史曲线", async ({ page }) => {
+    await ready(page)
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    const card = page.getByTestId("health-server-card-ast_hk_edge")
+    await card.getByRole("button", { name: /读取快照/ }).press("Enter")
+    await expect(card).toContainText("SSH 按需快照")
+    await expect(card.getByRole("img", { name: /CPU 使用率趋势/ })).toHaveCount(0)
+    await expect(page.getByTestId("health-detail-view")).toHaveCount(0)
   })
 
   test("Windows 系统通知被禁用时优雅降级提示并保留应用内事件定位，卡片支持键盘进入", async ({ page }) => {

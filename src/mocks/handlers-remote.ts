@@ -150,6 +150,7 @@ function updateRemoteConfig(patch: RemoteConfigPatch): RemoteOverview {
   }
 
   const tunnelChanged =
+    (patch.publicPort !== undefined && patch.publicPort !== db.remoteConfig.publicPort) ||
     nextMode !== db.remoteConfig.tunnelMode ||
     nextHostname !== db.remoteConfig.namedTunnelHostname ||
     patch.namedTunnelToken !== undefined

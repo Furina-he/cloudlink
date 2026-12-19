@@ -162,8 +162,8 @@ test.describe("P14d MCP 专属地址直连（免 OAuth 默认流程）", () => {
     )
     await p14Shot(page, "p14d-tunnel-light-top-1000")
 
-    // 展开兼容设置确认旧版客户端仍独立保留
-    await remoteSec.getByRole("button", { name: /兼容设置（旧版 OAuth \/ Bearer 连接）/ }).click()
+    // 展开高级连接选项确认旧版客户端仍独立保留
+    await remoteSec.getByRole("button", { name: /高级连接选项/ }).click()
     await expect(remoteSec.getByText("Claude 手机端", { exact: true })).toBeVisible()
     await expect(remoteSec.getByText("Orca 工作台", { exact: true })).toBeVisible()
 

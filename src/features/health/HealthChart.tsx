@@ -1,6 +1,6 @@
 // P15c 原生 SVG 历史曲线与联动时间游标（PRD §7.3：禁止引入额外图表依赖；必须提供可读数值、键盘定位与显式采集缺口）
 import { AlertTriangleIcon, XIcon } from "lucide-react"
-import { useMemo, useState, type KeyboardEvent } from "react"
+import { useId, useMemo, useState, type KeyboardEvent } from "react"
 
 import type { CollectionGap, MonitorEvent, TieredHostPoint } from "@/bindings"
 import { Badge } from "@/components/ui/badge"
@@ -12,6 +12,7 @@ import type { HealthFocusedEvent } from "@/stores/ui"
 import { formatRate } from "./formatters"
 
 interface PlotSegment {
+  area: string
   points: string
 }
 
@@ -57,17 +58,24 @@ function buildMetricGeometry(
   const gapLines: GapLine[] = []
   const coords: { x: number; y: number; val: number; idx: number }[] = []
 
-  let current: string[] = []
-  let prev: { ms: number; x: number; y: number } | null = null
+  let current: { x: number; y: number }[] = []
+  function endSegment() {
+    if (current.length === 0) return
+    const firstX = current[0].x
+    const lastX = current[current.length - 1].x
+    const points = current.map(({ x, y }) => x + "," + y).join(" ")
+    segments.push({ points, area: `${firstX},${height} ${points} ${lastX},${height}` })
+    current = []
+  }
+  let prev: { startMs: number; endMs: number; x: number; y: number } | null = null
 
   for (let i = 0; i < series.length; i += 1) {
     const p = series[i]
+    if (p.bucketStartMs < fromMs || p.bucketStartMs > toMs) continue
     const val = valueOf(p)
     if (val == null || !Number.isFinite(val)) {
-      if (current.length > 0) {
-        segments.push({ points: current.join(" ") })
-        current = []
-      }
+      endSegment()
+      prev = null
       continue
     }
     const x = xOf(p.bucketStartMs)
@@ -78,27 +86,39 @@ function buildMetricGeometry(
     const expectedStepMs = p.layer === "raw" ? 90_000 : p.layer === "1m" ? 180_000 : 900_000
     const crossedGap =
       prev !== null &&
-      (p.bucketStartMs - prev.ms > expectedStepMs ||
-        gaps.some((g) => g.startMs >= prev!.ms && g.startMs <= p.bucketStartMs))
+      (p.bucketStartMs - prev.endMs > expectedStepMs ||
+        gaps.some((g) => g.endMs > prev!.startMs && g.startMs < p.bucketStartMs))
 
     if (crossedGap && prev !== null) {
-      if (current.length > 0) {
-        segments.push({ points: current.join(" ") })
-        current = []
-      }
+      endSegment()
       gapLines.push({ x1: prev.x, y1: prev.y, x2: x, y2: y })
     }
-    current.push(`${x},${y}`)
-    prev = { ms: p.bucketEndMs || p.bucketStartMs, x, y }
+    current.push({ x, y })
+    prev = { startMs: p.bucketStartMs, endMs: p.bucketEndMs || p.bucketStartMs, x, y }
   }
-  if (current.length > 0) {
-    segments.push({ points: current.join(" ") })
-  }
+  endSegment()
 
   return { segments, gapLines, gapRects, coords }
 }
 
-/** 服务器卡片上的紧凑 CPU 迷你曲线（44px 高，保留采样断档虚线与异常峰值标记） */
+/** 面积逐段闭合，缺测区间保留空白。 */
+function MetricAreas({ segments }: { segments: PlotSegment[] }) {
+  const id = useId()
+  return (
+    <>
+      <defs>
+        <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="currentColor" stopOpacity="0.32" />
+          <stop offset="100%" stopColor="currentColor" stopOpacity="0.03" />
+        </linearGradient>
+      </defs>
+      {segments.map((segment, i) => (
+        <polygon key={i} points={segment.area} fill={"url(#" + id + ")"} />
+      ))}
+    </>
+  )
+}
+
 export function MiniSparklineSvg({
   series,
   gaps,
@@ -113,32 +133,24 @@ export function MiniSparklineSvg({
   label: string
 }) {
   const geom = useMemo(
-    () => buildMetricGeometry(series, gaps, (p) => p.cpuAvgPct ?? null, fromMs, toMs, 240, 44, 4, 5, 100),
+    () => buildMetricGeometry(series, gaps, (p) => p.cpuAvgPct ?? null, fromMs, toMs, 400, 68, 5, 6, 100),
     [series, gaps, fromMs, toMs]
   )
 
   if (geom.coords.length === 0) {
-    return (
-      <svg viewBox="0 0 240 44" className="block h-11 w-full" role="img" aria-label={label}>
-        <line
-          x1="4"
-          y1="22"
-          x2="236"
-          y2="22"
-          className="stroke-faint"
-          strokeWidth="1.25"
-          strokeDasharray="3 3"
-        />
-      </svg>
-    )
+    return <p className="px-3.5 py-2 text-xs text-muted-foreground">{copy.health.card.noTrend}</p>
   }
 
-  const peak = geom.coords.reduce((best, cur) => (cur.val > best.val ? cur : best), geom.coords[0])
-
+  const peak = geom.coords.reduce((best, cur) => (cur.val > best.val ? cur : best))
+  const last = geom.coords[geom.coords.length - 1]
   return (
-    <svg viewBox="0 0 240 44" className="block h-11 w-full" role="img" aria-label={label}>
+    <svg viewBox="0 0 400 68" preserveAspectRatio="none" className="block h-16 w-full text-chart-3" role="img" aria-label={label}>
+      {[20, 34, 48, 62].map((y) => (
+        <line key={y} x1="0" y1={y} x2="400" y2={y} className="stroke-line-2" strokeDasharray="3 4" />
+      ))}
+      <MetricAreas segments={geom.segments} />
       {geom.gapRects.map((r) => (
-        <rect key={r.id} x={r.x} y={2} width={r.w} height={40} className="fill-warning/10" rx={2} />
+        <rect key={r.id} x={r.x} y={2} width={r.w} height={64} className="fill-warning/10" rx={2} />
       ))}
       {geom.gapLines.map((g, i) => (
         <line
@@ -158,11 +170,13 @@ export function MiniSparklineSvg({
           points={seg.points}
           fill="none"
           className="stroke-signal"
+          vectorEffect="non-scaling-stroke"
           strokeWidth="1.75"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
       ))}
+      <circle cx={last.x} cy={last.y} r="3" className="fill-signal stroke-card" />
       {peak.val >= 80 && <circle cx={peak.x} cy={peak.y} r="3" className="fill-destructive" />}
     </svg>
   )
@@ -236,9 +250,10 @@ function MetricTrackSvg({
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="block h-28 w-full"
+        preserveAspectRatio="none"
+        className="block h-28 w-full text-chart-3"
         role="img"
-        aria-label={`${title} 趋势曲线`}
+        aria-label={title}
       >
         {/* Reference hairlines */}
         {[0.25, 0.5, 0.75].map((ratio) => {
@@ -261,13 +276,14 @@ function MetricTrackSvg({
             strokeDasharray="4 3"
           />
         ))}
-        {/* Data segments */}
+        <MetricAreas segments={geom.segments} />
         {geom.segments.map((seg, i) => (
           <polyline
             key={i}
             points={seg.points}
             fill="none"
             className="stroke-signal"
+            vectorEffect="non-scaling-stroke"
             strokeWidth="2"
             strokeLinecap="round"
             strokeLinejoin="round"

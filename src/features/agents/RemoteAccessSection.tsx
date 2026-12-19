@@ -71,6 +71,7 @@ export function RemoteAccessSection() {
   const [testingId, setTestingId] = useState<string | null>(null)
   const [draftMode, setDraftMode] = useState<RemoteTunnelMode | null>(null)
   const [namedHostDraft, setNamedHostDraft] = useState<string | null>(null)
+  const [portDraft, setPortDraft] = useState<string | null>(null)
   const [namedToken, setNamedToken] = useState("")
 
   if (!overview) return null
@@ -87,6 +88,12 @@ export function RemoteAccessSection() {
 
   const effectiveMode = draftMode ?? config.tunnelMode
   const hostValue = namedHostDraft ?? config.namedTunnelHostname ?? ""
+  const temporaryUrl = config.runningMode === "local-tunnel" && config.tunnelMode === "quick"
+  // 已有固定域名可能正在使用系统分配的端口，优先保留用户当前的回源配置。
+  const boundPort = config.tunnelMode === "named" ? status.listenAddr?.split(":").at(-1) : undefined
+  const portValue = portDraft ?? String(config.publicPort || boundPort || 47921)
+  const port = Number(portValue)
+  const validPort = /^[0-9]+$/.test(portValue) && port >= 1 && port <= 65535
   const activeBaseUrl =
     config.runningMode === "self-hosted-hub"
       ? hubOverview?.config.enabled && hubOverview.config.hubUrl?.startsWith("https://")
@@ -116,7 +123,7 @@ export function RemoteAccessSection() {
   const changeMode = (tunnelMode: RemoteTunnelMode) => {
     if (tunnelMode === "named") {
       // 首次切到 Named Tunnel 且尚未填写域名或 Token 时，先在本地展开表单，填完后一次提交
-      if (!config.namedTunnelTokenConfigured || !config.namedTunnelHostname) {
+      if (!config.namedTunnelTokenConfigured || !config.namedTunnelHostname || !config.publicPort) {
         setDraftMode("named")
         setNamedHostDraft(config.namedTunnelHostname ?? "")
         return
@@ -130,6 +137,7 @@ export function RemoteAccessSection() {
     }
     setDraftMode(null)
     setNamedHostDraft(null)
+    setPortDraft(null)
     setNamedToken("")
     if (config.tunnelMode === "quick") return
     void useRemoteStore
@@ -141,23 +149,26 @@ export function RemoteAccessSection() {
   const cancelNamedDraft = () => {
     setDraftMode(null)
     setNamedHostDraft(null)
+    setPortDraft(null)
     setNamedToken("")
   }
 
   const saveNamed = () => {
+    if (!validPort) return
     void useRemoteStore
       .getState()
       .updateConfig({
         expectedRevision: config.revision,
         tunnelMode: "named",
+        publicPort: port,
         namedTunnelHostname: hostValue.trim(),
         ...(namedToken.trim() ? { namedTunnelToken: namedToken.trim() } : {}),
       })
-      .then(() => {
-        setDraftMode(null)
-        setNamedHostDraft(null)
-        setNamedToken("")
-        toast.add({ title: copy.remote.namedSavedToast, type: "success" })
+      .then(({ status: savedStatus }) => {
+        cancelNamedDraft()
+        toast.add(savedStatus.running
+          ? { title: copy.remote.namedSavedToast, type: "success" }
+          : { title: copy.remote.namedNotListening, type: "error" })
       })
       .catch(toastError)
   }
@@ -296,8 +307,8 @@ export function RemoteAccessSection() {
             >
               <ToggleGroup
                 aria-label={copy.remote.runningModeTitle}
-                variant="outline"
-                size="sm"
+                variant="nav"
+                size="nav"
                 spacing={0}
                 value={[config.runningMode]}
                 onValueChange={(vals) => {
@@ -305,7 +316,7 @@ export function RemoteAccessSection() {
                 }}
               >
                 {RUNNING_MODES.map((m) => (
-                  <ToggleGroupItem key={m} value={m} disabled={busy} className="px-2.5">
+                  <ToggleGroupItem key={m} value={m} disabled={busy} className="rounded-control! px-2.5">
                     {copy.remote.runningMode[m]}
                   </ToggleGroupItem>
                 ))}
@@ -331,8 +342,8 @@ export function RemoteAccessSection() {
                       <SelectValue>{(v: string) => copy.remote.tunnelMode[v as RemoteTunnelMode]}</SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="quick">{copy.remote.tunnelMode.quick}</SelectItem>
                       <SelectItem value="named">{copy.remote.tunnelMode.named}</SelectItem>
+                      <SelectItem value="quick">{copy.remote.tunnelMode.quick}</SelectItem>
                     </SelectContent>
                   </Select>
                 </PrefRow>
@@ -364,6 +375,31 @@ export function RemoteAccessSection() {
                         />
                       </label>
                     </div>
+                    <div className="flex flex-wrap items-end gap-3">
+                      <label className="flex w-28 flex-col gap-1 text-xs text-muted-foreground">
+                        {copy.remote.namedPort}
+                        <Input
+                          inputMode="numeric"
+                          value={portValue}
+                          onChange={(e) => setPortDraft(e.target.value)}
+                          aria-invalid={!validPort}
+                          className="h-8 font-mono text-xs"
+                        />
+                      </label>
+                      {validPort ? (
+                        <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                          {copy.remote.namedOrigin}
+                          <div className="flex h-8 items-center text-fg-2">
+                            <CopyValue value={`http://127.0.0.1:${port}`} label={copy.remote.namedOrigin} />
+                          </div>
+                        </div>
+                      ) : (
+                        <span role="alert" className="pb-2 text-xs text-destructive">{copy.remote.namedPortInvalid}</span>
+                      )}
+                    </div>
+                    {config.tunnelMode === "named" && !config.publicPort && (
+                      <p className="text-xs text-warning">{copy.remote.namedPortUnsaved}</p>
+                    )}
                     <div className="flex justify-end gap-2">
                       {draftMode === "named" && (
                         <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={cancelNamedDraft}>
@@ -375,7 +411,7 @@ export function RemoteAccessSection() {
                         variant="outline"
                         size="xs"
                         disabled={
-                          busy || !hostValue.trim() || (!config.namedTunnelTokenConfigured && !namedToken.trim())
+                          busy || !validPort || !hostValue.trim() || (!config.namedTunnelTokenConfigured && !namedToken.trim())
                         }
                         onClick={saveNamed}
                       >
@@ -458,7 +494,12 @@ export function RemoteAccessSection() {
               </>
             )}
 
-            <PrefRow label={copy.remote.directUrlsTitle} hint={copy.remote.directUrlsHint}>
+            <PrefRow
+              label={copy.remote.directUrlsTitle}
+              hint={temporaryUrl && draftMode === "named"
+                ? copy.remote.namedDraftHint
+                : temporaryUrl ? copy.remote.quickCopyHint : copy.remote.directUrlsHint}
+            >
               <Button type="button" variant="outline" size="xs" disabled={busy} onClick={() => setNewDirectOpen(true)}>
                 <PlusIcon data-icon="inline-start" />
                 {copy.remote.directUrlAdd}
