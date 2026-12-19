@@ -44,6 +44,16 @@ fn ms(started: Instant) -> u32 {
 }
 
 fn ssh_command(tools: &SshTools, env: &EnvContext, alias: &str, password: bool) -> std::process::Command {
+    ssh_remote_command(tools, env, alias, password, "sh -s")
+}
+
+pub(crate) fn ssh_remote_command(
+    tools: &SshTools,
+    env: &EnvContext,
+    alias: &str,
+    password: bool,
+    remote: &str,
+) -> std::process::Command {
     let mut command = tools.command(env, Tool::Ssh);
     command.args(["-F", &crate::fsx::ssh_path(&env.ssh_config_native()), "-T"]);
     if password {
@@ -82,7 +92,7 @@ fn ssh_command(tools: &SshTools, env: &EnvContext, alias: &str, password: bool) 
         command.args(["-o", option]);
     }
     command.args(crate::ssh::isolated_options(env, None));
-    command.args(["--", alias, "sh -s"]);
+    command.args(["--", alias, remote]);
     command
 }
 

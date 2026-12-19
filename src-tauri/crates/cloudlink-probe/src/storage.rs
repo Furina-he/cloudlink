@@ -160,6 +160,9 @@ CREATE TABLE IF NOT EXISTS container_rollups (
     PRIMARY KEY (layer, bucket_start_ms, container_id)
 ) WITHOUT ROWID;
 
+CREATE INDEX IF NOT EXISTS host_rollup_changes ON host_rollups(layer, rollup_revision, bucket_start_ms);
+CREATE INDEX IF NOT EXISTS container_rollup_changes ON container_rollups(layer, rollup_revision, bucket_start_ms, container_id);
+
 CREATE TABLE IF NOT EXISTS service_states (
     observed_at_ms INTEGER NOT NULL,
     record_id TEXT NOT NULL,
@@ -218,9 +221,7 @@ impl ProbeStorage {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
                 .map_err(|e| format!("set incremental auto_vacuum failed: {e}"))?;
         } else {
-            let av: i64 = conn
-                .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
-                .unwrap_or(0);
+            let av: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0)).unwrap_or(0);
             if av != 2 {
                 // Upgrade v1 database to incremental auto_vacuum once while still small.
                 let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
@@ -315,9 +316,7 @@ impl ProbeStorage {
     }
 
     pub fn host_identity(&self) -> Result<String, String> {
-        Ok(self
-            .get_meta("host_identity")?
-            .unwrap_or_else(detect_host_identity))
+        Ok(self.get_meta("host_identity")?.unwrap_or_else(detect_host_identity))
     }
 
     pub fn set_host_identity(&self, identity: &str) -> Result<(), String> {
@@ -388,9 +387,7 @@ impl ProbeStorage {
     }
 
     pub fn last_collected_state(&self) -> Result<(Option<i64>, Option<String>), String> {
-        let last_ms = self
-            .get_meta("last_collected_ms")?
-            .and_then(|v| v.parse::<i64>().ok());
+        let last_ms = self.get_meta("last_collected_ms")?.and_then(|v| v.parse::<i64>().ok());
         let last_boot = self.get_meta("last_boot_id")?;
         Ok((last_ms, last_boot))
     }
@@ -434,10 +431,7 @@ impl ProbeStorage {
         {
             return Ok(0);
         }
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("begin tx failed: {e}"))?;
+        let tx = self.conn.transaction().map_err(|e| format!("begin tx failed: {e}"))?;
         let mut total = 0usize;
 
         if !host_samples.is_empty() {
@@ -602,7 +596,8 @@ impl ProbeStorage {
         now_ms: i64,
         interval_secs: u64,
     ) -> Result<(usize, usize, usize, usize), String> {
-        let rev = self.rollup_revision()?;
+        // Reserve a revision before any writes so a crash cannot reuse a partially applied revision.
+        let next_rev = self.bump_rollup_revision()?;
         let mut host_1m_changed = 0usize;
         let mut host_5m_changed = 0usize;
         let mut container_1m_changed = 0usize;
@@ -628,7 +623,6 @@ impl ProbeStorage {
         }
 
         let mut touched_host_5m_buckets = BTreeMap::<i64, ()>::new();
-        let next_rev = rev.saturating_add(1);
         let mut host_1m_rows = Vec::new();
         for (bucket_start, samples) in &host_1m_buckets {
             if let Some(rollup) = aggregate_host_raw_bucket(
@@ -651,11 +645,8 @@ impl ProbeStorage {
         // 2. Host 1m -> 5m rollups
         let mut host_5m_rows = Vec::new();
         for bucket_5m in touched_host_5m_buckets.keys() {
-            let children = self.load_host_rollups_range(
-                MetricLayer::Rollup1m,
-                *bucket_5m,
-                *bucket_5m + PROBE_5M_BUCKET_MS - 1,
-            )?;
+            let children =
+                self.load_host_rollups_range(MetricLayer::Rollup1m, *bucket_5m, *bucket_5m + PROBE_5M_BUCKET_MS - 1)?;
             if let Some(r5) = aggregate_host_1m_to_5m(*bucket_5m, &children, interval_secs, next_rev) {
                 host_5m_rows.push(r5);
             }
@@ -719,10 +710,6 @@ impl ProbeStorage {
         }
         if !c_5m_rows.is_empty() {
             container_5m_changed = self.upsert_container_rollups(&c_5m_rows)?;
-        }
-
-        if host_1m_changed + host_5m_changed + container_1m_changed + container_5m_changed > 0 {
-            let _ = self.bump_rollup_revision()?;
         }
 
         Ok((
@@ -849,11 +836,7 @@ impl ProbeStorage {
 
     /// Runs rollup materialization, time-based tiered retention pruning, and space-budget eviction
     /// strictly following PRD §8.9 #4 eviction order, reclaiming disk via `incremental_vacuum` + WAL truncate.
-    pub fn run_maintenance(
-        &mut self,
-        now_ms: i64,
-        interval_secs: u64,
-    ) -> Result<MaintenanceStats, String> {
+    pub fn run_maintenance(&mut self, now_ms: i64, interval_secs: u64) -> Result<MaintenanceStats, String> {
         let (h1, h5, c1, c5) = self.materialize_rollups(now_ms, interval_secs)?;
         let retention_days = self.retention_days()?;
         let budget_bytes = self.budget_bytes()?;
@@ -870,7 +853,10 @@ impl ProbeStorage {
                 .transaction()
                 .map_err(|e| format!("begin retention tx failed: {e}"))?;
             time_pruned += tx
-                .execute("DELETE FROM host_samples WHERE collected_at_ms < ?1", params![raw_cutoff])
+                .execute(
+                    "DELETE FROM host_samples WHERE collected_at_ms < ?1",
+                    params![raw_cutoff],
+                )
                 .map_err(|e| format!("prune host_samples failed: {e}"))?;
             time_pruned += tx
                 .execute(
@@ -915,10 +901,7 @@ impl ProbeStorage {
                 )
                 .map_err(|e| format!("prune probe_events failed: {e}"))?;
             time_pruned += tx
-                .execute(
-                    "DELETE FROM collection_gaps WHERE end_ms < ?1",
-                    params![max_cutoff],
-                )
+                .execute("DELETE FROM collection_gaps WHERE end_ms < ?1", params![max_cutoff])
                 .map_err(|e| format!("prune collection_gaps failed: {e}"))?;
             tx.commit().map_err(|e| format!("commit retention tx failed: {e}"))?;
         }
@@ -981,10 +964,7 @@ impl ProbeStorage {
                 source: "probe".into(),
                 observed_at: cloudlink_core::time::format_rfc3339(now_ms / 1000),
                 observed_at_ms: now_ms,
-                summary: format!(
-                    "budget-trimmed:{}",
-                    trimmed_reason.as_deref().unwrap_or("budget")
-                ),
+                summary: format!("budget-trimmed:{}", trimmed_reason.as_deref().unwrap_or("budget")),
                 detail: Some(format!(
                     "rows={} reason={}",
                     budget_evicted,
@@ -1107,17 +1087,21 @@ impl ProbeStorage {
         let events_start = min_i64("SELECT MIN(observed_at_ms) FROM probe_events")?;
         let events_end = min_i64("SELECT MAX(observed_at_ms) FROM probe_events")?;
 
-        let earliest = [host_raw_start, host_1m_start, host_5m_start, container_start, events_start]
-            .into_iter()
-            .flatten()
-            .min();
+        let earliest = [
+            host_raw_start,
+            host_1m_start,
+            host_5m_start,
+            container_start,
+            events_start,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let latest = [host_raw_end, host_rollup_end, events_end].into_iter().flatten().max();
 
         let trimmed_by_budget = self.get_meta("trimmed_by_budget")?.as_deref() == Some("1");
         let trimmed_reason = self.get_meta("trimmed_reason")?;
-        let last_pruned_at_ms = self
-            .get_meta("last_pruned_at_ms")?
-            .and_then(|v| v.parse::<i64>().ok());
+        let last_pruned_at_ms = self.get_meta("last_pruned_at_ms")?.and_then(|v| v.parse::<i64>().ok());
 
         Ok(MonitorCoverageInfo {
             source_db_id: self.db_id()?,
@@ -1246,7 +1230,9 @@ impl ProbeStorage {
     pub fn latest_container_samples(&self) -> Result<Vec<ContainerSample>, String> {
         let max_ts: Option<i64> = self
             .conn
-            .query_row("SELECT MAX(collected_at_ms) FROM container_samples_raw", [], |r| r.get(0))
+            .query_row("SELECT MAX(collected_at_ms) FROM container_samples_raw", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| format!("query latest container ts failed: {e}"))?;
         let Some(ts) = max_ts else {
             return Ok(Vec::new());
@@ -1352,7 +1338,10 @@ impl ProbeStorage {
             )
             .map_err(|e| format!("prepare container rollup range failed: {e}"))?;
         let rows = stmt
-            .query_map(params![layer.as_str(), container_id, from_ms, to_ms], map_container_rollup_row)
+            .query_map(
+                params![layer.as_str(), container_id, from_ms, to_ms],
+                map_container_rollup_row,
+            )
             .map_err(|e| format!("query container rollup range failed: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1397,21 +1386,11 @@ impl ProbeStorage {
             .expected_db_id
             .as_deref()
             .is_some_and(|expected| !expected.is_empty() && expected != source_db_id);
-        let rollup_changed = req
-            .expected_rollup_revision
-            .is_some_and(|expected| expected > 0 && expected != rollup_revision);
-
         let mut reset_streams = Vec::new();
         let mut reset_reason = None;
         if db_rotated {
             reset_streams = SyncStreamKind::ALL.to_vec();
             reset_reason = Some("source-db-rotated".to_string());
-        } else if rollup_changed {
-            reset_streams = SyncStreamKind::ALL
-                .into_iter()
-                .filter(|s| s.is_rollup())
-                .collect();
-            reset_reason = Some("rollup-revision-changed".to_string());
         }
 
         let meta_frame = SyncNdjsonFrame::Meta {
@@ -1542,6 +1521,8 @@ impl ProbeStorage {
         let fetch = (limit.saturating_add(1)) as i64;
         let min_ts = from_ms.unwrap_or(i64::MIN);
         let max_ts = to_ms.unwrap_or(i64::MAX);
+        // Legacy rollup cursors used bucket time. Resume those streams once from the beginning.
+        let after = after.filter(|c| !stream.is_rollup() || c.tie_key.starts_with("rev:"));
         let after_ts = after.map(|c| c.ts_ms).unwrap_or(i64::MIN);
         let after_tie = after.map(|c| c.tie_key.as_str()).unwrap_or("");
 
@@ -1571,7 +1552,13 @@ impl ProbeStorage {
                     let (ts, sid, raw) = item.map_err(|e| format!("read sync host_raw failed: {e}"))?;
                     let val: serde_json::Value =
                         serde_json::from_str(&raw).map_err(|e| format!("decode host_raw json failed: {e}"))?;
-                    rows_out.push((SyncCursor { ts_ms: ts, tie_key: sid }, val));
+                    rows_out.push((
+                        SyncCursor {
+                            ts_ms: ts,
+                            tie_key: sid,
+                        },
+                        val,
+                    ));
                 }
             }
             SyncStreamKind::Host1m | SyncStreamKind::Host5m => {
@@ -1592,8 +1579,9 @@ impl ProbeStorage {
                                clock_jumped, counter_reset
                         FROM host_rollups
                         WHERE layer = ?1 AND bucket_start_ms >= ?2 AND bucket_start_ms <= ?3
-                          AND (bucket_start_ms > ?4 OR (bucket_start_ms = ?4 AND 'host' > ?5))
-                        ORDER BY bucket_start_ms ASC
+                          AND rollup_revision >= ?4
+                          AND (rollup_revision > ?4 OR printf('rev:%020d:', bucket_start_ms) > ?5)
+                        ORDER BY rollup_revision, bucket_start_ms
                         LIMIT ?6
                         "#,
                     )
@@ -1607,8 +1595,8 @@ impl ProbeStorage {
                 for item in iter {
                     let rec = item.map_err(|e| format!("read sync host_rollup failed: {e}"))?;
                     let cursor = SyncCursor {
-                        ts_ms: rec.bucket_start_ms,
-                        tie_key: "host".into(),
+                        ts_ms: rec.rollup_revision as i64,
+                        tie_key: format!("rev:{:020}:", rec.bucket_start_ms),
                     };
                     let val = serde_json::to_value(&rec).map_err(|e| format!("encode host_rollup failed: {e}"))?;
                     rows_out.push((cursor, val));
@@ -1646,7 +1634,11 @@ impl ProbeStorage {
                 }
             }
             SyncStreamKind::Container1m | SyncStreamKind::Container5m => {
-                let layer = if stream == SyncStreamKind::Container1m { "1m" } else { "5m" };
+                let layer = if stream == SyncStreamKind::Container1m {
+                    "1m"
+                } else {
+                    "5m"
+                };
                 let mut stmt = self
                     .conn
                     .prepare(
@@ -1656,8 +1648,9 @@ impl ProbeStorage {
                                cpu_avg, cpu_max, mem_used_avg, mem_used_max, mem_limit, oom_kill_delta
                         FROM container_rollups
                         WHERE layer = ?1 AND bucket_start_ms >= ?2 AND bucket_start_ms <= ?3
-                          AND (bucket_start_ms > ?4 OR (bucket_start_ms = ?4 AND container_id > ?5))
-                        ORDER BY bucket_start_ms ASC, container_id ASC
+                          AND rollup_revision >= ?4
+                          AND (rollup_revision > ?4 OR printf('rev:%020d:%s', bucket_start_ms, container_id) > ?5)
+                        ORDER BY rollup_revision, bucket_start_ms, container_id
                         LIMIT ?6
                         "#,
                     )
@@ -1671,11 +1664,10 @@ impl ProbeStorage {
                 for item in iter {
                     let rec = item.map_err(|e| format!("read sync container_rollup failed: {e}"))?;
                     let cursor = SyncCursor {
-                        ts_ms: rec.bucket_start_ms,
-                        tie_key: rec.container_id.clone(),
+                        ts_ms: rec.rollup_revision as i64,
+                        tie_key: format!("rev:{:020}:{}", rec.bucket_start_ms, rec.container_id),
                     };
-                    let val =
-                        serde_json::to_value(&rec).map_err(|e| format!("encode container_rollup failed: {e}"))?;
+                    let val = serde_json::to_value(&rec).map_err(|e| format!("encode container_rollup failed: {e}"))?;
                     rows_out.push((cursor, val));
                 }
             }
@@ -2079,7 +2071,9 @@ mod tests {
         let now_day31 = t0 + 31 * day_ms + 60_000;
         let stats = rw.run_maintenance(now_day31, 15).expect("maint 30d");
         assert!(stats.host_5m_upserted >= 5);
-        let r5 = rw.load_host_rollups_range(MetricLayer::Rollup5m, i64::MIN, i64::MAX).unwrap();
+        let r5 = rw
+            .load_host_rollups_range(MetricLayer::Rollup5m, i64::MIN, i64::MAX)
+            .unwrap();
         assert!(r5.iter().all(|r| r.bucket_start_ms >= now_day31 - 30 * day_ms));
         assert!(r5.iter().any(|r| r.bucket_start_ms >= t0 + 10 * day_ms));
         let evs = rw.recent_events(20).unwrap();
@@ -2089,7 +2083,9 @@ mod tests {
         // Shorten retention 30d -> 7d: day 10 and day 20 must be pruned immediately!
         rw.set_policy(7, None).unwrap();
         rw.run_maintenance(now_day31, 15).unwrap();
-        let r5_short = rw.load_host_rollups_range(MetricLayer::Rollup5m, i64::MIN, i64::MAX).unwrap();
+        let r5_short = rw
+            .load_host_rollups_range(MetricLayer::Rollup5m, i64::MIN, i64::MAX)
+            .unwrap();
         assert!(r5_short.iter().all(|r| r.bucket_start_ms >= now_day31 - 7 * day_ms));
 
         // Extend retention 7d -> 90d: coverage reports truthful earliest_available_ms (never fabricates pruned days!)
@@ -2136,6 +2132,43 @@ mod tests {
         );
         let evs_after = rw.recent_events(20).unwrap();
         assert!(evs_after.iter().any(|e| e.event_id == "ev-recent"));
+    }
+
+    #[test]
+    fn rollup_sync_replays_changed_buckets_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ProbeStorage::open_rw(&dir.path().join("probe.db")).unwrap();
+        let samples: Vec<_> = (0..120).map(|i| sample(i * 15_000, Some(5.0), 123)).collect();
+        db.insert_samples(&samples).unwrap();
+        db.materialize_rollups(1_800_000, 15).unwrap();
+        let (_, after, _) = db
+            .read_stream_chunk(SyncStreamKind::Host1m, None, None, None, 100)
+            .unwrap();
+        let old_rev = db.rollup_revision().unwrap();
+        db.insert_samples(&[sample(1_800_000, Some(35.0), 150)]).unwrap();
+        db.materialize_rollups(1_800_000, 15).unwrap();
+        let req = SyncRequest {
+            expected_rollup_revision: Some(old_rev),
+            streams: vec![SyncStreamRequest {
+                stream: SyncStreamKind::Host1m,
+                after,
+                from_ms: None,
+                to_ms: None,
+                limit: None,
+            }],
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        db.write_sync_ndjson(&req, dummy_caps(), &mut buf).unwrap();
+        let mut count = 0;
+        for line in String::from_utf8(buf).unwrap().lines() {
+            match serde_json::from_str(line).unwrap() {
+                SyncNdjsonFrame::Meta { reset_streams, .. } => assert!(reset_streams.is_empty()),
+                SyncNdjsonFrame::Chunk { items, .. } => count += items.len(),
+                _ => {}
+            }
+        }
+        assert!((1..=2).contains(&count));
     }
 
     #[test]
@@ -2279,7 +2312,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen_events, vec!["ev-same-0", "ev-same-1", "ev-same-2", "ev-same-3", "ev-same-4"]);
+        assert_eq!(
+            seen_events,
+            vec!["ev-same-0", "ev-same-1", "ev-same-2", "ev-same-3", "ev-same-4"]
+        );
         assert_eq!(seen_ctrs, vec!["ctr-00", "ctr-01", "ctr-02", "ctr-03", "ctr-04"]);
     }
 }

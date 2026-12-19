@@ -2,7 +2,7 @@
 //! 持续监测与探针状态变化独立于 Skill 编译与分发（PRD §8.9）。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::Backend;
 use crate::error::{AppError, Result};
-use crate::model::asset::{Asset, ServerAsset};
+use crate::model::asset::{Asset, AuthMethod, ServerAsset};
 use crate::model::guard::OperationQuery;
 use crate::model::memory::MemoryStatus;
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
@@ -34,7 +34,10 @@ use crate::monitor::lifecycle::{
     ProbeSshTransport, RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe, read_on_demand_ssh_snapshot,
     stop_remote_probe, uninstall_remote_probe, update_remote_monitor_policy, verify_remote_probe,
 };
-use crate::monitor::services::{fetch_readonly_service_logs, inspect_server_services, is_allowed_docker_events_source};
+use crate::monitor::services::{
+    build_readonly_service_inspect_script, fetch_readonly_service_logs, inspect_server_services,
+    is_allowed_docker_events_source,
+};
 use crate::monitor::sync::sync_remote_monitor_with_db_provider;
 use crate::params;
 
@@ -90,7 +93,7 @@ impl MonitorService {
         *self.endpoint_checker.lock().unwrap() = checker;
     }
 
-    fn acquire(&self, asset_id: &str) -> Result<InFlightGuard<'_>> {
+    pub(super) fn acquire(&self, asset_id: &str) -> Result<InFlightGuard<'_>> {
         let mut set = self
             .in_flight
             .lock()
@@ -122,7 +125,7 @@ impl MonitorService {
     }
 }
 
-struct InFlightGuard<'a> {
+pub(super) struct InFlightGuard<'a> {
     in_flight: &'a Mutex<HashSet<String>>,
     asset_id: String,
 }
@@ -179,22 +182,79 @@ impl Backend {
     }
 
     fn remote_target_for_server(&self, server: &ServerAsset) -> Result<RemoteSshTarget> {
-        let ssh_exe = self.tools()?.windows_ssh;
-        let envs = self.contexts(false)?;
-        let win_env = envs.iter().find(|e| e.is_windows());
-        let ssh_config = win_env.map(|e| PathBuf::from(e.ssh_config_native()));
-        let known_hosts = win_env.map(|e| PathBuf::from(e.known_hosts_native()));
+        let conn = &server.connection;
+        let verified = conn
+            .verified
+            .as_ref()
+            .filter(|v| v.ok)
+            .ok_or_else(|| AppError::ipc(IpcErrorId::MonitorNotVerified))?;
+        let password_auth = conn
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.method == AuthMethod::Password);
+        let env = self
+            .contexts(true)?
+            .into_iter()
+            .find(|env| {
+                env.available
+                    && conn.defined_in.contains(&env.id)
+                    && verified.env_ids.contains(&env.id)
+                    && (env.is_windows() || (!password_auth && !env.isolated))
+            })
+            .ok_or_else(|| AppError::ipc(IpcErrorId::MonitorNotVerified))?;
+        let tools = self.tools()?;
+        let alias = conn.ssh_alias.clone();
+        if !crate::ssh::validate::alias_ok(&alias)
+            || crate::ssh::managed::check_isolated_config(&env, &env.ssh_config_native()).is_err()
+        {
+            return Err(AppError::ipc(IpcErrorId::MonitorNotVerified));
+        }
+        let password = if password_auth {
+            let host = crate::ssh::managed::ManagedHost::from_asset(&Asset::Vps(server.clone()), &env)
+                .ok_or_else(|| AppError::ipc(IpcErrorId::PasswordTargetChanged))?;
+            if !crate::ssh::readback_mismatches(&tools, &env, &host).is_empty() {
+                return Err(AppError::ipc(IpcErrorId::PasswordTargetChanged));
+            }
+            Some(self.saved_password(
+                &server.id,
+                &super::jobs::connection_input(conn),
+                &AtomicBool::new(false),
+            )?)
+        } else {
+            None
+        };
+        let asset_id = server.id.clone();
+        let expected = conn.clone();
+        let database = self.db.clone();
         Ok(RemoteSshTarget {
             asset_id: server.id.clone(),
-            alias: server.connection.ssh_alias.clone(),
-            ssh_exe,
-            ssh_config,
-            known_hosts,
+            alias: alias.clone(),
+            ssh_exe: tools.windows_ssh.clone(),
+            ssh_config: Some(env.ssh_config_native().into()),
+            known_hosts: Some(env.known_hosts_native().into()),
             extra_args: Vec::new(),
+            command_factory: Some(Arc::new(move |remote| {
+                let asset = database
+                    .lock()
+                    .map_err(|_| ProbeErrorCode::DatabaseError)?
+                    .require_asset(&asset_id)
+                    .map_err(|_| ProbeErrorCode::ServerIdentityMismatch)?;
+                if asset.as_server().is_none_or(|s| s.connection != expected) || cfg!(test) {
+                    return Err(ProbeErrorCode::ServerIdentityMismatch);
+                }
+                let mut cmd = crate::probe::ssh_remote_command(&tools, &env, &alias, password.is_some(), remote);
+                let Some(secret) = &password else {
+                    return Ok((cmd, None));
+                };
+                let mut broker = crate::secret::askpass::AskpassBroker::start(secret.clone())
+                    .map_err(|_| ProbeErrorCode::SshUnavailable)?;
+                broker.configure(&mut cmd).map_err(|_| ProbeErrorCode::SshUnavailable)?;
+                Ok((cmd, Some(Box::new(move || broker.poll()))))
+            })),
         })
     }
 
-    fn emit_monitor_changed(&self, status: &ServerMonitorStatus) {
+    pub(super) fn emit_monitor_changed(&self, status: &ServerMonitorStatus) {
         let revision = self.monitor.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let payload = MonitorChangedEvent {
             asset_id: status.asset_id.clone(),
@@ -425,6 +485,7 @@ impl Backend {
     }
 
     pub fn read_server_ssh_snapshot(&self, asset_id: &str) -> Result<HostSample> {
+        let _guard = self.monitor.acquire(asset_id)?;
         let server = self.require_verified_server(asset_id)?;
         let target = self.remote_target_for_server(&server)?;
         let transport = self.monitor_transport()?;
@@ -694,24 +755,36 @@ impl Backend {
     // ---- P15d: Read-only service details, watched services & bounded redacted logs ----
 
     pub fn inspect_server_services(&self, asset_id: &str, refresh_ssh: bool) -> Result<Vec<ServiceHealthSnapshot>> {
-        let server = self.require_server(asset_id)?;
-        let verified = server.connection.verified.as_ref().is_some_and(|v| v.ok);
-        let (transport, target) = if refresh_ssh && verified {
-            (
-                Some(self.monitor_transport()?),
-                self.remote_target_for_server(&server).ok(),
-            )
+        let server = if refresh_ssh {
+            self.require_verified_server(asset_id)?
         } else {
-            (None, None)
+            self.require_server(asset_id)?
+        };
+        let metadata = if refresh_ssh {
+            let target = self.remote_target_for_server(&server)?;
+            let output = self
+                .monitor_transport()?
+                .run_remote(
+                    &target,
+                    "sh -s",
+                    build_readonly_service_inspect_script().as_bytes(),
+                    std::time::Duration::from_secs(15),
+                )
+                .map_err(|_| AppError::ipc(IpcErrorId::MonitorFailed))?;
+            if output.exit_code != 0
+                || !output
+                    .stdout
+                    .windows(b"===DOCKER_START===".len())
+                    .any(|w| w == b"===DOCKER_START===")
+            {
+                return Err(AppError::ipc(IpcErrorId::MonitorFailed));
+            }
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            None
         };
         let db = self.database()?;
-        Ok(inspect_server_services(
-            &db,
-            &server,
-            transport.as_deref(),
-            target.as_ref(),
-            refresh_ssh && verified,
-        ))
+        Ok(inspect_server_services(&db, &server, metadata.as_deref()))
     }
 
     pub fn list_watched_services(&self, asset_id: Option<String>) -> Result<Vec<WatchedServiceEntry>> {
@@ -904,6 +977,7 @@ impl Backend {
     }
 
     pub fn set_monitor_hub_sync(&self, req: SetMonitorHubSyncRequest) -> Result<MonitorHubSyncConfig> {
+        let _guard = self.monitor.acquire(&req.asset_id)?;
         let server = self.require_server(&req.asset_id)?;
         let (status, cfg) = {
             let db = self.database()?;

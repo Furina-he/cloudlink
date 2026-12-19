@@ -430,8 +430,8 @@ impl Backend {
                 cli.cli.env_states = states;
             }
             let previous = self.database()?.get_asset(asset.id())?;
-            if let Some(previous) = previous
-                && previous
+            let target_changed = previous.as_ref().is_some_and(|previous| {
+                previous
                     .as_server()
                     .zip(asset.as_server())
                     .is_some_and(|(before, after)| {
@@ -444,10 +444,35 @@ impl Backend {
                             || before.connection.proxy_jump != after.connection.proxy_jump
                             || before.connection.defined_in != after.connection.defined_in
                     })
-            {
+            });
+            let _monitor_guard = if target_changed {
+                let guard = self.monitor.acquire(asset.id())?;
                 self.cancel_asset_jobs(asset.id());
-            }
+                Some(guard)
+            } else {
+                None
+            };
             self.database()?.upsert_asset_guarded(&asset)?;
+            if target_changed {
+                let db = self.database()?;
+                if let Some(mut status) = db.get_server_monitor(asset.id())? {
+                    use crate::model::monitor::{ProbeErrorCode, ProbeErrorInfo, ProbeLifecycleState};
+                    status.state = ProbeLifecycleState::Unverified;
+                    status.last_verified_at = None;
+                    status.last_sample = None;
+                    status.last_sample_at = None;
+                    status.updated_at = crate::time::now_rfc3339();
+                    status.last_error = Some(ProbeErrorInfo {
+                        code: ProbeErrorCode::ServerIdentityMismatch,
+                        detail: None,
+                        at: status.updated_at.clone(),
+                        rolled_back: false,
+                    });
+                    db.put_server_monitor(&status)?;
+                    drop(db);
+                    self.emit_monitor_changed(&status);
+                }
+            }
             if let Some(id) = proof_id {
                 self.connections.consume(&id);
             }

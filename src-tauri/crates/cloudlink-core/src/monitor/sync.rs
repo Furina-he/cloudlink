@@ -15,10 +15,12 @@ use crate::db::monitor::MonitorSyncStateRecord;
 use crate::model::monitor::{
     MonitorCoverageInfo, MonitorSyncMode, ServerMonitorStatus, SyncMonitorRequest, SyncMonitorResult,
 };
-use crate::monitor::lifecycle::{ProbeSshTransport, RemoteSshTarget, build_sync_remote_cmd};
+use crate::monitor::lifecycle::{
+    ProbeSshTransport, RemoteSshTarget, build_sync_remote_cmd, on_pinned_host, sample_is_fresh,
+};
 use crate::monitor_contract::{
-    PROBE_DEFAULT_SYNC_CHUNK_SIZE, PROBE_MAX_SYNC_CHUNK_SIZE, ProbeErrorCode, ProbeLifecycleState,
-    ProbeServiceScope, SyncNdjsonFrame, SyncRequest, SyncStreamKind, SyncStreamRequest,
+    PROBE_DEFAULT_SYNC_CHUNK_SIZE, PROBE_MAX_SYNC_CHUNK_SIZE, ProbeErrorCode, ProbeLifecycleState, ProbeServiceScope,
+    SyncNdjsonFrame, SyncRequest, SyncStreamKind, SyncStreamRequest,
 };
 
 /// Convenience entry point when the caller already owns `&Db` (e.g. unit/integration tests).
@@ -77,10 +79,7 @@ where
         .as_ref()
         .and_then(|s| s.source_db_id.clone())
         .or_else(|| current.source_db_id.clone());
-    let expected_rollup_revision = prev_state
-        .as_ref()
-        .map(|s| s.rollup_revision)
-        .filter(|r| *r > 0);
+    let expected_rollup_revision = prev_state.as_ref().map(|s| s.rollup_revision).filter(|r| *r > 0);
 
     let chunk_size = req
         .chunk_size
@@ -129,7 +128,22 @@ where
         streams,
     };
     let stdin_bytes = serde_json::to_vec(&wire_req).map_err(|_| ProbeErrorCode::Internal)?;
-    let remote_cmd = build_sync_remote_cmd(current.service_scope)?;
+    let command = build_sync_remote_cmd(current.service_scope)?;
+    let ctl = if current.service_scope == ProbeServiceScope::User {
+        r#"export XDG_RUNTIME_DIR="/run/user/$(id -u)"; export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; systemctl --user"#
+    } else {
+        "systemctl"
+    };
+    let remote_cmd = on_pinned_host(
+        pinned_identity.as_deref(),
+        &format!(
+            r#"state=$({ctl} show -p ActiveState --value cloudlink-probe.service 2>/dev/null || echo unknown)
+printf 'CLOUDLINK_SERVICE=%s\n' "$state"
+{command}"#
+        ),
+    )?;
+    let mut service_active = None;
+    let snapshot_only = matches!(req.mode, MonitorSyncMode::SnapshotOnly);
 
     let mut status = current.clone();
     let mut latest_coverage: Option<MonitorCoverageInfo> = current.coverage.clone();
@@ -148,12 +162,19 @@ where
 
     let exit_code = transport.run_remote_streaming(
         target,
-        remote_cmd,
+        &remote_cmd,
         &stdin_bytes,
         Duration::from_secs(90),
         &mut |line| {
-            let frame: SyncNdjsonFrame =
-                serde_json::from_str(line).map_err(|_| ProbeErrorCode::ReadbackFailed)?;
+            if !saw_meta && let Some(state) = line.strip_prefix("CLOUDLINK_SERVICE=") {
+                service_active = match state {
+                    "active" => Some(true),
+                    "inactive" | "failed" => Some(false),
+                    _ => None,
+                };
+                return Ok(());
+            }
+            let frame: SyncNdjsonFrame = serde_json::from_str(line).map_err(|_| ProbeErrorCode::ReadbackFailed)?;
             match frame {
                 SyncNdjsonFrame::Meta {
                     source_db_id,
@@ -183,43 +204,22 @@ where
                     {
                         effective_resets = SyncStreamKind::ALL.to_vec();
                         effective_reason = Some("source-db-rotated".to_string());
-                    } else if effective_resets.is_empty()
-                        && let Some(prev_rev) = expected_rollup_revision
-                        && prev_rev != rollup_revision
-                    {
-                        effective_resets = SyncStreamKind::ALL
-                            .into_iter()
-                            .filter(|s| s.is_rollup())
-                            .collect();
-                        effective_reason = Some("rollup-revision-changed".to_string());
+                    }
+                    if snapshot_only {
+                        latest_coverage = Some(coverage);
+                        return Ok(());
                     }
 
                     {
                         let db = acquire_db()?;
                         if !effective_resets.is_empty() {
-                            db.realign_monitor_cache_streams(
-                                &asset_id,
-                                &effective_resets,
-                                effective_reason.as_deref(),
-                            )
-                            .map_err(|_| ProbeErrorCode::DatabaseError)?;
+                            // Older probes replay all rollups. Keep the readable cache until each replacement arrives.
+                            effective_resets
+                                .retain(|s| !s.is_rollup() || effective_reason.as_deref() == Some("source-db-rotated"));
+                            db.realign_monitor_cache_streams(&asset_id, &effective_resets, effective_reason.as_deref())
+                                .map_err(|_| ProbeErrorCode::DatabaseError)?;
                             realigned = true;
                             realign_reason = effective_reason;
-                        }
-
-                        let trimmed_rows = db
-                            .trim_monitor_cache_to_coverage(&asset_id, &coverage)
-                            .map_err(|_| ProbeErrorCode::DatabaseError)?;
-                        if trimmed_rows > 0 && !realigned {
-                            realigned = true;
-                            realign_reason = Some(
-                                if coverage.trimmed_by_budget {
-                                    "budget-trimmed"
-                                } else {
-                                    "retention-trimmed"
-                                }
-                                .to_string(),
-                            );
                         }
 
                         latest_source_db_id = Some(source_db_id.clone());
@@ -247,7 +247,11 @@ where
                     active_services,
                     active_containers,
                 } => {
+                    if !saw_meta {
+                        return Err(ProbeErrorCode::TransferTruncated);
+                    }
                     let report = *report;
+                    let fresh = sample_is_fresh(&report);
                     if let Some(pinned) = pinned_identity.as_deref()
                         && let Some(rep_id) = report.host_identity.as_deref()
                         && !pinned.is_empty()
@@ -258,14 +262,21 @@ where
                     }
                     {
                         let db = acquire_db()?;
-                        db.apply_monitor_sync_snapshot(
-                            &asset_id,
-                            &report,
-                            &recent_events,
-                            &active_services,
-                            &active_containers,
-                        )
-                        .map_err(|_| ProbeErrorCode::DatabaseError)?;
+                        let rotated = snapshot_only
+                            && expected_db_id
+                                .as_ref()
+                                .zip(report.source_db_id.as_ref())
+                                .is_some_and(|(a, b)| a != b);
+                        if !rotated {
+                            db.apply_monitor_sync_snapshot(
+                                &asset_id,
+                                &report,
+                                &recent_events,
+                                &active_services,
+                                &active_containers,
+                            )
+                            .map_err(|_| ProbeErrorCode::DatabaseError)?;
+                        }
 
                         let now = crate::time::now_rfc3339();
                         status.installed_version = Some(report.version);
@@ -289,9 +300,12 @@ where
                             latest_coverage = Some(cov.clone());
                             status.coverage = Some(cov);
                         }
-                        if status.last_sample.is_some() && status.enabled {
-                            status.state = ProbeLifecycleState::Running;
-                        }
+                        status.state = match service_active {
+                            Some(true) if fresh && status.enabled => ProbeLifecycleState::Running,
+                            Some(false) => ProbeLifecycleState::Stopped,
+                            None if current.state == ProbeLifecycleState::Stopped => ProbeLifecycleState::Stopped,
+                            _ => ProbeLifecycleState::Unverified,
+                        };
                         status.last_error = None;
                         status.updated_at = now;
 
@@ -311,6 +325,9 @@ where
                     items,
                     ..
                 } => {
+                    if !saw_meta || snapshot_only {
+                        return Err(ProbeErrorCode::TransferTruncated);
+                    }
                     let applied = {
                         let db = acquire_db()?;
                         db.apply_monitor_sync_chunk(&asset_id, stream, &items, next_cursor.as_ref())
@@ -328,6 +345,9 @@ where
         },
     )?;
 
+    if exit_code == 49 {
+        return Err(ProbeErrorCode::ServerIdentityMismatch);
+    }
     if exit_code != 0 || !saw_meta || !saw_done {
         return Err(if exit_code == 255 {
             ProbeErrorCode::SshUnavailable
@@ -349,17 +369,35 @@ where
         let db = acquire_db()?;
         db.put_server_monitor(&status)
             .map_err(|_| ProbeErrorCode::DatabaseError)?;
-        db.put_monitor_sync_state(&MonitorSyncStateRecord {
-            asset_id: asset_id.clone(),
-            source_db_id: latest_source_db_id,
-            host_identity: latest_host_identity,
-            rollup_revision: latest_rollup_revision,
-            coverage: latest_coverage.clone(),
-            last_synced_at: Some(synced_at.clone()),
-            last_realigned_reason: realign_reason.clone(),
-            updated_at: synced_at,
-        })
-        .map_err(|_| ProbeErrorCode::DatabaseError)?;
+        if !snapshot_only {
+            if let Some(cov) = latest_coverage.as_ref() {
+                let trimmed = db
+                    .trim_monitor_cache_to_coverage(&asset_id, cov)
+                    .map_err(|_| ProbeErrorCode::DatabaseError)?;
+                if trimmed > 0 && !realigned {
+                    realigned = true;
+                    realign_reason = Some(
+                        if cov.trimmed_by_budget {
+                            "budget-trimmed"
+                        } else {
+                            "retention-trimmed"
+                        }
+                        .into(),
+                    );
+                }
+            }
+            db.put_monitor_sync_state(&MonitorSyncStateRecord {
+                asset_id: asset_id.clone(),
+                source_db_id: latest_source_db_id,
+                host_identity: latest_host_identity,
+                rollup_revision: latest_rollup_revision,
+                coverage: latest_coverage.clone(),
+                last_synced_at: Some(synced_at.clone()),
+                last_realigned_reason: realign_reason.clone(),
+                updated_at: synced_at,
+            })
+            .map_err(|_| ProbeErrorCode::DatabaseError)?;
+        }
     }
 
     Ok(SyncMonitorResult {

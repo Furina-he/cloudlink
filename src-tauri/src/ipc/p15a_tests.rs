@@ -143,7 +143,7 @@ impl ProbeSshTransport for FakeProbeTransport {
         if remote_cmd.contains("cloudlink-probe-stage") {
             return Ok(RemoteExecOutput {
                 exit_code: 0,
-                stdout: b"STAGED_DIR=/tmp/s\nSTAGED_BIN=/tmp/s/cloudlink-probe\n".to_vec(),
+                stdout: b"STAGED_DIR=/tmp/cloudlink-probe-stage.123456\nSTAGED_BIN=/tmp/cloudlink-probe-stage.123456/cloudlink-probe\n".to_vec(),
                 stderr: Vec::new(),
             });
         }

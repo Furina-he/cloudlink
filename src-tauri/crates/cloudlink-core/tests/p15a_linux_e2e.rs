@@ -20,8 +20,8 @@ use cloudlink_core::monitor::lifecycle::{
 use cloudlink_core::monitor::verify::test_signer::EphemeralMinisignKey;
 use cloudlink_core::monitor::verify::{select_artifact, sha256_hex, verify_artifact_bytes, verify_signed_manifest};
 use cloudlink_core::monitor_contract::{
-    PROBE_ARTIFACT_KIND, PROBE_PROTOCOL_VERSION, ProbeArch, ProbeArtifactEntry, ProbeArtifactManifest,
-    ProbeErrorCode, ProbeLifecycleState, ProbePersistenceStatus, ProbeServicePreference, ProbeServiceScope,
+    PROBE_ARTIFACT_KIND, PROBE_PROTOCOL_VERSION, ProbeArch, ProbeArtifactEntry, ProbeArtifactManifest, ProbeErrorCode,
+    ProbeLifecycleState, ProbePersistenceStatus, ProbeServicePreference, ProbeServiceScope,
 };
 
 fn current_linux_arch() -> ProbeArch {
@@ -43,6 +43,7 @@ fn ssh_target(alias: &str) -> RemoteSshTarget {
     RemoteSshTarget {
         asset_id: format!("srv_{alias}"),
         alias: alias.to_string(),
+        command_factory: None,
         ssh_exe: PathBuf::from("ssh"),
         ssh_config: Some(env_path("CLOUDLINK_TEST_SSH_CONFIG")),
         known_hosts: Some(env_path("CLOUDLINK_TEST_SSH_KNOWN_HOSTS")),
@@ -82,7 +83,12 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     );
     let wrong_key = EphemeralMinisignKey::from_seed([0x42; 32], *b"WRONGKEY");
     assert_eq!(
-        verify_signed_manifest(&manifest_bytes, &sig_raw, &wrong_key.public_key_b64_wrapped(), Some(&version)),
+        verify_signed_manifest(
+            &manifest_bytes,
+            &sig_raw,
+            &wrong_key.public_key_b64_wrapped(),
+            Some(&version)
+        ),
         Err(ProbeErrorCode::SignatureInvalid)
     );
     assert_eq!(
@@ -140,7 +146,11 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
 
     // 4. Existing unmanaged file collision is refused without overwriting
     let _ = Command::new("sudo")
-        .args(["sh", "-c", "mkdir -p /opt/cloudlink-probe/bin && echo unmanaged > /opt/cloudlink-probe/bin/cloudlink-probe"])
+        .args([
+            "sh",
+            "-c",
+            "mkdir -p /opt/cloudlink-probe/bin && echo unmanaged > /opt/cloudlink-probe/bin/cloudlink-probe",
+        ])
         .status();
     let conflict = install_or_upgrade_probe(
         &transport,
@@ -159,10 +169,45 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
         ProbeErrorCode::UnmanagedConflict
     );
     assert_eq!(
-        fs::read_to_string("/opt/cloudlink-probe/bin/cloudlink-probe").unwrap().trim(),
+        fs::read_to_string("/opt/cloudlink-probe/bin/cloudlink-probe")
+            .unwrap()
+            .trim(),
         "unmanaged"
     );
-    let _ = Command::new("sudo").args(["rm", "-rf", "/opt/cloudlink-probe"]).status();
+    let _ = Command::new("sudo")
+        .args(["rm", "-rf", "/opt/cloudlink-probe"])
+        .status();
+
+    // Directories without a binary must never be adopted, even when the data path alone exists.
+    for dir in ["/opt/cloudlink-probe", "/var/lib/cloudlink-probe"] {
+        let sentinel = format!("{dir}/keep");
+        assert!(Command::new("sudo").args(["mkdir", dir]).status().unwrap().success());
+        assert!(
+            Command::new("sudo")
+                .args(["touch", &sentinel])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let conflict = install_or_upgrade_probe(
+            &transport,
+            &sudo_target,
+            &cache,
+            &source,
+            &version,
+            ProbeServicePreference::SystemOnly,
+            30,
+            128,
+            None,
+        );
+        assert_eq!(
+            conflict.status.last_error.unwrap().code,
+            ProbeErrorCode::UnmanagedConflict
+        );
+        assert!(std::path::Path::new(&sentinel).exists());
+        assert!(Command::new("sudo").args(["rm", &sentinel]).status().unwrap().success());
+        assert!(Command::new("sudo").args(["rmdir", dir]).status().unwrap().success());
+    }
 
     // 5. Permission denied for non-sudo SSH account under SystemOnly
     let denied = install_or_upgrade_probe(
@@ -253,10 +298,8 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     fs::write(broken_dir.path().join("probe-manifest.json"), &bm_bytes).unwrap();
     fs::write(broken_dir.path().join("probe-manifest.json.sig"), &bm_sig).unwrap();
     fs::write(broken_dir.path().join(arch.expected_filename()), &broken_bytes).unwrap();
-    let rb_cache = ProbeArtifactCache::with_pubkey(
-        cache_root.path().join("rb-cache"),
-        rb_signer.public_key_b64_wrapped(),
-    );
+    let rb_cache =
+        ProbeArtifactCache::with_pubkey(cache_root.path().join("rb-cache"), rb_signer.public_key_b64_wrapped());
     let rb_source = LocalDirArtifactSource::new(broken_dir.path());
     let rb_res = install_or_upgrade_probe(
         &transport,
@@ -280,7 +323,10 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     // Verify rolled-back old service is active and old data is readable over SSH
     let verified_after_rb = verify_remote_probe(&transport, &sudo_target, &rb_res.status);
     assert_eq!(verified_after_rb.status.state, ProbeLifecycleState::Running);
-    assert_eq!(verified_after_rb.status.installed_version.as_deref(), Some(version.as_str()));
+    assert_eq!(
+        verified_after_rb.status.installed_version.as_deref(),
+        Some(version.as_str())
+    );
     assert!(verified_after_rb.status.last_sample.is_some());
 
     // 8b. Service restart recovery (simulated daemon crash/restart -> systemd recovers cleanly & data stays readable)
@@ -288,7 +334,10 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
         .args(["systemctl", "restart", "cloudlink-probe.service"])
         .status()
         .expect("systemctl restart");
-    assert!(restart_status.success(), "systemctl restart cloudlink-probe.service failed");
+    assert!(
+        restart_status.success(),
+        "systemctl restart cloudlink-probe.service failed"
+    );
     std::thread::sleep(Duration::from_secs(1));
     let after_restart = verify_remote_probe(&transport, &sudo_target, &verified_after_rb.status);
     assert_eq!(after_restart.status.state, ProbeLifecycleState::Running);
@@ -298,6 +347,7 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     let unreachable_target = RemoteSshTarget {
         asset_id: sudo_target.asset_id.clone(),
         alias: "nonexistent-alias-p15a".into(),
+        command_factory: None,
         ssh_exe: PathBuf::from("ssh"),
         ssh_config: sudo_target.ssh_config.clone(),
         known_hosts: sudo_target.known_hosts.clone(),
@@ -307,6 +357,19 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     assert_eq!(unverified.status.state, ProbeLifecycleState::Unverified);
 
     // 9. Explicit stop -> service inactive -> verify sees Stopped -> restart restores Running
+    let mut different_host = after_restart.status.clone();
+    different_host.host_fingerprint = Some("0".repeat(64));
+    let refused = stop_remote_probe(&transport, &sudo_target, &different_host);
+    assert_eq!(
+        refused.status.last_error.unwrap().code,
+        ProbeErrorCode::ServerIdentityMismatch
+    );
+    assert_eq!(
+        verify_remote_probe(&transport, &sudo_target, &after_restart.status)
+            .status
+            .state,
+        ProbeLifecycleState::Running
+    );
     let stopped = stop_remote_probe(&transport, &sudo_target, &after_restart.status);
     assert_eq!(stopped.status.state, ProbeLifecycleState::Stopped);
     let verified_stopped = verify_remote_probe(&transport, &sudo_target, &stopped.status);
@@ -326,7 +389,29 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
     assert_eq!(resumed.status.state, ProbeLifecycleState::Running);
 
     // 10. Uninstall keeping history -> DB persists; Explicit purge -> DB removed
+    assert!(
+        Command::new("sudo")
+            .args(["touch", "/opt/cloudlink-probe/keep"])
+            .status()
+            .unwrap()
+            .success()
+    );
     let uninstalled = uninstall_remote_probe(&transport, &sudo_target, &resumed.status, false);
+    assert!(std::path::Path::new("/opt/cloudlink-probe/keep").exists());
+    assert!(
+        Command::new("sudo")
+            .args(["rm", "/opt/cloudlink-probe/keep"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("sudo")
+            .args(["rmdir", "/opt/cloudlink-probe"])
+            .status()
+            .unwrap()
+            .success()
+    );
     assert_eq!(uninstalled.status.state, ProbeLifecycleState::Disabled);
     assert!(uninstalled.status.history_preserved);
     assert!(
@@ -398,10 +483,7 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
         );
         assert_eq!(user_install.status.service_scope, ProbeServiceScope::User);
         assert_eq!(user_install.status.persistence, ProbePersistenceStatus::LingerEnabled);
-        assert_eq!(
-            user_install.status.capabilities.as_ref().unwrap().listening_sockets,
-            0
-        );
+        assert_eq!(user_install.status.capabilities.as_ref().unwrap().listening_sockets, 0);
 
         // Fresh SSH session after previous SSH exited verifies service stayed alive!
         let user_verified = verify_remote_probe(&transport, &nosudo_target, &user_install.status);

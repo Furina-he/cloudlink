@@ -394,7 +394,7 @@ impl Backend {
     }
 
     /// A saved revision is read only for the persisted endpoint, with no vault call under a state lock.
-    fn saved_password(
+    pub(super) fn saved_password(
         &self,
         asset_id: &str,
         connection: &ConnectionInput,
@@ -1416,7 +1416,7 @@ fn same_target(left: &Asset, right: &Asset) -> bool {
     }
 }
 
-fn connection_input(connection: &AssetConnection) -> ConnectionInput {
+pub(super) fn connection_input(connection: &AssetConnection) -> ConnectionInput {
     if connection.source == ConnectionSource::Imported {
         ConnectionInput::Imported {
             ssh_alias: connection.ssh_alias.clone(),

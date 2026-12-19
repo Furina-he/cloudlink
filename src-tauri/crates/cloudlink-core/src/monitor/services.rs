@@ -224,9 +224,7 @@ pub fn parse_readonly_service_inspect_output(
 pub fn inspect_server_services(
     db: &Db,
     server: &ServerAsset,
-    transport: Option<&dyn ProbeSshTransport>,
-    target: Option<&RemoteSshTarget>,
-    refresh_ssh_metadata: bool,
+    ssh_output: Option<&str>,
 ) -> Vec<ServiceHealthSnapshot> {
     let now_ms = crate::time::now_secs() * 1000;
     let history = db
@@ -303,18 +301,8 @@ pub fn inspect_server_services(
     let mut ssh_docker_avail = ProbeCapabilityAvailability::Unavailable;
     let mut ssh_docker_reason: Option<String> = None;
     let mut ssh_units = Vec::new();
-    if refresh_ssh_metadata
-        && let (Some(tx), Some(tgt)) = (transport, target)
-        && let Ok(out) = tx.run_remote(
-            tgt,
-            "sh -s",
-            build_readonly_service_inspect_script().as_bytes(),
-            Duration::from_secs(15),
-        )
-        && out.exit_code == 0
-    {
-        let stdout_str = String::from_utf8_lossy(&out.stdout);
-        let (c, da, dr, u, _sa) = parse_readonly_service_inspect_output(&stdout_str);
+    if let Some(output) = ssh_output {
+        let (c, da, dr, u, _sa) = parse_readonly_service_inspect_output(output);
         ssh_containers = c;
         ssh_docker_avail = da;
         ssh_docker_reason = dr;

@@ -16,14 +16,18 @@ use super::cache::{ProbeArtifactCache, ProbeArtifactSource};
 use super::ssh_snapshot::{SSH_SNAPSHOT_SCRIPT, parse_ssh_snapshot};
 use crate::model::monitor::{MonitorActionResult, MonitorStepRecord, ServerMonitorStatus};
 use crate::monitor_contract::{
-    HostSample, MonitorCoverageInfo, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS, ProbeArch,
-    ProbeErrorCode, ProbeErrorInfo, ProbeHealthReport, ProbeLifecycleState, ProbePersistenceStatus,
-    ProbeServicePreference, ProbeServiceScope, clamp_budget_mib, clamp_retention_days,
-    is_valid_probe_version, is_valid_sha256_hex,
+    HostSample, MonitorCoverageInfo, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS, ProbeArch, ProbeErrorCode,
+    ProbeErrorInfo, ProbeHealthReport, ProbeLifecycleState, ProbePersistenceStatus, ProbeServicePreference,
+    ProbeServiceScope, clamp_budget_mib, clamp_retention_days, is_valid_probe_version, is_valid_sha256_hex,
 };
 
-#[derive(Debug, Clone)]
+pub type AuthPoll = Box<dyn FnMut() -> std::io::Result<()> + Send>;
+pub type SshSession = (Command, Option<AuthPoll>);
+pub type SshCommandFactory = std::sync::Arc<dyn Fn(&str) -> Result<SshSession, ProbeErrorCode> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct RemoteSshTarget {
+    pub command_factory: Option<SshCommandFactory>,
     pub asset_id: String,
     pub alias: String,
     pub ssh_exe: PathBuf,
@@ -73,6 +77,16 @@ pub trait ProbeSshTransport: Send + Sync {
 pub struct SystemSshTransport;
 
 impl SystemSshTransport {
+    fn session(target: &RemoteSshTarget, remote_cmd: &str) -> Result<SshSession, ProbeErrorCode> {
+        let (mut cmd, auth) = if let Some(factory) = &target.command_factory {
+            factory(remote_cmd)?
+        } else {
+            (Self::build_ssh_command(target, remote_cmd)?, None)
+        };
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        Ok((cmd, auth))
+    }
+
     fn build_ssh_command(target: &RemoteSshTarget, remote_cmd: &str) -> Result<Command, ProbeErrorCode> {
         let alias = target.alias.trim();
         if alias.is_empty() || alias.starts_with('-') {
@@ -122,9 +136,6 @@ impl SystemSshTransport {
         cmd.arg("--");
         cmd.arg(alias);
         cmd.arg(remote_cmd);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -142,7 +153,7 @@ impl ProbeSshTransport for SystemSshTransport {
         stdin: &[u8],
         timeout: Duration,
     ) -> Result<RemoteExecOutput, ProbeErrorCode> {
-        let mut cmd = Self::build_ssh_command(target, remote_cmd)?;
+        let (mut cmd, mut auth) = Self::session(target, remote_cmd)?;
         let mut child = cmd.spawn().map_err(|_| ProbeErrorCode::SshUnavailable)?;
         let stdin_payload = stdin.to_vec();
         let writer = child.stdin.take().map(|mut pipe| {
@@ -152,32 +163,47 @@ impl ProbeSshTransport for SystemSshTransport {
             })
         });
 
+        // Drain both pipes while SSH runs. A full journal or stderr pipe otherwise blocks process exit.
+        let drain = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes).map(|_| bytes)
+            })
+        };
+        let stdout = drain(Box::new(child.stdout.take().unwrap()));
+        let stderr = drain(Box::new(child.stderr.take().unwrap()));
         let started = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if started.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(handle) = writer {
-                            let _ = handle.join();
-                        }
-                        return Err(ProbeErrorCode::SshUnavailable);
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => return Err(ProbeErrorCode::SshUnavailable),
+        let status = loop {
+            if started.elapsed() >= timeout || auth.as_mut().is_some_and(|poll| poll().is_err()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProbeErrorCode::SshUnavailable);
             }
-        }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProbeErrorCode::SshUnavailable);
+                }
+            }
+        };
         if let Some(handle) = writer {
             let _ = handle.join();
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|_| ProbeErrorCode::SshUnavailable)?;
-        let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if output.status.code() == Some(255) {
+        let stdout = stdout
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(ProbeErrorCode::TransferTruncated)?;
+        let stderr = stderr
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(ProbeErrorCode::TransferTruncated)?;
+        let stderr_lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+        if status.code() == Some(255) {
             if stderr_lower.contains("remote host identification has changed")
                 || stderr_lower.contains("host key verification failed")
             {
@@ -186,9 +212,9 @@ impl ProbeSshTransport for SystemSshTransport {
             return Err(ProbeErrorCode::SshUnavailable);
         }
         Ok(RemoteExecOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
         })
     }
 
@@ -200,7 +226,7 @@ impl ProbeSshTransport for SystemSshTransport {
         timeout: Duration,
         on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
     ) -> Result<i32, ProbeErrorCode> {
-        let mut cmd = Self::build_ssh_command(target, remote_cmd)?;
+        let (mut cmd, mut auth) = Self::session(target, remote_cmd)?;
         let mut child = cmd.spawn().map_err(|_| ProbeErrorCode::SshUnavailable)?;
 
         let stdin_payload = stdin.to_vec();
@@ -256,7 +282,17 @@ impl ProbeSshTransport for SystemSshTransport {
                 }
                 return Err(ProbeErrorCode::SshUnavailable);
             };
-            match rx.recv_timeout(remaining) {
+            if auth.as_mut().is_some_and(|poll| poll().is_err()) {
+                let _ = child.kill();
+                callback_err = Some(ProbeErrorCode::SshUnavailable);
+                break;
+            }
+            let wait = if auth.is_some() {
+                remaining.min(Duration::from_millis(25))
+            } else {
+                remaining
+            };
+            match rx.recv_timeout(wait) {
                 Ok(Ok(line)) => {
                     if !line.trim().is_empty()
                         && let Err(code) = on_line(&line)
@@ -272,6 +308,7 @@ impl ProbeSshTransport for SystemSshTransport {
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -292,9 +329,7 @@ impl ProbeSshTransport for SystemSshTransport {
             let _ = h.join();
         }
         let _ = reader.join();
-        let stderr_bytes = stderr_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let stderr_bytes = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
 
         if let Some(code) = callback_err {
             return Err(code);
@@ -574,7 +609,7 @@ pub fn build_stage_transfer_command(expected_size: u64, expected_sha256: &str) -
         r#"sh -c 'set -eu
 umask 077
 STAGE=$(mktemp -d "${{TMPDIR:-/tmp}}/cloudlink-probe-stage.XXXXXX")
-cleanup() {{ rm -rf -- "$STAGE"; }}
+cleanup() {{ rm -f -- "$STAGE/cloudlink-probe"; rmdir "$STAGE"; }}
 BIN="$STAGE/cloudlink-probe"
 cat > "$BIN"
 ACTUAL_SIZE=$(wc -c < "$BIN" | tr -d " \t\n")
@@ -611,7 +646,12 @@ pub fn build_activate_script(
         || !is_valid_sha256_hex(sha256)
         || staged_dir.contains(['\'', '\n', '\r', '\0'])
         || staged_bin.contains(['\'', '\n', '\r', '\0'])
-        || !staged_bin.starts_with(staged_dir)
+        || staged_bin != format!("{staged_dir}/cloudlink-probe")
+        || !staged_dir
+            .rsplit('/')
+            .next()
+            .is_some_and(|s| s.starts_with("cloudlink-probe-stage."))
+        || installed_at.contains(['\'', '\n', '\r'])
     {
         return Err(ProbeErrorCode::Internal);
     }
@@ -626,337 +666,77 @@ pub fn build_activate_script(
             ProbeServiceScope::None => return Err(ProbeErrorCode::Internal),
         }
     );
-    let data_marker_json = r#"{"managedBy":"cloudlink","kind":"cloudlink-probe-data"}"#;
-
-    let script = match scope {
-        ProbeServiceScope::System => format!(
-            r#"set -eu
+    let setup = format!(
+        r#"STAGE_BIN='{staged_bin}'
+EXPECTED_SHA='{sha256}'
+NEW_MARKER='{marker_json}'
+INTERVAL={PROBE_DEFAULT_INTERVAL_SECS}
+FLUSH={PROBE_DEFAULT_FLUSH_SECS}
+RETENTION={retention}
+BUDGET={budget}
+"#
+    );
+    let body = managed_script(scope, &format!("{setup}{}", include_str!("activate-probe.sh")))?;
+    Ok(format!(
+        r#"set -eu
 STAGE_DIR='{staged_dir}'
-STAGE_BIN='{staged_bin}'
-trap 'rm -rf -- "$STAGE_DIR"' EXIT
-RUN_PRIV() {{ if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }}
-RUN_PRIV sh -s <<'CLOUDLINK_SYS_ACTIVATE'
-set -eu
-umask 022
-STAGE_BIN='{staged_bin}'
-BASE=/opt/cloudlink-probe
-BIN_DIR="$BASE/bin"
-BIN="$BIN_DIR/cloudlink-probe"
-PREV_BIN="$BIN_DIR/cloudlink-probe.prev"
-MARKER="$BASE/.cloudlink.json"
-PREV_MARKER="$BASE/.cloudlink.json.prev"
-DATA_DIR=/var/lib/cloudlink-probe
-DB_PATH="$DATA_DIR/probe.db"
-UNIT=/etc/systemd/system/cloudlink-probe.service
-PREV_UNIT="$BASE/cloudlink-probe.service.prev"
+trap 'rm -f -- "$STAGE_DIR/cloudlink-probe"; rmdir "$STAGE_DIR" 2>/dev/null || true' EXIT
+{body}"#
+    ))
+}
 
-# Refuse symlinks or unmanaged collisions
-for p in "$BASE" "$BIN_DIR" "$BIN" "$MARKER" "$UNIT"; do
-  if [ -L "$p" ]; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-done
-if [ -e "$BIN" ]; then
-  if [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-fi
-if [ -e "$UNIT" ] && ! grep -Fq '# Managed-By: cloudlink-probe' "$UNIT"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-
-# Dedicated least-privilege system account (never docker or sudo groups)
-if ! id -u cloudlink-probe >/dev/null 2>&1; then
-  NOLOGIN=/usr/sbin/nologin
-  [ -x "$NOLOGIN" ] || NOLOGIN=/sbin/nologin
-  [ -x "$NOLOGIN" ] || NOLOGIN=/bin/false
-  if command -v useradd >/dev/null 2>&1; then
-    useradd --system --no-create-home --shell "$NOLOGIN" cloudlink-probe
-  elif command -v adduser >/dev/null 2>&1; then
-    adduser --system --no-create-home --group --shell "$NOLOGIN" cloudlink-probe
-  else
-    echo "CLOUDLINK_ERR=PERMISSION_DENIED" >&2
-    exit 44
-  fi
-fi
-
-install -d -m 0755 "$BASE" "$BIN_DIR"
-install -d -m 0750 -o cloudlink-probe -g cloudlink-probe "$DATA_DIR"
-if [ ! -f "$DATA_DIR/.cloudlink.json" ]; then
-  printf '%s\n' '{data_marker_json}' > "$DATA_DIR/.cloudlink.json"
-  chown cloudlink-probe:cloudlink-probe "$DATA_DIR/.cloudlink.json"
-  chmod 0644 "$DATA_DIR/.cloudlink.json"
-fi
-
-HAS_PREV=0
-if [ -f "$BIN" ]; then
-  HAS_PREV=1
-  cp -p "$BIN" "$PREV_BIN.tmp"
-  mv -f "$PREV_BIN.tmp" "$PREV_BIN"
-  if [ -f "$MARKER" ]; then cp -p "$MARKER" "$PREV_MARKER"; fi
-  if [ -f "$UNIT" ]; then cp -p "$UNIT" "$PREV_UNIT"; fi
-fi
-
-# Verify staged binary hash again before atomic swap
-ACTUAL_SHA=$(sha256sum "$STAGE_BIN" | cut -d ' ' -f 1)
-if [ "$ACTUAL_SHA" != "{sha256}" ]; then
-  echo "CLOUDLINK_ERR=TRANSFER_TRUNCATED" >&2
-  exit 41
-fi
-
-install -m 0755 "$STAGE_BIN" "$BIN.new"
-mv -f "$BIN.new" "$BIN"
-printf '%s\n' '{marker_json}' > "$MARKER.new"
-chmod 0644 "$MARKER.new"
-mv -f "$MARKER.new" "$MARKER"
-
-cat > "$UNIT.new" <<'CLOUDLINK_UNIT_EOF'
-# Managed-By: cloudlink-probe
-[Unit]
-Description=CloudLink Low-Privilege Telemetry Probe
-After=network.target
-StartLimitIntervalSec=60
-StartLimitBurst=10
-
-[Service]
-Type=simple
-User=cloudlink-probe
-Group=cloudlink-probe
-ExecStart=/opt/cloudlink-probe/bin/cloudlink-probe run --db /var/lib/cloudlink-probe/probe.db --interval-secs {interval} --flush-secs {flush} --retention-days {retention} --budget-mib {budget}
-Restart=on-failure
-RestartSec=3
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-CapabilityBoundingSet=
-ReadWritePaths=/var/lib/cloudlink-probe
-
-[Install]
-WantedBy=multi-user.target
-CLOUDLINK_UNIT_EOF
-chmod 0644 "$UNIT.new"
-mv -f "$UNIT.new" "$UNIT"
-
-systemctl daemon-reload
-systemctl reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
-systemctl enable cloudlink-probe.service >/dev/null 2>&1
-systemctl restart cloudlink-probe.service
-
-HEALTH_JSON=""
-HEALTHY=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if systemctl is-active --quiet cloudlink-probe.service; then
-    if OUT=$(su -s /bin/sh cloudlink-probe -c "'$BIN' health --db '$DB_PATH' --max-age-secs 90 --json" 2>/dev/null); then
-      HEALTH_JSON="$OUT"
-      HEALTHY=1
-      break
-    fi
-  fi
-  sleep 1
-done
-
-if [ "$HEALTHY" = "1" ]; then
-  printf '%s\n' "$HEALTH_JSON"
-  exit 0
-fi
-
-# Health gate failed -> rollback if previous managed version exists, else clean up unverified install.
-if [ "$HAS_PREV" = "1" ] && [ -f "$PREV_BIN" ]; then
-  mv -f "$PREV_BIN" "$BIN"
-  if [ -f "$PREV_MARKER" ]; then mv -f "$PREV_MARKER" "$MARKER"; fi
-  if [ -f "$PREV_UNIT" ]; then mv -f "$PREV_UNIT" "$UNIT"; fi
-  systemctl daemon-reload
-  systemctl reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
-  systemctl restart cloudlink-probe.service || true
-  RB_OK=0
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if systemctl is-active --quiet cloudlink-probe.service; then
-      if su -s /bin/sh cloudlink-probe -c "'$BIN' snapshot --db '$DB_PATH' --json" >/dev/null 2>&1; then
-        RB_OK=1
-        break
-      fi
-    fi
-    sleep 1
-  done
-  if [ "$RB_OK" = "1" ]; then
-    echo "CLOUDLINK_ERR=HEALTH_FAILED_ROLLED_BACK" >&2
-    exit 46
-  else
-    echo "CLOUDLINK_ERR=ROLLBACK_FAILED" >&2
-    exit 47
-  fi
-else
-  systemctl disable --now cloudlink-probe.service >/dev/null 2>&1 || true
-  rm -f -- "$UNIT" "$BIN" "$MARKER"
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  echo "CLOUDLINK_ERR=HEALTH_FAILED" >&2
-  exit 45
-fi
-CLOUDLINK_SYS_ACTIVATE
-"#,
-            interval = PROBE_DEFAULT_INTERVAL_SECS,
-            flush = PROBE_DEFAULT_FLUSH_SECS,
-        ),
-        ProbeServiceScope::User => format!(
+fn managed_script(scope: ProbeServiceScope, action: &str) -> Result<String, ProbeErrorCode> {
+    let checks = include_str!("managed-probe.sh");
+    match scope {
+        ProbeServiceScope::System => Ok(format!(
             r#"set -eu
-umask 077
-STAGE_DIR='{staged_dir}'
-STAGE_BIN='{staged_bin}'
-trap 'rm -rf -- "$STAGE_DIR"' EXIT
-UID_VAL=$(id -u)
-if [ -d "/run/user/$UID_VAL" ]; then
-  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
-else
-  export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$UID_VAL}}"
-fi
-if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-fi
-BASE="${{HOME}}/.local/share/cloudlink-probe"
-BIN_DIR="$BASE/bin"
-BIN="$BIN_DIR/cloudlink-probe"
-PREV_BIN="$BIN_DIR/cloudlink-probe.prev"
-MARKER="$BASE/.cloudlink.json"
-PREV_MARKER="$BASE/.cloudlink.json.prev"
-DATA_DIR="$BASE/data"
-DB_PATH="$DATA_DIR/probe.db"
-UNIT_DIR="${{HOME}}/.config/systemd/user"
-UNIT="$UNIT_DIR/cloudlink-probe.service"
-PREV_UNIT="$BASE/cloudlink-probe.service.prev"
+run_priv() {{ if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }}
+run_priv sh -s <<'CLOUDLINK_MANAGED'
+SCOPE=system
+{checks}
+{action}
+CLOUDLINK_MANAGED
+"#
+        )),
+        ProbeServiceScope::User => Ok(format!("SCOPE=user\n{checks}\n{action}\n")),
+        ProbeServiceScope::None => Err(ProbeErrorCode::Internal),
+    }
+}
 
-for p in "$BASE" "$BIN_DIR" "$BIN" "$MARKER" "$UNIT"; do
-  if [ -L "$p" ]; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-done
-if [ -e "$BIN" ]; then
-  if [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-fi
-if [ -e "$UNIT" ] && ! grep -Fq '# Managed-By: cloudlink-probe' "$UNIT"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
+// Check identity in the same SSH session as the mutation, including after alias changes.
+pub(super) fn on_pinned_host(host: Option<&str>, script: &str) -> Result<String, ProbeErrorCode> {
+    let host = host
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+        .ok_or(ProbeErrorCode::ServerIdentityMismatch)?;
+    Ok(format!(
+        r#"set -eu
+MID=$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || hostname)
+[ -n "$MID" ] && [ "$(printf '%s:%s' "$(uname -s)" "$MID" | sha256sum | cut -d ' ' -f 1)" = '{host}' ] || exit 49
+{script}"#
+    ))
+}
 
-mkdir -p "$BASE" "$BIN_DIR" "$DATA_DIR" "$UNIT_DIR"
-chmod 0700 "$DATA_DIR"
-if [ ! -f "$DATA_DIR/.cloudlink.json" ]; then
-  printf '%s\n' '{data_marker_json}' > "$DATA_DIR/.cloudlink.json"
-  chmod 0600 "$DATA_DIR/.cloudlink.json"
-fi
+pub fn run_pinned_script(
+    transport: &dyn ProbeSshTransport,
+    target: &RemoteSshTarget,
+    status: &ServerMonitorStatus,
+    script: &str,
+    timeout: Duration,
+) -> Result<RemoteExecOutput, ProbeErrorCode> {
+    let pinned = on_pinned_host(status.host_fingerprint.as_deref(), script)?;
+    let out = transport.run_remote(target, "sh -s", pinned.as_bytes(), timeout)?;
+    if out.exit_code == 49 {
+        return Err(ProbeErrorCode::ServerIdentityMismatch);
+    }
+    Ok(out)
+}
 
-HAS_PREV=0
-if [ -f "$BIN" ]; then
-  HAS_PREV=1
-  cp -p "$BIN" "$PREV_BIN.tmp"
-  mv -f "$PREV_BIN.tmp" "$PREV_BIN"
-  if [ -f "$MARKER" ]; then cp -p "$MARKER" "$PREV_MARKER"; fi
-  if [ -f "$UNIT" ]; then cp -p "$UNIT" "$PREV_UNIT"; fi
-fi
-
-ACTUAL_SHA=$(sha256sum "$STAGE_BIN" | cut -d ' ' -f 1)
-if [ "$ACTUAL_SHA" != "{sha256}" ]; then
-  echo "CLOUDLINK_ERR=TRANSFER_TRUNCATED" >&2
-  exit 41
-fi
-
-install -m 0755 "$STAGE_BIN" "$BIN.new"
-mv -f "$BIN.new" "$BIN"
-printf '%s\n' '{marker_json}' > "$MARKER.new"
-chmod 0600 "$MARKER.new"
-mv -f "$MARKER.new" "$MARKER"
-
-cat > "$UNIT.new" <<CLOUDLINK_UNIT_EOF
-# Managed-By: cloudlink-probe
-[Unit]
-Description=CloudLink Low-Privilege Telemetry Probe (User Service)
-After=default.target
-StartLimitIntervalSec=60
-StartLimitBurst=10
-
-[Service]
-Type=simple
-ExecStart="$BIN" run --db "$DB_PATH" --interval-secs {interval} --flush-secs {flush} --retention-days {retention} --budget-mib {budget}
-Restart=on-failure
-RestartSec=3
-NoNewPrivileges=yes
-
-[Install]
-WantedBy=default.target
-CLOUDLINK_UNIT_EOF
-chmod 0644 "$UNIT.new"
-mv -f "$UNIT.new" "$UNIT"
-
-systemctl --user daemon-reload
-systemctl --user reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
-systemctl --user enable cloudlink-probe.service >/dev/null 2>&1
-systemctl --user restart cloudlink-probe.service
-
-HEALTH_JSON=""
-HEALTHY=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if systemctl --user is-active --quiet cloudlink-probe.service; then
-    if OUT=$("$BIN" health --db "$DB_PATH" --max-age-secs 90 --json 2>/dev/null); then
-      HEALTH_JSON="$OUT"
-      HEALTHY=1
-      break
-    fi
-  fi
-  sleep 1
-done
-
-if [ "$HEALTHY" = "1" ]; then
-  printf '%s\n' "$HEALTH_JSON"
-  exit 0
-fi
-
-if [ "$HAS_PREV" = "1" ] && [ -f "$PREV_BIN" ]; then
-  mv -f "$PREV_BIN" "$BIN"
-  if [ -f "$PREV_MARKER" ]; then mv -f "$PREV_MARKER" "$MARKER"; fi
-  if [ -f "$PREV_UNIT" ]; then mv -f "$PREV_UNIT" "$UNIT"; fi
-  systemctl --user daemon-reload
-  systemctl --user reset-failed cloudlink-probe.service >/dev/null 2>&1 || true
-  systemctl --user restart cloudlink-probe.service || true
-  RB_OK=0
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if systemctl --user is-active --quiet cloudlink-probe.service; then
-      if "$BIN" snapshot --db "$DB_PATH" --json >/dev/null 2>&1; then
-        RB_OK=1
-        break
-      fi
-    fi
-    sleep 1
-  done
-  if [ "$RB_OK" = "1" ]; then
-    echo "CLOUDLINK_ERR=HEALTH_FAILED_ROLLED_BACK" >&2
-    exit 46
-  else
-    echo "CLOUDLINK_ERR=ROLLBACK_FAILED" >&2
-    exit 47
-  fi
-else
-  systemctl --user disable --now cloudlink-probe.service >/dev/null 2>&1 || true
-  rm -f -- "$UNIT" "$BIN" "$MARKER"
-  systemctl --user daemon-reload >/dev/null 2>&1 || true
-  echo "CLOUDLINK_ERR=HEALTH_FAILED" >&2
-  exit 45
-fi
-"#,
-            interval = PROBE_DEFAULT_INTERVAL_SECS,
-            flush = PROBE_DEFAULT_FLUSH_SECS,
-        ),
-        ProbeServiceScope::None => return Err(ProbeErrorCode::Internal),
-    };
-    Ok(script)
+pub fn sample_is_fresh(report: &ProbeHealthReport) -> bool {
+    report.ok
+        && report.latest_sample.as_ref().is_some_and(|sample| {
+            crate::time::parse_rfc3339(&report.checked_at)
+                .is_some_and(|checked| (0..=90).contains(&checked.saturating_sub(sample.collected_at_ms / 1000)))
+        })
 }
 
 pub fn build_read_snapshot_script(scope: ProbeServiceScope) -> Result<&'static str, ProbeErrorCode> {
@@ -1044,181 +824,54 @@ exec "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --jso
     }
 }
 
-pub fn build_stop_script(scope: ProbeServiceScope) -> Result<&'static str, ProbeErrorCode> {
-    match scope {
-        ProbeServiceScope::System => Ok(r#"set -eu
-RUN_PRIV() { if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }
-RUN_PRIV sh -s <<'CLOUDLINK_SYS_STOP'
-set -eu
-MARKER=/opt/cloudlink-probe/.cloudlink.json
-UNIT=/etc/systemd/system/cloudlink-probe.service
-if [ -L "$MARKER" ] || [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-if [ -f "$UNIT" ] && ! grep -Fq '# Managed-By: cloudlink-probe' "$UNIT"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-systemctl disable --now cloudlink-probe.service >/dev/null 2>&1 || true
-if systemctl is-active --quiet cloudlink-probe.service 2>/dev/null; then
-  echo "CLOUDLINK_ERR=INTERNAL" >&2
-  exit 1
-fi
-echo "CLOUDLINK_STOPPED=1"
-CLOUDLINK_SYS_STOP
-"#),
-        ProbeServiceScope::User => Ok(r#"set -eu
-UID_VAL=$(id -u)
-if [ -d "/run/user/$UID_VAL" ]; then
-  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
-else
-  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_VAL}"
-fi
-if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-fi
-MARKER="${HOME}/.local/share/cloudlink-probe/.cloudlink.json"
-UNIT="${HOME}/.config/systemd/user/cloudlink-probe.service"
-if [ -L "$MARKER" ] || [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-if [ -f "$UNIT" ] && ! grep -Fq '# Managed-By: cloudlink-probe' "$UNIT"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-systemctl --user disable --now cloudlink-probe.service >/dev/null 2>&1 || true
-if systemctl --user is-active --quiet cloudlink-probe.service 2>/dev/null; then
-  echo "CLOUDLINK_ERR=INTERNAL" >&2
-  exit 1
-fi
-echo "CLOUDLINK_STOPPED=1"
-"#),
-        ProbeServiceScope::None => Err(ProbeErrorCode::Internal),
-    }
+pub fn build_stop_script(scope: ProbeServiceScope) -> Result<String, ProbeErrorCode> {
+    managed_script(
+        scope,
+        r#"
+[ -f "$MARKER" ] && [ -f "$UNIT" ] || conflict
+ctl disable --now "$NAME" >/dev/null 2>&1
+if ctl is-active --quiet "$NAME"; then exit 1; fi
+echo CLOUDLINK_STOPPED=1
+"#,
+    )
 }
 
 pub fn build_uninstall_script(scope: ProbeServiceScope, purge_history: bool) -> Result<String, ProbeErrorCode> {
-    let purge_flag = if purge_history { "1" } else { "0" };
-    match scope {
-        ProbeServiceScope::System => Ok(format!(
-            r#"set -eu
-RUN_PRIV() {{ if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }}
-RUN_PRIV sh -s <<'CLOUDLINK_SYS_UNINSTALL'
-set -eu
-BASE=/opt/cloudlink-probe
-MARKER="$BASE/.cloudlink.json"
-UNIT=/etc/systemd/system/cloudlink-probe.service
-DATA_DIR=/var/lib/cloudlink-probe
-DATA_MARKER="$DATA_DIR/.cloudlink.json"
-PURGE={purge_flag}
-
-if [ -L "$BASE" ] || [ -L "$MARKER" ] || [ -L "$UNIT" ]; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
+    let purge = u8::from(purge_history);
+    managed_script(
+        scope,
+        &format!(
+            r#"
+PURGE={purge}
+if [ -f "$UNIT" ]; then
+  ctl disable --now "$NAME" >/dev/null 2>&1
+  if ctl is-active --quiet "$NAME"; then exit 1; fi
+  rm -f -- "$UNIT"
+  ctl daemon-reload
 fi
-if [ -e "$BASE/bin/cloudlink-probe" ]; then
-  if [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-fi
-if [ -e "$UNIT" ] && ! grep -Fq '# Managed-By: cloudlink-probe' "$UNIT"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-
-systemctl disable --now cloudlink-probe.service >/dev/null 2>&1 || true
-rm -f -- "$UNIT"
-systemctl daemon-reload >/dev/null 2>&1 || true
 if [ -f "$MARKER" ]; then
-  rm -rf -- "$BASE"
+  rm -f -- "$BIN" "$BIN.prev" "$MARKER.prev" "$BASE/$NAME.prev" "$MARKER"
+  rmdir "$BIN_DIR" 2>/dev/null || true
 fi
-
 HISTORY_PRESERVED=0
-if [ "$PURGE" = "1" ]; then
-  if [ -L "$DATA_DIR" ] || [ -L "$DATA_MARKER" ]; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-  if [ -f "$DATA_MARKER" ] && grep -Fq '"managedBy":"cloudlink"' "$DATA_MARKER" && grep -Fq '"kind":"cloudlink-probe-data"' "$DATA_MARKER"; then
-    rm -rf -- "$DATA_DIR"
-  fi
-else
-  if [ -f "$DATA_DIR/probe.db" ] && [ ! -L "$DATA_DIR/probe.db" ]; then
-    HISTORY_PRESERVED=1
-  fi
+if [ "$PURGE" = 1 ] && [ -f "$DATA_MARKER" ]; then
+  rm -f -- "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" "$DATA_MARKER"
+  rmdir "$DATA_DIR" 2>/dev/null || true
+elif [ -f "$DB_PATH" ]; then
+  HISTORY_PRESERVED=1
 fi
-printf 'UNINSTALLED=1\nHISTORY_PRESERVED=%s\n' "$HISTORY_PRESERVED"
-CLOUDLINK_SYS_UNINSTALL
-"#
-        )),
-        ProbeServiceScope::User => Ok(format!(
-            r#"set -eu
-UID_VAL=$(id -u)
-if [ -d "/run/user/$UID_VAL" ]; then
-  export XDG_RUNTIME_DIR="/run/user/$UID_VAL"
-else
-  export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$UID_VAL}}"
-fi
-if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-fi
-BASE="${{HOME}}/.local/share/cloudlink-probe"
-MARKER="$BASE/.cloudlink.json"
-UNIT="${{HOME}}/.config/systemd/user/cloudlink-probe.service"
-DATA_DIR="$BASE/data"
-DATA_MARKER="$DATA_DIR/.cloudlink.json"
-PURGE={purge_flag}
-
-if [ -L "$BASE" ] || [ -L "$MARKER" ] || [ -L "$UNIT" ]; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-if [ -e "$BASE/bin/cloudlink-probe" ]; then
-  if [ ! -f "$MARKER" ] || ! grep -Fq '"managedBy":"cloudlink"' "$MARKER" || ! grep -Fq '"kind":"cloudlink-probe"' "$MARKER"; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-fi
-if [ -e "$UNIT" ] && ! grep -Fq '# Managed-By: cloudlink-probe' "$UNIT"; then
-  echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-  exit 42
-fi
-
-systemctl --user disable --now cloudlink-probe.service >/dev/null 2>&1 || true
-rm -f -- "$UNIT"
-systemctl --user daemon-reload >/dev/null 2>&1 || true
-if [ -f "$MARKER" ]; then
-  rm -rf -- "$BASE/bin" "$MARKER" "$BASE/.cloudlink.json.prev" "$BASE/cloudlink-probe.service.prev"
-fi
-
-HISTORY_PRESERVED=0
-if [ "$PURGE" = "1" ]; then
-  if [ -L "$DATA_DIR" ] || [ -L "$DATA_MARKER" ]; then
-    echo "CLOUDLINK_ERR=UNMANAGED_CONFLICT" >&2
-    exit 42
-  fi
-  if [ -f "$DATA_MARKER" ] && grep -Fq '"managedBy":"cloudlink"' "$DATA_MARKER" && grep -Fq '"kind":"cloudlink-probe-data"' "$DATA_MARKER"; then
-    rm -rf -- "$DATA_DIR"
-  fi
-  rmdir "$BASE" 2>/dev/null || true
-else
-  if [ -f "$DATA_DIR/probe.db" ] && [ ! -L "$DATA_DIR/probe.db" ]; then
-    HISTORY_PRESERVED=1
-  fi
-fi
+rmdir "$BASE" 2>/dev/null || true
 printf 'UNINSTALLED=1\nHISTORY_PRESERVED=%s\n' "$HISTORY_PRESERVED"
 "#
-        )),
-        ProbeServiceScope::None => Err(ProbeErrorCode::Internal),
-    }
+        ),
+    )
 }
 
 fn classify_remote_error(output: &RemoteExecOutput, fallback: ProbeErrorCode) -> ProbeErrorCode {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("CLOUDLINK_ERR=TRANSFER_TRUNCATED") || output.exit_code == 41 {
+    if output.exit_code == 49 {
+        ProbeErrorCode::ServerIdentityMismatch
+    } else if stderr.contains("CLOUDLINK_ERR=TRANSFER_TRUNCATED") || output.exit_code == 41 {
         ProbeErrorCode::TransferTruncated
     } else if stderr.contains("CLOUDLINK_ERR=UNMANAGED_CONFLICT") || output.exit_code == 42 {
         ProbeErrorCode::UnmanagedConflict
@@ -1299,7 +952,12 @@ pub fn install_or_upgrade_probe(
 
     // Step 1: Inspect remote host & identity
     let t0 = Instant::now();
-    let env_out = match transport.run_remote(target, "sh -s", inspect_env_script().as_bytes(), Duration::from_secs(20)) {
+    let env_out = match transport.run_remote(
+        target,
+        "sh -s",
+        inspect_env_script().as_bytes(),
+        Duration::from_secs(20),
+    ) {
         Ok(out) if out.exit_code == 0 => out,
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::SshUnavailable);
@@ -1452,7 +1110,9 @@ pub fn install_or_upgrade_probe(
         retention,
         budget,
         &installed_at,
-    ) {
+    )
+    .and_then(|s| on_pinned_host(Some(&env.host_identity), &s))
+    {
         Ok(s) => s,
         Err(code) => {
             push_step(&mut steps, "activate-service", false, Some(code), t4);
@@ -1477,8 +1137,7 @@ pub fn install_or_upgrade_probe(
         let rolled_back = code == ProbeErrorCode::RollbackSucceeded;
         push_step(&mut steps, "activate-service", false, Some(code), t4);
         status.state = if rolled_back {
-            // Re-verify old service is running & readable after rollback
-            ProbeLifecycleState::Running
+            previous.map_or(ProbeLifecycleState::Unverified, |prior| prior.state)
         } else if code == ProbeErrorCode::RollbackFailed {
             ProbeLifecycleState::Unverified
         } else {
@@ -1580,7 +1239,12 @@ pub fn verify_remote_probe(
     let mut steps = Vec::new();
     let t0 = Instant::now();
 
-    let env_out = match transport.run_remote(target, "sh -s", inspect_env_script().as_bytes(), Duration::from_secs(20)) {
+    let env_out = match transport.run_remote(
+        target,
+        "sh -s",
+        inspect_env_script().as_bytes(),
+        Duration::from_secs(20),
+    ) {
         Ok(out) if out.exit_code == 0 => out,
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::SshUnavailable);
@@ -1670,6 +1334,7 @@ pub fn verify_remote_probe(
 
     if let Some(rep) = report {
         push_step(&mut steps, "verify-readback", true, None, t1);
+        let fresh = sample_is_fresh(&rep);
         status.installed_version = Some(rep.version);
         status.running_user = Some(rep.capabilities.running_user.clone());
         status.last_sample_at = rep.latest_sample.as_ref().map(|s| s.collected_at.clone());
@@ -1682,7 +1347,7 @@ pub fn verify_remote_probe(
         if rep.coverage.is_some() {
             status.coverage = rep.coverage;
         }
-        if active && rep.latest_sample.is_some() {
+        if active && fresh {
             status.enabled = true;
             status.state = ProbeLifecycleState::Running;
             status.last_error = None;
@@ -1720,10 +1385,7 @@ pub fn stop_remote_probe(
     let mut status = current.clone();
     let mut steps = Vec::new();
     let t0 = Instant::now();
-    let scope = match current.service_scope {
-        ProbeServiceScope::None => ProbeServiceScope::System,
-        other => other,
-    };
+    let scope = current.service_scope;
     let script = match build_stop_script(scope) {
         Ok(s) => s,
         Err(code) => {
@@ -1733,7 +1395,7 @@ pub fn stop_remote_probe(
             return MonitorActionResult { status, steps };
         }
     };
-    match transport.run_remote(target, "sh -s", script.as_bytes(), Duration::from_secs(20)) {
+    match run_pinned_script(transport, target, current, &script, Duration::from_secs(20)) {
         Ok(out) if out.exit_code == 0 => {
             push_step(&mut steps, "stop-service", true, None, t0);
             let now = crate::time::now_rfc3339();
@@ -1768,10 +1430,7 @@ pub fn uninstall_remote_probe(
     let mut status = current.clone();
     let mut steps = Vec::new();
     let t0 = Instant::now();
-    let scope = match current.service_scope {
-        ProbeServiceScope::None => ProbeServiceScope::System,
-        other => other,
-    };
+    let scope = current.service_scope;
     let script = match build_uninstall_script(scope, purge_history) {
         Ok(s) => s,
         Err(code) => {
@@ -1781,7 +1440,7 @@ pub fn uninstall_remote_probe(
             return MonitorActionResult { status, steps };
         }
     };
-    match transport.run_remote(target, "sh -s", script.as_bytes(), Duration::from_secs(30)) {
+    match run_pinned_script(transport, target, current, &script, Duration::from_secs(30)) {
         Ok(out) if out.exit_code == 0 => {
             push_step(&mut steps, "uninstall-probe", true, None, t0);
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1853,50 +1512,47 @@ pub fn update_remote_monitor_policy(
             return MonitorActionResult { status, steps };
         }
     };
-    match transport.run_remote(target, "sh -s", script.as_bytes(), Duration::from_secs(30)) {
-        Ok(out) if out.exit_code == 0 => {
-            match serde_json::from_slice::<MonitorCoverageInfo>(&out.stdout) {
-                Ok(coverage) => {
-                    if let Some(pinned) = current.host_fingerprint.as_deref()
-                        && !coverage.host_identity.is_empty()
-                        && pinned != coverage.host_identity
-                    {
-                        push_step(
-                            &mut steps,
-                            "verify-host-identity",
-                            false,
-                            Some(ProbeErrorCode::ServerIdentityMismatch),
-                            t0,
-                        );
-                        status.state = ProbeLifecycleState::Unverified;
-                        status.last_error =
-                            Some(error_info(ProbeErrorCode::ServerIdentityMismatch, None, false));
-                        status.updated_at = crate::time::now_rfc3339();
-                        return MonitorActionResult { status, steps };
-                    }
-                    push_step(&mut steps, "update-policy", true, None, t0);
-                    let now = crate::time::now_rfc3339();
-                    status.retention_days = coverage.retention_days;
-                    status.budget_bytes = coverage.budget_bytes;
-                    status.storage_bytes = Some(coverage.storage_bytes);
-                    status.source_db_id = Some(coverage.source_db_id.clone());
-                    status.coverage = Some(coverage);
-                    status.last_error = None;
-                    status.updated_at = now;
-                }
-                Err(_) => {
+    match run_pinned_script(transport, target, current, &script, Duration::from_secs(30)) {
+        Ok(out) if out.exit_code == 0 => match serde_json::from_slice::<MonitorCoverageInfo>(&out.stdout) {
+            Ok(coverage) => {
+                if let Some(pinned) = current.host_fingerprint.as_deref()
+                    && !coverage.host_identity.is_empty()
+                    && pinned != coverage.host_identity
+                {
                     push_step(
                         &mut steps,
-                        "update-policy",
+                        "verify-host-identity",
                         false,
-                        Some(ProbeErrorCode::ReadbackFailed),
+                        Some(ProbeErrorCode::ServerIdentityMismatch),
                         t0,
                     );
-                    status.last_error = Some(error_info(ProbeErrorCode::ReadbackFailed, None, false));
+                    status.state = ProbeLifecycleState::Unverified;
+                    status.last_error = Some(error_info(ProbeErrorCode::ServerIdentityMismatch, None, false));
                     status.updated_at = crate::time::now_rfc3339();
+                    return MonitorActionResult { status, steps };
                 }
+                push_step(&mut steps, "update-policy", true, None, t0);
+                let now = crate::time::now_rfc3339();
+                status.retention_days = coverage.retention_days;
+                status.budget_bytes = coverage.budget_bytes;
+                status.storage_bytes = Some(coverage.storage_bytes);
+                status.source_db_id = Some(coverage.source_db_id.clone());
+                status.coverage = Some(coverage);
+                status.last_error = None;
+                status.updated_at = now;
             }
-        }
+            Err(_) => {
+                push_step(
+                    &mut steps,
+                    "update-policy",
+                    false,
+                    Some(ProbeErrorCode::ReadbackFailed),
+                    t0,
+                );
+                status.last_error = Some(error_info(ProbeErrorCode::ReadbackFailed, None, false));
+                status.updated_at = crate::time::now_rfc3339();
+            }
+        },
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::ReadbackFailed);
             push_step(&mut steps, "update-policy", false, Some(code), t0);
@@ -1905,6 +1561,9 @@ pub fn update_remote_monitor_policy(
         }
         Err(code) => {
             push_step(&mut steps, "update-policy", false, Some(code), t0);
+            if code == ProbeErrorCode::ServerIdentityMismatch {
+                status.state = ProbeLifecycleState::Unverified;
+            }
             status.last_error = Some(error_info(code, None, false));
             status.updated_at = crate::time::now_rfc3339();
         }
@@ -1922,8 +1581,8 @@ mod tests {
     use crate::monitor::verify::sha256_hex;
     use crate::monitor::verify::test_signer::{EphemeralMinisignKey, fake_elf};
     use crate::monitor_contract::{
-        PROBE_ARTIFACT_KIND, PROBE_PROTOCOL_VERSION, ProbeArtifactEntry, ProbeArtifactManifest,
-        ProbeCapabilities, ProbeCapabilityAvailability,
+        PROBE_ARTIFACT_KIND, PROBE_PROTOCOL_VERSION, ProbeArtifactEntry, ProbeArtifactManifest, ProbeCapabilities,
+        ProbeCapabilityAvailability,
     };
 
     struct MockTransport {
@@ -2026,7 +1685,7 @@ mod tests {
             if remote_cmd.contains("cloudlink-probe-stage") {
                 return Ok(RemoteExecOutput {
                     exit_code: self.stage_exit,
-                    stdout: b"STAGED_DIR=/tmp/stage1\nSTAGED_BIN=/tmp/stage1/cloudlink-probe\n".to_vec(),
+                    stdout: b"STAGED_DIR=/tmp/cloudlink-probe-stage.123456\nSTAGED_BIN=/tmp/cloudlink-probe-stage.123456/cloudlink-probe\n".to_vec(),
                     stderr: self.stage_stderr.as_bytes().to_vec(),
                 });
             }
@@ -2092,15 +1751,14 @@ mod tests {
         fs::write(src_dir.path().join("probe-manifest.json"), &manifest_bytes).unwrap();
         fs::write(src_dir.path().join("probe-manifest.json.sig"), &sig).unwrap();
         fs::write(src_dir.path().join(arch.expected_filename()), &bin).unwrap();
-        let cache = ProbeArtifactCache::with_pubkey(
-            cache_dir.path().join("probe-cache"),
-            signer.public_key_b64_wrapped(),
-        );
+        let cache =
+            ProbeArtifactCache::with_pubkey(cache_dir.path().join("probe-cache"), signer.public_key_b64_wrapped());
         (src_dir, cache_dir, cache)
     }
 
     fn target() -> RemoteSshTarget {
         RemoteSshTarget {
+            command_factory: None,
             asset_id: "srv_1".to_string(),
             alias: "hk-edge".to_string(),
             ssh_exe: PathBuf::from("ssh"),

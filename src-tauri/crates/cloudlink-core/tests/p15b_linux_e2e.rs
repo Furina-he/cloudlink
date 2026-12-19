@@ -19,8 +19,8 @@ use cloudlink_core::model::asset::Asset;
 use cloudlink_core::model::monitor::{MonitorHistoryQuery, MonitorSyncMode, SyncMonitorRequest};
 use cloudlink_core::monitor::cache::{LocalDirArtifactSource, ProbeArtifactCache};
 use cloudlink_core::monitor::lifecycle::{
-    RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe, stop_remote_probe,
-    uninstall_remote_probe, update_remote_monitor_policy,
+    RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe, stop_remote_probe, uninstall_remote_probe,
+    update_remote_monitor_policy,
 };
 use cloudlink_core::monitor::sync::sync_remote_monitor;
 use cloudlink_core::monitor_contract::{
@@ -47,6 +47,7 @@ fn ssh_target(alias: &str) -> RemoteSshTarget {
     RemoteSshTarget {
         asset_id: format!("srv_{alias}"),
         alias: alias.to_string(),
+        command_factory: None,
         ssh_exe: PathBuf::from("ssh"),
         ssh_config: Some(env_path("CLOUDLINK_TEST_SSH_CONFIG")),
         known_hosts: Some(env_path("CLOUDLINK_TEST_SSH_KNOWN_HOSTS")),
@@ -224,11 +225,18 @@ fn p15b_real_linux_systemd_dbus_streaming_sync_policy_and_rotation_e2e() {
         .iter()
         .filter(|e| e.subject_id == unit_name)
         .count();
-    assert_eq!(fail_count_before, fail_count_after, "full backfill must produce zero duplicates");
+    assert_eq!(
+        fail_count_before, fail_count_after,
+        "full backfill must produce zero duplicates"
+    );
 
     // 4. Remote retention policy update over SSH (30d -> 14d -> 90d)
     let pol14 = update_remote_monitor_policy(&transport, &target, &synced_status, 14, None);
-    assert!(pol14.status.last_error.is_none(), "set-policy 14d failed: {:?}", pol14.status.last_error);
+    assert!(
+        pol14.status.last_error.is_none(),
+        "set-policy 14d failed: {:?}",
+        pol14.status.last_error
+    );
     assert_eq!(pol14.status.retention_days, 14);
     assert_eq!(pol14.status.coverage.as_ref().map(|c| c.retention_days), Some(14));
 
@@ -240,6 +248,22 @@ fn p15b_real_linux_systemd_dbus_streaming_sync_policy_and_rotation_e2e() {
     // 5. Real source DB rotation realignment (`stop` -> wipe remote `probe.db` -> re-install -> sync)
     let stopped = stop_remote_probe(&transport, &target, &synced_status);
     assert_eq!(stopped.status.state, ProbeLifecycleState::Stopped);
+    let history = sync_remote_monitor(
+        &transport,
+        &target,
+        &db,
+        &stopped.status,
+        &SyncMonitorRequest {
+            asset_id: target.asset_id.clone(),
+            mode: MonitorSyncMode::Incremental,
+            window_hours: None,
+            chunk_size: None,
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(history.status.state, ProbeLifecycleState::Stopped);
+    assert!(history.status.last_sample.is_some());
     let rm_status = Command::new("sudo")
         .args([
             "rm",
@@ -278,7 +302,10 @@ fn p15b_real_linux_systemd_dbus_streaming_sync_policy_and_rotation_e2e() {
         |_| {},
     )
     .expect("sync after db rotation");
-    assert!(rot_sync.realigned, "rotated remote DB must trigger desktop cache realignment");
+    assert!(
+        rot_sync.realigned,
+        "rotated remote DB must trigger desktop cache realignment"
+    );
     assert_eq!(rot_sync.realign_reason.as_deref(), Some("source-db-rotated"));
 
     // 6. Clean teardown (uninstall + explicit history purge)

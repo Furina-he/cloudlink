@@ -8,9 +8,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cloudlink_core::monitor_contract::{
-    PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS,
-    PROBE_DEFAULT_RETENTION_DAYS, PROBE_PROTOCOL_VERSION, ProbeHealthReport, ProbeVersionInfo,
-    SyncRequest, clamp_budget_mib, clamp_retention_days,
+    PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS, PROBE_DEFAULT_RETENTION_DAYS,
+    PROBE_PROTOCOL_VERSION, ProbeHealthReport, ProbeVersionInfo, SyncRequest, clamp_budget_mib, clamp_retention_days,
 };
 use cloudlink_probe::anomaly::HostAnomalyTracker;
 use cloudlink_probe::cgroup::{CgroupTracker, scan_cgroup_v2_containers};
@@ -343,7 +342,12 @@ async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<Pro
         (Some(_), None) => true,
         (None, _) => false,
     };
-    let ok = (1..=PROBE_DB_SCHEMA_VERSION).contains(&db_schema_version)
+    let invocation_matches = match std::env::var("CLOUDLINK_EXPECT_INVOCATION") {
+        Ok(expected) => storage.get_meta("startup_invocation")?.as_deref() == Some(expected.as_str()),
+        Err(_) => true,
+    };
+    let ok = invocation_matches
+        && (1..=PROBE_DB_SCHEMA_VERSION).contains(&db_schema_version)
         && sample_count > 0
         && fresh
         && capabilities.listening_sockets == 0;
@@ -410,13 +414,7 @@ impl PendingBuffers {
         if self.is_empty() {
             return Ok(0);
         }
-        let n = storage.commit_telemetry(
-            &self.host,
-            &self.containers,
-            &self.services,
-            &self.events,
-            &self.gaps,
-        )?;
+        let n = storage.commit_telemetry(&self.host, &self.containers, &self.services, &self.events, &self.gaps)?;
         self.host.clear();
         self.containers.clear();
         self.services.clear();
@@ -460,8 +458,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
 
             let sample = collect_host_sample(&mut state, storage.db_bytes())?;
             let anom = anomaly.observe(&sample, read_host_oom_kills());
-            let (ctr_samples, mut ctr_events) =
-                cgroups.observe(&scan_cgroup_v2_containers(), sample.collected_at_ms);
+            let (ctr_samples, mut ctr_events) = cgroups.observe(&scan_cgroup_v2_containers(), sample.collected_at_ms);
             let mut all_events = anom.events;
             all_events.append(&mut ctr_events);
             storage.commit_telemetry(
@@ -504,8 +501,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let initial = collect_host_sample(&mut state, disk_usage_bytes(&db))?;
             let init_anom = anomaly.observe(&initial, read_host_oom_kills());
-            let (init_ctrs, mut init_ctr_ev) =
-                cgroups.observe(&scan_cgroup_v2_containers(), initial.collected_at_ms);
+            let (init_ctrs, mut init_ctr_ev) = cgroups.observe(&scan_cgroup_v2_containers(), initial.collected_at_ms);
             let mut init_events = init_anom.events;
             init_events.append(&mut init_ctr_ev);
             storage.commit_telemetry(
@@ -514,6 +510,10 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                 &[],
                 &init_events,
                 &init_anom.gaps,
+            )?;
+            storage.set_meta(
+                "startup_invocation",
+                &std::env::var("INVOCATION_ID").unwrap_or_default(),
             )?;
             let _ = storage.run_maintenance(initial.collected_at_ms, interval_secs);
 
