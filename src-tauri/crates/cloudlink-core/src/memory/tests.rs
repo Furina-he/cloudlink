@@ -283,7 +283,16 @@ fn migrated_notes_obey_the_current_export_settings_and_do_not_reimport_profile_e
     );
     let mut clean = base_entry_input(MemoryScope::Asset, Some(&note.asset_id), "Origin", "Check HTTPS");
     clean.id = Some(shared.id.clone());
-    save_entry(&paths, &db, clean, MemorySource::User, None, &VisibilityScope::desktop(), 125).unwrap();
+    save_entry(
+        &paths,
+        &db,
+        clean,
+        MemorySource::User,
+        None,
+        &VisibilityScope::desktop(),
+        125,
+    )
+    .unwrap();
     let revisions = list_visible_revisions(&db, &scope, &shared.id).unwrap();
     assert_eq!(revisions.len(), 1);
     assert_eq!(revisions[0].revision, 2);
@@ -1410,6 +1419,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
     first_input.verification_evidence = Some("curl -I /download/windows -> 404; checked release asset name".into());
     first_input.links = Some(vec![
         MemoryLinkInput {
+            expected_revision: None,
             id: None,
             from_kind: None,
             from_id: None,
@@ -1421,6 +1431,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
             evidence: Some("Worker 日志与 404 响应".into()),
         },
         MemoryLinkInput {
+            expected_revision: None,
             id: None,
             from_kind: None,
             from_id: None,
@@ -1432,6 +1443,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
             evidence: None,
         },
         MemoryLinkInput {
+            expected_revision: None,
             id: None,
             from_kind: None,
             from_id: None,
@@ -1492,12 +1504,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
         .link_id
         .clone();
 
-    let mut stale_update = base_entry_input(
-        MemoryScope::Project,
-        None,
-        "下载直链 404 排查记录",
-        "stale write",
-    );
+    let mut stale_update = base_entry_input(MemoryScope::Project, None, "下载直链 404 排查记录", "stale write");
     stale_update.id = Some(page_v1.id.clone());
     stale_update.expected_revision = Some(99);
     stale_update.project_id = Some(prj_prod.id.clone());
@@ -1529,6 +1536,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
     update_v2.verification_evidence = Some("curl -I /download/windows -> 302 OK".into());
     update_v2.links = Some(vec![
         MemoryLinkInput {
+            expected_revision: None,
             id: Some(gh_link_id.clone()),
             from_kind: None,
             from_id: None,
@@ -1540,6 +1548,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
             evidence: Some("gh release view v0.9.0".into()),
         },
         MemoryLinkInput {
+            expected_revision: None,
             id: None,
             from_kind: None,
             from_id: None,
@@ -1614,6 +1623,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
         &paths,
         &db,
         MemoryLinkInput {
+            expected_revision: None,
             id: None,
             from_kind: Some(MemoryNodeKind::Project),
             from_id: Some(prj_prod.id.clone()),
@@ -1636,6 +1646,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
         &paths,
         &db,
         MemoryLinkInput {
+            expected_revision: None,
             id: None,
             from_kind: Some(MemoryNodeKind::Memory),
             from_id: Some(page_v2.id.clone()),
@@ -1654,6 +1665,27 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
     .unwrap_err();
     assert!(secret_link_err.is_ipc(IpcErrorId::MemoryHasSecret));
 
+    let stale_link = serde_json::from_value(serde_json::json!({
+        "id": gh_link_id, "fromKind":"memory", "fromId": page_v2.id, "toKind":"asset",
+        "toId": gh.id(), "relation":"depends-on", "expectedRevision": 1
+    }))
+    .unwrap();
+    assert!(
+        save_link(
+            &paths,
+            &db,
+            stale_link,
+            MemoryLinkSource::Agent,
+            None,
+            &VisibilityScope::desktop(),
+            now + 52
+        )
+        .unwrap_err()
+        .is_ipc(IpcErrorId::MemoryStale)
+    );
+    delete_link(&paths, &db, &gh_link_id, &VisibilityScope::desktop(), now + 53).unwrap();
+    let deleted_rev = db.hub_deletion_revision("memory_link", &gh_link_id).unwrap().unwrap();
+
     // 7. 回退修订：回退到 v1 产生不可变 v3，同时恢复 v1 的正文与链接快照（不含 v2 新增的 legacy 关联）
     let reverted = revert_entry(
         &paths,
@@ -1666,6 +1698,7 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
         now + 60,
     )
     .unwrap();
+    assert!(db.get_memory_link(&gh_link_id).unwrap().unwrap().revision > deleted_rev as u64);
     assert_eq!(reverted.revision, 3);
     assert!(reverted.content.contains("404 时优先检查"));
     let detail_reverted = entry_detail(&db, &VisibilityScope::desktop(), &page_v2.id, now + 65).unwrap();
@@ -1706,7 +1739,12 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
         "page_v2 mentions unauthorized gh/project so must be hidden"
     );
     assert_eq!(
-        sub_graph.nodes.iter().find(|n| n.kind == MemoryNodeKind::Memory).unwrap().id,
+        sub_graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == MemoryNodeKind::Memory)
+            .unwrap()
+            .id,
         legacy.id
     );
     assert!(
@@ -1739,7 +1777,12 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
     assert_eq!(cli_graph.project_count, 1);
     assert_eq!(cli_graph.memory_count, 1);
     assert!(!cli_graph.nodes.iter().any(|n| n.id == gh.id() || n.id == sg.id()));
-    assert!(!cli_graph.edges.iter().any(|e| e.from_id == gh.id() || e.to_id == gh.id()));
+    assert!(
+        !cli_graph
+            .edges
+            .iter()
+            .any(|e| e.from_id == gh.id() || e.to_id == gh.id())
+    );
 
     // 撤权后受限身份什么也看不到
     let revoked_scope = VisibilityScope::restricted(Vec::<String>::new());
@@ -1751,5 +1794,47 @@ fn p14b_two_agents_website_download_wiki_lifecycle_and_restricted_subgraph() {
 
     // 10. 删除知识页后自动清理所有显式链接与反向引用
     delete_entry(&paths, &db, &page_v2.id, Some(3), now + 90).unwrap();
-    assert!(db.list_memory_links_for_node(MemoryNodeKind::Memory, &page_v2.id).unwrap().is_empty());
+    assert!(
+        db.list_memory_links_for_node(MemoryNodeKind::Memory, &page_v2.id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn history_and_hub_project_links_without_mutating_local_snapshots() {
+    let (_dir, paths, db) = setup();
+    let now = 1_798_000_000;
+    let asset = Asset::Vps(testkit::sg_db());
+    db.upsert_asset(&asset).unwrap();
+    let mut input = base_entry_input(MemoryScope::Global, None, "Shared", "General notes");
+    input.links = Some(
+        serde_json::from_value(serde_json::json!([{
+            "toKind":"asset", "toId":asset.id(), "relation":"documents"
+        }]))
+        .unwrap(),
+    );
+    let entry = save_entry(
+        &paths,
+        &db,
+        input,
+        MemorySource::User,
+        None,
+        &VisibilityScope::desktop(),
+        now,
+    )
+    .unwrap();
+    let scope = VisibilityScope::restricted(Vec::<String>::new());
+    let detail = entry_detail(&db, &scope, &entry.id, now).unwrap();
+    assert!(detail.revisions[0].links.as_ref().unwrap().is_empty());
+    let bundle = crate::hub::sync::build_desktop_sync_bundle(&db, &entry.updated_at).unwrap();
+    assert!(bundle.memory_revisions[0].links.as_ref().unwrap().is_empty());
+    assert_eq!(
+        db.list_memory_revisions(&entry.id).unwrap()[0]
+            .links
+            .as_ref()
+            .unwrap()
+            .len(),
+        1
+    );
 }

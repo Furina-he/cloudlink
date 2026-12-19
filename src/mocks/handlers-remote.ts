@@ -334,7 +334,7 @@ function resetRemoteDirectUrl(clientId: string): ResetDirectUrlResult {
     client.hubSyncState = hubSyncPending ? "pending-sync" : "synced"
     emitHubChanged()
   }
-  logActivity({ kind: "remote", messageId: "remote-direct-url-reset", params: { name: client.name, prefix }, ok: true })
+  logActivity({ kind: "remote", messageId: "remote-direct-url-reset", params: { name: client.name, prefix, pending: String(hubSyncPending) }, ok: !hubSyncPending })
   emitRemoteChanged()
   return { client, hubSyncPending }
 }

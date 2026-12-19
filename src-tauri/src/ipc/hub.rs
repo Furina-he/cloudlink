@@ -305,7 +305,7 @@ impl Backend {
         let config = db.get_hub_config()?;
         let offline_servers = db.list_offline_servers()?;
         let offline_clouds = db.list_offline_clouds()?;
-        let conflicts = db.list_hub_conflicts(true)?;
+        let conflicts = db.list_hub_conflicts(false)?;
         let pending_revocations = db.list_pending_revocations(true)?.len() as u32;
         let unresolved_conflicts = conflicts.len() as u32;
         let status = self.hub_runtime_status(&config, pending_revocations, unresolved_conflicts);
@@ -617,27 +617,9 @@ impl Backend {
         let synced_at = crate::time::now_rfc3339();
         let (mem_changed, task_changed) = {
             let db = self.database()?;
-            for rev_id in &outcome.acked_revocation_ids {
-                db.ack_pending_revocation(rev_id, &synced_at)?;
-            }
-            let remaining_pending = db.list_pending_revocations(true)?;
-            let mut clients = db.list_remote_clients()?;
-            for c in &mut clients {
-                let still_pending = remaining_pending
-                    .iter()
-                    .any(|p| p.target_id == c.id || p.revoked_client_ids.contains(&c.id));
-                let next_state = if still_pending {
-                    Some(HubSyncState::PendingSync)
-                } else {
-                    Some(HubSyncState::Synced)
-                };
-                if c.hub_sync_state != next_state {
-                    c.hub_sync_state = next_state;
-                    db.upsert_remote_client(c)?;
-                }
-            }
             let delta_delivery = crate::new_id("hdelta");
             let _ = apply_hub_delta_on_desktop(&db, &outcome.delta, &delta_delivery, &synced_at)?;
+            db.ack_hub_sync(&outcome.acked_revocation_ids, &synced_at)?;
             cloudlink_core::memory::retry_pending_sync(&self.paths, &db, crate::time::now_secs());
             for mut srv in db.list_offline_servers()? {
                 if srv.sync_state == HubSyncState::PendingSync {
@@ -1065,6 +1047,13 @@ impl Backend {
 
         self.emit_hub_changed();
         match resolved.entity_kind {
+            HubSyncEntityKind::MemoryLink => {
+                self.emit(
+                    "memory://changed",
+                    &json!({ "entryId": "*", "revision": resolved.local_revision + 1 }),
+                );
+                self.request_hub_sync();
+            }
             HubSyncEntityKind::Memory => {
                 self.emit(
                     "memory://changed",
@@ -1135,14 +1124,19 @@ impl Backend {
             Err(_) => return,
         };
 
-        let payload = HubRevocationPayload {
-            revocation_id: rev_id.clone(),
-            auth_revision,
-            revoked_client_ids: revoked_client_ids.clone(),
-            revoked_token_hashes,
-            narrowed_clients: narrowed_clients.clone(),
-        };
+        self.push_hub_revocation(
+            &hub_cfg,
+            HubRevocationPayload {
+                revocation_id: rev_id,
+                auth_revision,
+                revoked_client_ids,
+                revoked_token_hashes,
+                narrowed_clients,
+            },
+        );
+    }
 
+    pub(super) fn push_hub_revocation(&self, hub_cfg: &HubConfig, payload: HubRevocationPayload) {
         // 尝试立即经双向签名通道推送给 Hub；失败时保留 PendingSync，绝不伪造已同步
         let acked = if let (Some(hub_url), Some(hub_id)) = (hub_cfg.hub_url.as_deref(), hub_cfg.hub_id.as_deref())
             && let Ok(Some(secret)) = self.read_hub_pairing_secret()
@@ -1165,19 +1159,7 @@ impl Backend {
 
         if acked && let Ok(db) = self.database() {
             let acked_at = crate::time::now_rfc3339();
-            let _ = db.ack_pending_revocation(&rev_id, &acked_at);
-            for cid in &revoked_client_ids {
-                if let Ok(Some(mut c)) = db.get_remote_client(cid) {
-                    c.hub_sync_state = Some(HubSyncState::Synced);
-                    let _ = db.upsert_remote_client(&c);
-                }
-            }
-            for nc in &narrowed_clients {
-                if let Ok(Some(mut c)) = db.get_remote_client(&nc.id) {
-                    c.hub_sync_state = Some(HubSyncState::Synced);
-                    let _ = db.upsert_remote_client(&c);
-                }
-            }
+            let _ = db.ack_hub_sync(&[payload.revocation_id], &acked_at);
         }
         self.emit_hub_changed();
     }

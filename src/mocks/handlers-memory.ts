@@ -225,19 +225,26 @@ function saveMemoryEntry(input: MemoryEntryInput): MemoryEntry {
     createdAt: ts,
   }
 
+  const previousLinks = db.memoryLinks
+  db.memoryLinks = structuredClone(previousLinks)
+  try {
+    if (input.removeLinkIds?.length) {
+      const rm = new Set(input.removeLinkIds)
+      db.memoryLinks = db.memoryLinks.filter((l) => !rm.has(l.id))
+    }
+    if (input.links?.length) {
+      for (const li of input.links) {
+        upsertMockLink({ ...li, fromKind: li.fromKind ?? "memory", fromId: li.fromId ?? id }, "user", ts)
+      }
+    }
+  } catch (error) {
+    db.memoryLinks = previousLinks
+    throw error
+  }
   if (existing) {
     Object.assign(existing, entry)
   } else {
     db.memoryEntries.unshift(entry)
-  }
-  if (input.removeLinkIds?.length) {
-    const rm = new Set(input.removeLinkIds)
-    db.memoryLinks = db.memoryLinks.filter((l) => !rm.has(l.id))
-  }
-  if (input.links?.length) {
-    for (const li of input.links) {
-      upsertMockLink({ ...li, fromKind: li.fromKind ?? "memory", fromId: li.fromId ?? id }, "user", ts)
-    }
   }
   rev.links = db.memoryLinks
     .filter((l) => (l.fromKind === "memory" && l.fromId === id) || (l.toKind === "memory" && l.toId === id))
@@ -466,6 +473,7 @@ function upsertMockLink(input: MemoryLinkInput, source: "user" | "agent", ts: st
           l.toId === toId &&
           l.relation === input.relation
       )
+  if (input.expectedRevision !== undefined && existing?.revision !== input.expectedRevision) fail("memory-stale")
   const next: MemoryLink = {
     id: existing?.id ?? newId("mlk"),
     fromKind,
@@ -749,6 +757,7 @@ function mockBacklinks(kind: MemoryNodeKind, id: string): MemoryBacklink[] {
     if (!peer) continue
     out.push({
       linkId: e.id,
+      revision: db.memoryLinks.find((link) => link.id === e.id)?.revision,
       peerKind: peer.kind,
       peerId: peer.id,
       peerTitle: peer.title,

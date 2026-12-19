@@ -1344,6 +1344,7 @@ async fn p14b_hub_wiki_links_sync_disconnect_reconnect_and_revocation_narrowing(
                 conflicts_with: None,
                 resolve_conflicts: None,
                 links: Some(vec![MemoryLinkInput {
+                    expected_revision: None,
                     id: None,
                     from_kind: None,
                     from_id: None,

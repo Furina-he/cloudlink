@@ -204,6 +204,7 @@ export interface MemoryLink {
 }
 
 export interface MemoryLinkInput {
+  expectedRevision?: number
   id?: string
   fromKind?: MemoryNodeKind
   fromId?: string
@@ -216,6 +217,7 @@ export interface MemoryLinkInput {
 }
 
 export interface MemoryBacklink {
+  revision?: number
   linkId: string
   peerKind: MemoryNodeKind
   peerId: string

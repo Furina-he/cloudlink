@@ -182,6 +182,7 @@ fn parse_link_spec(raw: &str, verification: MemoryLinkVerification) -> Result<Me
         .filter(|s| !s.is_empty())
         .map(String::from);
     Ok(MemoryLinkInput {
+        expected_revision: None,
         id: None,
         from_kind: None,
         from_id: None,
@@ -489,12 +490,14 @@ fn run_memory_read(db: &Db, args: &[String], now_secs: i64) -> Result<Value, App
         topic.as_deref(),
     )?;
 
+    let details = memory::read_entry_relations(db, &scope, &entries, include_revisions, now_secs)?;
     let mut links_map = BTreeMap::new();
-    for entry in &entries {
-        links_map.insert(
-            entry.id.clone(),
-            memory::backlinks_for_node(db, &scope, MemoryNodeKind::Memory, &entry.id, now_secs)?,
-        );
+    let mut revisions = BTreeMap::new();
+    for (id, detail) in details {
+        links_map.insert(id.clone(), detail.links);
+        if include_revisions {
+            revisions.insert(id, detail.revisions);
+        }
     }
 
     let mut out = json!({
@@ -503,10 +506,6 @@ fn run_memory_read(db: &Db, args: &[String], now_secs: i64) -> Result<Value, App
         "links": links_map,
     });
     if include_revisions {
-        let mut revisions = BTreeMap::new();
-        for entry in &entries {
-            revisions.insert(entry.id.clone(), memory::list_visible_revisions(db, &scope, &entry.id)?);
-        }
         out["revisions"] = serde_json::to_value(revisions)?;
     }
     Ok(out)

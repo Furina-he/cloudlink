@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use super::{Db, from_json, to_json};
 use crate::error::Result;
 use crate::hub::protocol::HubDeletion;
-use crate::model::task::Task;
 use crate::model::hub::{
     HubConfig, HubSyncConflict, OfflineCloudAdapterConfig, OfflineServerAccess,
 };
@@ -186,12 +185,13 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) fn save_task_version(&self, conflict_id: &str, task: &Task) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO hub_task_versions VALUES (?1, ?2)", params![conflict_id,to_json(task)?])?;
+    // The v15 JSON store is keyed by namespaced conflict IDs (tasks and Wiki links).
+    pub(crate) fn save_conflict_version<T: Serialize>(&self, conflict_id: &str, version: &T) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO hub_task_versions VALUES (?1, ?2)", params![conflict_id,to_json(version)?])?;
         Ok(())
     }
 
-    pub(crate) fn take_task_version(&self, conflict_id: &str) -> Result<Option<Task>> {
+    pub(crate) fn take_conflict_version<T: serde::de::DeserializeOwned>(&self, conflict_id: &str) -> Result<Option<T>> {
         let json: Option<String> = self.conn.query_row("DELETE FROM hub_task_versions WHERE conflict_id=?1 RETURNING json", [conflict_id], |r| r.get(0)).optional()?;
         json.map(|j| from_json(&j)).transpose()
     }
@@ -384,6 +384,24 @@ impl Db {
         )?;
         let rows = stmt.query_map([i32::from(only_unacked)], |r| r.get::<_, String>(0))?;
         rows.map(|r| from_json(&r?)).collect()
+    }
+
+    pub fn ack_hub_sync(&self, ids: &[String], now: &str) -> Result<()> {
+        let tx = self.memory_transaction()?;
+        for id in ids {
+            self.ack_pending_revocation(id, now)?;
+        }
+        let remaining = self.list_pending_revocations(true)?;
+        for mut client in self.list_remote_clients()? {
+            let pending = remaining.iter().any(|p| p.target_id == client.id || p.revoked_client_ids.contains(&client.id));
+            let state = if pending { crate::model::hub::HubSyncState::PendingSync } else { crate::model::hub::HubSyncState::Synced };
+            if client.hub_sync_state != Some(state) {
+                client.hub_sync_state = Some(state);
+                self.upsert_remote_client(&client)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn ack_pending_revocation(&self, id: &str, acked_at: &str) -> Result<bool> {

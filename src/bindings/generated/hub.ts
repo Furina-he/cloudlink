@@ -66,7 +66,7 @@ export type HubSyncConflict = { id: string, entityKind: HubSyncEntityKind, entit
 /**
  * 并发编辑冲突实体类型
  */
-export type HubSyncEntityKind = "memory" | "task" | "handoff" | "project";
+export type HubSyncEntityKind = "memory" | "memory-link" | "task" | "handoff" | "project";
 
 /**
  * 同步与撤销确认状态

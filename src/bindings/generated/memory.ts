@@ -5,7 +5,7 @@ import type { Detail } from "./misc";
 /**
  * 按当前授权过滤后的单条双向引用记录（保留关系方向与实时名称）
  */
-export type MemoryBacklink = { linkId: string, peerKind: MemoryNodeKind, peerId: string, peerTitle: string, peerSubtitle?: string, direction: string, relation: MemoryLinkRelation, meaning?: string, source: MemoryLinkSource, verification: MemoryLinkVerification, evidence?: string, removable: boolean, };
+export type MemoryBacklink = { revision?: number, linkId: string, peerKind: MemoryNodeKind, peerId: string, peerTitle: string, peerSubtitle?: string, direction: string, relation: MemoryLinkRelation, meaning?: string, source: MemoryLinkSource, verification: MemoryLinkVerification, evidence?: string, removable: boolean, };
 
 /**
  * 一条分层共享记忆
@@ -60,7 +60,7 @@ export type MemoryLink = { id: string, fromKind: MemoryNodeKind, fromId: string,
 /**
  * 新建或更新知识关联的输入
  */
-export type MemoryLinkInput = { id?: string, fromKind?: MemoryNodeKind, fromId?: string, toKind: MemoryNodeKind, toId: string, relation: MemoryLinkRelation, meaning?: string, verification?: MemoryLinkVerification, evidence?: string, };
+export type MemoryLinkInput = { expectedRevision?: number, id?: string, fromKind?: MemoryNodeKind, fromId?: string, toKind: MemoryNodeKind, toId: string, relation: MemoryLinkRelation, meaning?: string, verification?: MemoryLinkVerification, evidence?: string, };
 
 /**
  * Wiki 知识关联语义（P14，PRD §3.6、§8.8.3）

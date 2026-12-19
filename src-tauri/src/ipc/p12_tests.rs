@@ -879,6 +879,21 @@ fn p14d_direct_url_upgrade_isolation_https_copy_quick_change_reset_and_hub_pendi
     assert!(offline_reset.hub_sync_pending);
     assert_eq!(offline_reset.client.hub_sync_state, Some(HubSyncState::PendingSync));
 
+    // A revocation acknowledgement alone cannot confirm publication. An older sync cannot clear it either.
+    {
+        let db = f.backend.database().unwrap();
+        let pending = db.list_pending_revocations(true).unwrap();
+        let revoke = pending.iter().find(|r| r.target_kind == "direct-url-reset").unwrap();
+        let publish = pending.iter().find(|r| r.target_kind == "direct-url-publish").unwrap();
+        let now = crate::time::now_rfc3339();
+        db.ack_pending_revocation(&revoke.id, &now).unwrap();
+        db.ack_hub_sync(&[], &now).unwrap();
+        let state = || db.require_remote_client(&default_direct.id).unwrap().hub_sync_state;
+        assert_eq!(state(), Some(HubSyncState::PendingSync));
+        db.ack_hub_sync(std::slice::from_ref(&publish.id), &now).unwrap();
+        assert_eq!(state(), Some(HubSyncState::Synced));
+    }
+
     // 7. reset_data 必须清理凭据库中的所有专属地址密钥
     let key1 = format!("remote:direct-url:{}", default_direct.id);
     let key2 = format!("remote:direct-url:{}", second.id);

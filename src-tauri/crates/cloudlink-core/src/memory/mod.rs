@@ -7,7 +7,9 @@ pub mod fs;
 pub mod tasks;
 pub mod wiki;
 
-pub use wiki::{backlinks_for_node, build_graph, delete_link, entry_detail, save_link, search_entries};
+pub use wiki::{
+    backlinks_for_node, build_graph, delete_link, entry_detail, read_entry_relations, save_link, search_entries,
+};
 
 #[cfg(test)]
 mod tests;
@@ -179,7 +181,12 @@ impl VisibilityScope {
         };
         if !entry.asset_ids.iter().all(|id| allowed.contains(id))
             || self
-                .check_memory_text(assets, &entry.title, &entry.content, entry.verification_evidence.as_deref())
+                .check_memory_text(
+                    assets,
+                    &entry.title,
+                    &entry.content,
+                    entry.verification_evidence.as_deref(),
+                )
                 .is_err()
         {
             return false;
@@ -1327,7 +1334,9 @@ pub fn revert_entry(paths: &Paths, db: &Db, req: MemoryRevertRequest, now_secs: 
         let endpoint_exists = |kind: MemoryNodeKind, eid: &str| match kind {
             MemoryNodeKind::Project => projects.iter().any(|p| p.id == eid),
             MemoryNodeKind::Asset => assets.iter().any(|a| a.id() == eid),
-            MemoryNodeKind::Memory => entries.iter().any(|e| e.id == eid && e.status != MemoryStatus::Archived),
+            MemoryNodeKind::Memory => entries
+                .iter()
+                .any(|e| e.id == eid && e.status != MemoryStatus::Archived),
         };
         let current_links = db.list_memory_links_for_node(MemoryNodeKind::Memory, &entry.id)?;
         let prev_revs: BTreeMap<String, u64> = current_links.iter().map(|l| (l.id.clone(), l.revision)).collect();
@@ -1351,7 +1360,8 @@ pub fn revert_entry(paths: &Paths, db: &Db, req: MemoryRevertRequest, now_secs: 
                 .get(&saved.id)
                 .copied()
                 .unwrap_or(saved.revision)
-                .max(saved.revision);
+                .max(saved.revision)
+                .max(db.hub_deletion_revision("memory_link", &saved.id)?.unwrap_or_default() as u64);
             restored.revision = base_rev.saturating_add(1);
             restored.updated_at = now_iso.clone();
             db.upsert_memory_link(&restored)?;
@@ -1450,18 +1460,7 @@ pub fn read_entries(
 
 /// 按调用方范围读取某记忆条目的修订历史（绝不披露含未授权资源的历史快照）。
 pub fn list_visible_revisions(db: &Db, scope_guard: &VisibilityScope, entry_id: &str) -> Result<Vec<MemoryRevision>> {
-    let assets = db.list_assets()?;
-    let projects = db.list_projects()?;
-    let entry = db.require_memory_entry(entry_id)?;
-    if !scope_guard.entry_visible(&entry, &assets, &projects) {
-        return Err(AppError::ipc(IpcErrorId::ScopeDenied));
-    }
-    let revisions = db
-        .list_memory_revisions(entry_id)?
-        .into_iter()
-        .filter(|rev| scope_guard.revision_visible(&entry, rev, &assets, &projects))
-        .collect();
-    Ok(revisions)
+    Ok(wiki::entry_detail(db, scope_guard, entry_id, time::now_secs())?.revisions)
 }
 
 /// L1 自动维护（PRD §8.8.3）：

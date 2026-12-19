@@ -189,7 +189,11 @@ export function HubAccessSection() {
           key={conflict.id}
           warn
           label={`${copy.hub.conflictGroupTitle} · ${copy.hub.conflictEntity[conflict.entityKind]} · ${conflict.title}`}
-          hint={copy.hub.conflictHint(conflict.localRevision, conflict.remoteRevision)}
+          hint={
+            conflict.entityKind === "memory-link" ? (
+              <span className="whitespace-pre-wrap break-all">{copy.hub.linkConflictHint(conflict.localSummary, conflict.remoteSummary)}</span>
+            ) : copy.hub.conflictHint(conflict.localRevision, conflict.remoteRevision)
+          }
         >
           <Button
             type="button"

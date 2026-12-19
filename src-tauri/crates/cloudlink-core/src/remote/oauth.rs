@@ -177,7 +177,12 @@ pub fn issue_client_secret(
     };
     let plain = random_token(prefix, bytes)
         .map_err(|e| AppError::internal(format!("token generation failed: {e}")))?;
-    let hash = hash_secret(&plain);
+    let display_prefix = store_client_secret(db, client_id, kind, now_secs, &plain)?;
+    Ok((plain, display_prefix))
+}
+
+fn store_client_secret(db: &Db, client_id: &str, kind: RemoteTokenKind, now_secs: i64, plain: &str) -> Result<String> {
+    let hash = hash_secret(plain);
     let expires_at = match kind {
         RemoteTokenKind::PairingCode => Some(now_secs + PAIRING_CODE_TTL_SECS),
         RemoteTokenKind::OauthAccess => Some(now_secs + ACCESS_TOKEN_TTL_SECS),
@@ -196,11 +201,11 @@ pub fn issue_client_secret(
     };
     db.insert_remote_token(&record)?;
     let display_prefix = if kind == RemoteTokenKind::DirectUrl {
-        direct_secret_prefix(&plain)
+        direct_secret_prefix(plain)
     } else {
-        token_prefix(&plain)
+        token_prefix(plain)
     };
-    Ok((plain, display_prefix))
+    Ok(display_prefix)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -640,6 +645,20 @@ pub fn reset_direct_url_secret(
     client_id: &str,
     now_secs: i64,
 ) -> Result<(RemoteClient, String, Vec<String>)> {
+    let plain = new_direct_url_secret()?;
+    let (client, hashes, _) = commit_direct_url_reset(db, client_id, now_secs, &plain)?;
+    Ok((client, plain, hashes))
+}
+
+pub fn new_direct_url_secret() -> Result<String> {
+    random_token("clm", 32).map_err(|e| AppError::internal(format!("token generation failed: {e}")))
+}
+
+/// Called after staging in the vault. The active hash selects the committed slot after a restart.
+pub fn commit_direct_url_reset(
+    db: &Db, client_id: &str, now_secs: i64, plain: &str,
+) -> Result<(RemoteClient, Vec<String>, Option<crate::db::hub::HubPendingRevocation>)> {
+    let tx = db.memory_transaction()?;
     let mut client = db.require_remote_client(client_id)?;
     if client.revoked {
         return Err(AppError::ipc(IpcErrorId::ScopeDenied));
@@ -649,12 +668,39 @@ pub fn reset_direct_url_secret(
     }
     let old_hashes = db.list_active_token_hashes_for_client(&client.id)?;
     db.revoke_tokens_for_client(&client.id)?;
-    let (new_plain, new_prefix) = issue_client_secret(db, &client.id, RemoteTokenKind::DirectUrl, now_secs)?;
-    client.token_prefix = Some(new_prefix);
+    client.token_prefix = Some(store_client_secret(db, client_id, RemoteTokenKind::DirectUrl, now_secs, plain)?);
     client.revision += 1;
     client.updated_at = crate::time::format_rfc3339(now_secs);
+    let config = db.get_hub_config()?;
+    let pending = if config.hub_id.is_some() && config.hub_url.is_some() && config.pairing_configured {
+        let revoke = crate::db::hub::HubPendingRevocation {
+            id: crate::new_id("hrev"),
+            target_kind: "direct-url-reset".into(),
+            target_id: client.id.clone(),
+            auth_revision: db.bump_hub_auth_revision()?,
+            revoked_client_ids: vec![],
+            revoked_token_hashes: old_hashes.clone(),
+            acked: false,
+            created_at: client.updated_at.clone(),
+            acked_at: None,
+        };
+        db.insert_pending_revocation(&revoke)?;
+        // Only a full bundle containing the new hash can acknowledge this second ID.
+        db.insert_pending_revocation(&crate::db::hub::HubPendingRevocation {
+            id: crate::new_id("hrev"),
+            target_kind: "direct-url-publish".into(),
+            revoked_token_hashes: vec![],
+            ..revoke.clone()
+        })?;
+        client.hub_sync_state = Some(crate::model::hub::HubSyncState::PendingSync);
+        Some(revoke)
+    } else {
+        client.hub_sync_state = None;
+        None
+    };
     db.upsert_remote_client(&client)?;
-    Ok((client, new_plain, old_hashes))
+    tx.commit()?;
+    Ok((client, old_hashes, pending))
 }
 
 /// 创建新的远程客户端（默认空授权：不开放任何服务器、云平台或项目）

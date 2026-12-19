@@ -2201,6 +2201,7 @@ fn p8_wsl_linked_to_unregistered_windows_directory_reports_a_path_error() {
 
 #[derive(Default)]
 struct RevisionCredentialStore {
+    fail_set: AtomicBool,
     memory: MemoryCredentialStore,
     backend: Mutex<Weak<Backend>>,
     fail_delete: AtomicBool,
@@ -2231,6 +2232,9 @@ impl CredentialStore for RevisionCredentialStore {
 
     fn set(&self, key: &str, password: &SecretString) -> Result<()> {
         let backend = self.assert_backend_locks_released();
+        if self.fail_set.load(Ordering::SeqCst) {
+            return Err(AppError::internal("injected credential write failure"));
+        }
         self.memory.set(key, password)?;
         self.sets.lock().unwrap().push(key.into());
         let mutation = self.mutate_on_set.lock().unwrap().take();
@@ -2693,4 +2697,42 @@ fn ready_cli_set_distribute_many_skips_redundant_live_detection_and_batches_targ
         distributed.affected_agent_keys,
         vec!["claude-code".to_string(), "universal".to_string()]
     );
+}
+
+#[test]
+fn direct_url_vault_failure_preserves_original_and_does_not_log_success() {
+    let f = RevisionFixture::new();
+    let client = f
+        .backend
+        .create_remote_direct_url(crate::model::remote::CreateDirectUrlRequest { name: "Test".into() })
+        .unwrap();
+    let active = || {
+        f.backend
+            .database()
+            .unwrap()
+            .list_active_token_hashes_for_client(&client.id)
+            .unwrap()
+    };
+    let before = active();
+    f.store.fail_set.store(true, Ordering::SeqCst);
+    assert!(f.backend.reset_remote_direct_url(&client.id).is_err());
+    assert_eq!(before, active());
+    let after = f.backend.database().unwrap().require_remote_client(&client.id).unwrap();
+    assert_eq!(client, after);
+    let log = f
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 20,
+            kinds: None,
+            asset_id: None,
+        })
+        .unwrap();
+    assert!(
+        !log.iter()
+            .any(|a| a.message_id == ActivityMessageId::RemoteDirectUrlReset)
+    );
+    f.store.fail_set.store(false, Ordering::SeqCst);
+    assert!(!f.backend.reset_remote_direct_url(&client.id).unwrap().hub_sync_pending);
+    assert_ne!(before, active());
 }

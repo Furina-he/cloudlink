@@ -33,6 +33,12 @@ fn direct_url_secret_key(client_id: &str) -> String {
     format!("{DIRECT_URL_SECRET_PREFIX}{client_id}")
 }
 
+fn direct_url_keys(client_id: &str) -> [String; 2] {
+    let primary = direct_url_secret_key(client_id);
+    let alternate = format!("{primary}:alternate");
+    [primary, alternate]
+}
+
 /// 桌面端执行适配器：转发至受管 `cloudlink-guard`（真实环境）或隔离假执行器（测试/隔离模式）
 /// - `query` / `auto` 走普通 `cloudlink-guard` CLI 入口（无需单次确认）；
 /// - `exec` / `danger` 仅在远程 MCP 实时 Elicitation 单次确认消费后调用，经由父进程受校验的
@@ -372,7 +378,7 @@ impl Backend {
         {
             for c in clients {
                 if c.auth_method == RemoteAuthMethod::DirectUrl {
-                    keys.push(direct_url_secret_key(&c.id));
+                    keys.extend(direct_url_keys(&c.id));
                 }
             }
         }
@@ -391,10 +397,17 @@ impl Backend {
             .vault_writes
             .lock()
             .map_err(|_| AppError::internal("vault state unavailable"))?;
-        Ok(self
-            .credentials
-            .get(&direct_url_secret_key(client_id))?
-            .map(|s| s.expose().to_string()))
+        let active = self.database()?.list_active_token_hashes_for_client(client_id)?;
+        for key in direct_url_keys(client_id) {
+            if let Some(secret) = self.credentials.get(&key)?
+                && active
+                    .iter()
+                    .any(|hash| crate::remote::ct_eq(hash, &crate::remote::hash_secret(secret.expose())))
+            {
+                return Ok(Some(secret.expose().to_string()));
+            }
+        }
+        Ok(None)
     }
 
     fn write_direct_url_secret(&self, client_id: &str, secret: Option<&str>) -> Result<()> {
@@ -408,7 +421,11 @@ impl Backend {
                 let s = crate::secret::SecretString::new(v.trim().to_string())?;
                 self.credentials.set(&key, &s)
             }
-            _ => self.credentials.delete(&key),
+            _ => {
+                let [primary, alternate] = direct_url_keys(client_id);
+                let first = self.credentials.delete(&primary);
+                first.and(self.credentials.delete(&alternate))
+            }
         }
     }
 
@@ -911,45 +928,72 @@ impl Backend {
 
     /// 重置专属地址密钥：仅替换该地址密钥、立即作废旧地址与全部旧会话，并向 Hub 推送撤销与新哈希。
     pub fn reset_remote_direct_url(&self, client_id: &str) -> Result<ResetDirectUrlResult> {
-        let (mut client, new_plain, old_hashes) = {
-            let _edit = self.edit()?;
-            let now_secs = crate::time::now_secs();
-            let db = self.database()?;
-            let (client, new_plain, old_hashes) = oauth::reset_direct_url_secret(&db, client_id, now_secs)?;
-            let prefix = client.token_prefix.clone().unwrap_or_default();
-            drop(db);
-            self.remote.overview_cache.clear();
-            self.activity(
-                ActivityKind::Remote,
-                ActivityMessageId::RemoteDirectUrlReset,
-                None,
-                params! {"name" => client.name.clone(), "prefix" => prefix},
-                true,
-            )?;
-            (client, new_plain, old_hashes)
-        };
-        // 凭据库写入绝不持 DB / 编辑锁（CC-SWITCH §3.1）
-        self.write_direct_url_secret(&client.id, Some(&new_plain))?;
-        self.record_and_push_hub_revocation("direct-url-reset", &client.id, vec![], old_hashes, vec![client.clone()]);
-        if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
-            client = refreshed;
-        }
-        let mut hub_sync_pending = client.hub_sync_state == Some(crate::model::hub::HubSyncState::PendingSync);
-        if !hub_sync_pending {
-            let hub_paired = self
-                .database()
-                .ok()
-                .and_then(|db| db.get_hub_config().ok())
-                .is_some_and(|c| c.hub_id.is_some() && c.hub_url.is_some() && c.pairing_configured);
-            if hub_paired {
-                let _ = self.sync_hub_now();
-                if let Ok(refreshed) = self.database().and_then(|db| db.require_remote_client(&client.id)) {
-                    client = refreshed;
+        let (mut client, pending, config) = {
+            let _vault = self
+                .vault_writes
+                .lock()
+                .map_err(|_| AppError::internal("vault state unavailable"))?;
+            let active = {
+                let db = self.database()?;
+                let client = db.require_remote_client(client_id)?;
+                if client.revoked {
+                    return Err(AppError::ipc(IpcErrorId::ScopeDenied));
                 }
-                hub_sync_pending = client.hub_sync_state == Some(crate::model::hub::HubSyncState::PendingSync);
+                if client.auth_method != RemoteAuthMethod::DirectUrl {
+                    return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+                }
+                db.list_active_token_hashes_for_client(client_id)?
+            };
+            // Never overwrite the active slot. SQLite selects the new slot atomically by hash.
+            let [primary, alternate] = direct_url_keys(client_id);
+            let primary_active = self.credentials.get(&primary)?.is_some_and(|secret| {
+                let digest = crate::remote::hash_secret(secret.expose());
+                active.iter().any(|hash| crate::remote::ct_eq(hash, &digest))
+            });
+            let (staged, old) = if primary_active {
+                (alternate, primary)
+            } else {
+                (primary, alternate)
+            };
+            let secret = crate::secret::SecretString::new(oauth::new_direct_url_secret()?)?;
+            self.credentials.set(&staged, &secret)?;
+            let result = (|| -> Result<_> {
+                let _edit = self.edit()?;
+                let db = self.database()?;
+                let config = db.get_hub_config()?;
+                let (client, _, pending) =
+                    oauth::commit_direct_url_reset(&db, client_id, crate::time::now_secs(), secret.expose())?;
+                Ok((client, pending, config))
+            })();
+            let _ = self.credentials.delete(if result.is_ok() { &old } else { &staged });
+            result?
+        };
+        self.remote.overview_cache.clear();
+        if let Some(revoke) = pending {
+            self.push_hub_revocation(
+                &config,
+                crate::hub::protocol::HubRevocationPayload {
+                    revocation_id: revoke.id,
+                    auth_revision: revoke.auth_revision,
+                    revoked_client_ids: vec![],
+                    revoked_token_hashes: revoke.revoked_token_hashes,
+                    narrowed_clients: vec![],
+                },
+            );
+            if self.sync_hub_now().is_err() {
+                self.request_hub_sync();
             }
+            client = self.database()?.require_remote_client(client_id)?;
         }
+        let hub_sync_pending = client.hub_sync_state == Some(crate::model::hub::HubSyncState::PendingSync);
         self.emit_remote_changed();
+        self.activity(
+            ActivityKind::Remote,
+            ActivityMessageId::RemoteDirectUrlReset,
+            None,
+            params! {"name" => client.name.clone(), "prefix" => client.token_prefix.clone().unwrap_or_default(), "pending" => hub_sync_pending.to_string()},
+            !hub_sync_pending,
+        )?;
         Ok(ResetDirectUrlResult {
             client,
             hub_sync_pending,

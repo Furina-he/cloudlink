@@ -18,7 +18,7 @@ use crate::params;
 use crate::paths::Paths;
 use crate::time;
 
-use super::{VisibilityScope, commit_changes, list_visible_revisions, security_check};
+use super::{VisibilityScope, commit_changes, security_check};
 
 const MAX_MEANING_CHARS: usize = 160;
 const MAX_LINK_EVIDENCE_CHARS: usize = 500;
@@ -69,12 +69,50 @@ struct NodeMeta {
     recent: bool,
 }
 
+pub(crate) fn link_visible(
+    scope: &VisibilityScope,
+    assets: &[Asset],
+    link: &MemoryLink,
+    visible: impl Fn(MemoryNodeKind, &str) -> bool,
+) -> bool {
+    visible(link.from_kind, &link.from_id)
+        && visible(link.to_kind, &link.to_id)
+        && scope
+            .check_memory_text(
+                assets,
+                link.meaning.as_deref().unwrap_or_default(),
+                "",
+                link.evidence.as_deref(),
+            )
+            .is_ok()
+}
+
+pub(crate) fn project_revisions(
+    db: &Db,
+    entry: &MemoryEntry,
+    scope: &VisibilityScope,
+    assets: &[Asset],
+    projects: &[Project],
+    link_allowed: impl Fn(&MemoryLink) -> bool,
+) -> Result<Vec<MemoryRevision>> {
+    let mut revisions = db.list_memory_revisions(&entry.id)?;
+    revisions.retain(|rev| scope.revision_visible(entry, rev, assets, projects));
+    for rev in &mut revisions {
+        if let Some(links) = &mut rev.links {
+            links.retain(&link_allowed);
+        }
+    }
+    Ok(revisions)
+}
+
 struct VisibleUniverse<'a> {
     all_assets: &'a [Asset],
     all_projects: &'a [Project],
     entries: BTreeMap<String, &'a MemoryEntry>,
     meta: HashMap<String, NodeMeta>,
     edges: Vec<MemoryGraphEdge>,
+    adjacency: HashMap<String, Vec<usize>>,
+    link_revisions: HashMap<String, u64>,
 }
 
 impl<'a> VisibleUniverse<'a> {
@@ -252,20 +290,9 @@ impl<'a> VisibleUniverse<'a> {
             if from_key == to_key {
                 continue;
             }
-            if !endpoint_visible(link.from_kind, &link.from_id, &projects, &assets, &entries)
-                || !endpoint_visible(link.to_kind, &link.to_id, &projects, &assets, &entries)
-            {
-                continue;
-            }
-            if scope
-                .check_memory_text(
-                    all_assets,
-                    link.meaning.as_deref().unwrap_or_default(),
-                    "",
-                    link.evidence.as_deref(),
-                )
-                .is_err()
-            {
+            if !link_visible(scope, all_assets, link, |kind, id| {
+                endpoint_visible(kind, id, &projects, &assets, &entries)
+            }) {
                 continue;
             }
             if link.from_kind == MemoryNodeKind::Memory && link.to_kind == MemoryNodeKind::Project {
@@ -554,7 +581,14 @@ impl<'a> VisibleUniverse<'a> {
             }
         }
 
+        let mut adjacency = HashMap::<String, Vec<usize>>::new();
+        for (index, edge) in edges.iter().enumerate() {
+            adjacency.entry(edge.from_key.clone()).or_default().push(index);
+            adjacency.entry(edge.to_key.clone()).or_default().push(index);
+        }
         Self {
+            adjacency,
+            link_revisions: all_links.iter().map(|link| (link.id.clone(), link.revision)).collect(),
             all_assets,
             all_projects,
             entries,
@@ -566,7 +600,8 @@ impl<'a> VisibleUniverse<'a> {
     fn backlinks(&self, kind: MemoryNodeKind, id: &str) -> Vec<MemoryBacklink> {
         let key = node_key(kind, id);
         let mut out = Vec::new();
-        for edge in &self.edges {
+        for &index in self.adjacency.get(&key).into_iter().flatten() {
+            let edge = &self.edges[index];
             let (outgoing, peer_key) = if edge.from_key == key {
                 (true, &edge.to_key)
             } else if edge.to_key == key {
@@ -579,15 +614,12 @@ impl<'a> VisibleUniverse<'a> {
             };
             out.push(MemoryBacklink {
                 link_id: edge.id.clone(),
+                revision: self.link_revisions.get(&edge.id).copied(),
                 peer_kind: peer.kind,
                 peer_id: peer.id.clone(),
                 peer_title: peer.title.clone(),
                 peer_subtitle: peer.subtitle.clone(),
-                direction: if outgoing {
-                    "outgoing".into()
-                } else {
-                    "incoming".into()
-                },
+                direction: if outgoing { "outgoing".into() } else { "incoming".into() },
                 relation: edge.relation,
                 meaning: edge.meaning.clone(),
                 source: edge.source,
@@ -735,14 +767,34 @@ pub(crate) fn upsert_link_in_tx(db: &Db, input: &MemoryLinkInput, ctx: &LinkWrit
     if let Some(e) = &evidence {
         security_check(e)?;
     }
-    ctx.scope
-        .check_memory_text(ctx.assets, meaning.as_deref().unwrap_or_default(), "", evidence.as_deref())?;
+    ctx.scope.check_memory_text(
+        ctx.assets,
+        meaning.as_deref().unwrap_or_default(),
+        "",
+        evidence.as_deref(),
+    )?;
 
     let pending_entry_id = ctx
         .default_from
         .and_then(|(k, id)| (k == MemoryNodeKind::Memory).then_some(id));
-    validate_endpoint_in_tx(db, ctx.scope, ctx.assets, ctx.projects, pending_entry_id, from_kind, &from_id)?;
-    validate_endpoint_in_tx(db, ctx.scope, ctx.assets, ctx.projects, pending_entry_id, to_kind, &to_id)?;
+    validate_endpoint_in_tx(
+        db,
+        ctx.scope,
+        ctx.assets,
+        ctx.projects,
+        pending_entry_id,
+        from_kind,
+        &from_id,
+    )?;
+    validate_endpoint_in_tx(
+        db,
+        ctx.scope,
+        ctx.assets,
+        ctx.projects,
+        pending_entry_id,
+        to_kind,
+        &to_id,
+    )?;
 
     let existing = if let Some(id) = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         db.get_memory_link(id)?
@@ -757,6 +809,39 @@ pub(crate) fn upsert_link_in_tx(db: &Db, input: &MemoryLinkInput, ctx: &LinkWrit
                     && l.relation == input.relation
             })
     };
+
+    if let Some(link) = &existing {
+        validate_endpoint_in_tx(
+            db,
+            ctx.scope,
+            ctx.assets,
+            ctx.projects,
+            pending_entry_id,
+            link.from_kind,
+            &link.from_id,
+        )?;
+        validate_endpoint_in_tx(
+            db,
+            ctx.scope,
+            ctx.assets,
+            ctx.projects,
+            pending_entry_id,
+            link.to_kind,
+            &link.to_id,
+        )?;
+        ctx.scope.check_memory_text(
+            ctx.assets,
+            link.meaning.as_deref().unwrap_or_default(),
+            "",
+            link.evidence.as_deref(),
+        )?;
+    }
+    if input
+        .expected_revision
+        .is_some_and(|expected| existing.as_ref().map(|l| l.revision) != Some(expected))
+    {
+        return Err(AppError::ipc(IpcErrorId::MemoryStale));
+    }
 
     let verification = input.verification.unwrap_or_else(|| {
         existing
@@ -822,13 +907,7 @@ pub fn save_link(
 }
 
 /// 移除一条显式知识关联（只删除该链接，绝不修改项目绑定、资源或授权，免重编译 Skill）。
-pub fn delete_link(
-    paths: &Paths,
-    db: &Db,
-    link_id: &str,
-    scope: &VisibilityScope,
-    now_secs: i64,
-) -> Result<()> {
+pub fn delete_link(paths: &Paths, db: &Db, link_id: &str, scope: &VisibilityScope, now_secs: i64) -> Result<()> {
     let tx = db.memory_transaction()?;
     let link = db
         .get_memory_link(link_id)?
@@ -947,32 +1026,57 @@ pub fn backlinks_for_node(
     Ok(universe.backlinks(kind, id))
 }
 
-/// 获取单篇知识页的完整详情（正文、授权内双向关联与授权内不可变修订历史）。
-pub fn entry_detail(
+/// One authorized graph and adjacency index per CLI/MCP batch, including optional history.
+pub fn read_entry_relations(
     db: &Db,
     scope: &VisibilityScope,
-    entry_id: &str,
+    entries: &[MemoryEntry],
+    include_revisions: bool,
     now_secs: i64,
-) -> Result<MemoryEntryDetail> {
+) -> Result<BTreeMap<String, MemoryEntryDetail>> {
+    if entries.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let assets = db.list_assets()?;
     let projects = db.list_projects()?;
-    let entries = db.list_memory_entries()?;
+    let all_entries = db.list_memory_entries()?;
     let links = db.list_memory_links()?;
     let skill_config = db.get_skill_config().unwrap_or_default();
-    let universe = VisibleUniverse::build(scope, &assets, &projects, &entries, &links, &skill_config, now_secs);
-    universe.verify_node_access(db, MemoryNodeKind::Memory, entry_id)?;
-    let entry = (*universe
-        .entries
-        .get(entry_id)
-        .ok_or_else(|| AppError::ipc(IpcErrorId::ScopeDenied))?)
-    .clone();
-    let backlinks = universe.backlinks(MemoryNodeKind::Memory, entry_id);
-    let revisions = list_visible_revisions(db, scope, entry_id)?;
-    Ok(MemoryEntryDetail {
-        entry,
-        links: backlinks,
-        revisions,
-    })
+    let universe = VisibleUniverse::build(scope, &assets, &projects, &all_entries, &links, &skill_config, now_secs);
+    let mut details = BTreeMap::new();
+    for requested in entries {
+        let id = &requested.id;
+        let entry = *universe
+            .entries
+            .get(id)
+            .ok_or_else(|| AppError::ipc(IpcErrorId::ScopeDenied))?;
+        let revisions = if include_revisions {
+            project_revisions(db, entry, scope, &assets, &projects, |link| {
+                link_visible(scope, &assets, link, |kind, id| {
+                    universe.meta.contains_key(&node_key(kind, id))
+                })
+            })?
+        } else {
+            Vec::new()
+        };
+        details.insert(
+            id.clone(),
+            MemoryEntryDetail {
+                entry: entry.clone(),
+                links: universe.backlinks(MemoryNodeKind::Memory, id),
+                revisions,
+            },
+        );
+    }
+    Ok(details)
+}
+
+/// 获取单篇知识页的完整详情（正文、授权内双向关联与授权内不可变修订历史）。
+pub fn entry_detail(db: &Db, scope: &VisibilityScope, entry_id: &str, now_secs: i64) -> Result<MemoryEntryDetail> {
+    let entry = db.require_memory_entry(entry_id)?;
+    read_entry_relations(db, scope, &[entry], true, now_secs)?
+        .remove(entry_id)
+        .ok_or_else(|| AppError::ipc(IpcErrorId::ScopeDenied))
 }
 
 fn make_snippet(content: &str, tokens: &[String]) -> String {
@@ -987,11 +1091,7 @@ fn make_snippet(content: &str, tokens: &[String]) -> String {
         return clean;
     }
     let lower = clean.to_ascii_lowercase();
-    let first_byte = tokens
-        .iter()
-        .filter_map(|t| lower.find(t.as_str()))
-        .min()
-        .unwrap_or(0);
+    let first_byte = tokens.iter().filter_map(|t| lower.find(t.as_str())).min().unwrap_or(0);
     let char_pos = clean[..first_byte.min(clean.len())].chars().count();
     let start_char = char_pos.saturating_sub(40);
     let chars: Vec<char> = clean.chars().collect();

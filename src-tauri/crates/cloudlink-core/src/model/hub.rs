@@ -72,6 +72,7 @@ pub enum HubTlsMode {
 #[ts(export, export_to = "hub.ts")]
 pub enum HubSyncEntityKind {
     Memory,
+    MemoryLink,
     Task,
     Handoff,
     Project,

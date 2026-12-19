@@ -350,6 +350,7 @@ pub fn list_tools_for_client(db: &Db, client: &RemoteClient) -> Vec<Value> {
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
+                            "expectedRevision": {"type":"integer", "minimum":1},
                             "fromKind": {"type": "string", "enum": ["project", "asset", "memory"]},
                             "fromId": {"type": "string"},
                             "toKind": {"type": "string", "enum": ["project", "asset", "memory"]},
@@ -1153,6 +1154,10 @@ pub fn dispatch_tool_call(
             match memory::read_entries(&db_guard, &memory_scope, id, None, None, pid, topic) {
                 Ok(entries) => {
                     let mut filtered_entries: Vec<Value> = Vec::new();
+                    let mut details = match memory::read_entry_relations(&db_guard, &memory_scope, &entries, include_revisions, now_secs) {
+                        Ok(details) => details,
+                        Err(e) => return map_memory_error(&e),
+                    };
                     let mut links_by_entry = serde_json::Map::new();
                     let mut revisions_by_entry = serde_json::Map::new();
                     for mut e in entries {
@@ -1170,18 +1175,10 @@ pub fn dispatch_tool_call(
                             continue;
                         }
                         let summary_only = is_entry_summary_only(&client, &projects, &e);
-                        let backlinks = memory::backlinks_for_node(
-                            &db_guard,
-                            &memory_scope,
-                            MemoryNodeKind::Memory,
-                            &e.id,
-                            now_secs,
-                        )
-                        .unwrap_or_default();
-                        links_by_entry.insert(e.id.clone(), serde_json::to_value(backlinks).unwrap_or(json!([])));
+                        let Some(detail) = details.remove(&e.id) else { continue };
+                        links_by_entry.insert(e.id.clone(), serde_json::to_value(detail.links).unwrap_or(json!([])));
                         if include_revisions {
-                            let mut revs = memory::list_visible_revisions(&db_guard, &memory_scope, &e.id)
-                                .unwrap_or_default();
+                            let mut revs = detail.revisions;
                             if summary_only {
                                 for r in &mut revs {
                                     r.content = sanitize_public_text(&r.content, 240);

@@ -2215,7 +2215,9 @@ export const copy = {
     "remote-tokens-rotated": (p) => `吊销并轮换了全部远程令牌（影响 ${v(p, "clients")} 个客户端、${v(p, "tokens")} 条令牌）`,
     "remote-client-tested": (p) => `试连了远程客户端「${v(p, "name")}」`,
     "remote-direct-url-created": (p) => `创建了 MCP 专属地址「${v(p, "name")}」（${v(p, "prefix")}••••，初始未开放资源）`,
-    "remote-direct-url-reset": (p) => `重置了 MCP 专属地址「${v(p, "name")}」的密钥（新标识 ${v(p, "prefix")}••••），旧地址和旧会话已失效`,
+    "remote-direct-url-reset": (p) => v(p, "pending") === "true"
+      ? `已在本机重置 MCP 专属地址「${v(p, "name")}」，等待 Hub 同步`
+      : `重置了 MCP 专属地址「${v(p, "name")}」的密钥（新标识 ${v(p, "prefix")}••••），旧地址和旧会话已失效`,
     "executor-detected": (p) =>
       p?.total !== undefined
         ? `重新检测了本机执行端（已验证 ${v(p, "available")}/${v(p, "total")} 个）`
@@ -2739,7 +2741,7 @@ export const copy = {
     directUrlResetDescription: "重置仅替换该地址的密钥并保留已开放范围；旧地址和旧会话会立即失效，所有使用该地址的应用都需更新。",
     directUrlResetConfirm: "立即重置",
     directUrlResetToast: (name: string) => `已重置「${name}」的地址密钥，旧地址和旧会话已失效`,
-    directUrlResetPendingToast: (name: string) => `已重置「${name}」的地址密钥，待自托管 Hub 重连后同步生效`,
+    directUrlResetPendingToast: (name: string) => `已重置「${name}」的本机地址密钥，等待自托管 Hub 确认新地址`,
     directUrlAdd: "新建独立地址",
     directUrlAddTitle: "新建独立 MCP 专属地址",
     directUrlAddDescription: "当需要为不同外部 AI 或场景分配独立开放范围与撤销状态时，可另建一条专属地址。新建地址初始开放范围为空。",
@@ -3106,6 +3108,7 @@ export const copy = {
     cloudVerifyFailedToast: (name: string, status: string) => `「${name}」离机 API 核验未通过：${status}`,
     conflictGroupTitle: "并发同步冲突",
     conflictEntity: {
+      "memory-link": "知识关联",
       memory: "共享记忆",
       task: "任务交接",
       handoff: "交接快照",
@@ -3113,6 +3116,7 @@ export const copy = {
     } satisfies Record<HubSyncEntityKind, string>,
     conflictHint: (localRev: number, remoteRev: number) =>
       `本机 v${localRev} 与 Hub v${remoteRev} 并发修改，双方内容均已保留`,
+    linkConflictHint: (local: string, remote: string) => ["本机 · " + local, "Hub · " + remote].join("\n"),
     conflictKeepLocal: "保留本机",
     conflictKeepRemote: "采用 Hub",
     conflictKeepBoth: "保留两版",

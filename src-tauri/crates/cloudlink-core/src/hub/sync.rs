@@ -86,41 +86,18 @@ pub fn build_desktop_sync_bundle(db: &Db, now_iso: &str) -> Result<HubSyncBundle
         })
         .collect();
     let visible_memory_ids: BTreeSet<String> = memory_entries.iter().map(|m| m.id.clone()).collect();
+    let link_allowed = |link: &MemoryLink| {
+        crate::memory::wiki::link_visible(&hub_scope, &all_assets, link, |kind, id| {
+            link_endpoint_allowed(kind, id, &allowed_projects, &allowed_assets, &visible_memory_ids)
+        })
+    };
     let mut memory_revisions = Vec::new();
     for entry in &memory_entries {
-        if let Ok(revs) = db.list_memory_revisions(&entry.id) {
-            for rev in revs {
-                if hub_scope.allows_all_assets(&rev.asset_ids)
-                    && hub_scope
-                        .check_memory_text(
-                            &all_assets,
-                            &rev.title,
-                            &rev.content,
-                            rev.verification_evidence.as_deref(),
-                        )
-                        .is_ok()
-                {
-                    memory_revisions.push(rev);
-                }
-            }
-        }
+        memory_revisions.extend(crate::memory::wiki::project_revisions(
+            db, entry, &hub_scope, &all_assets, &all_projects, link_allowed,
+        )?);
     }
-    let memory_links: Vec<MemoryLink> = db
-        .list_memory_links()?
-        .into_iter()
-        .filter(|l| {
-            link_endpoint_allowed(l.from_kind, &l.from_id, &allowed_projects, &allowed_assets, &visible_memory_ids)
-                && link_endpoint_allowed(l.to_kind, &l.to_id, &allowed_projects, &allowed_assets, &visible_memory_ids)
-                && hub_scope
-                    .check_memory_text(
-                        &all_assets,
-                        l.meaning.as_deref().unwrap_or_default(),
-                        "",
-                        l.evidence.as_deref(),
-                    )
-                    .is_ok()
-        })
-        .collect();
+    let memory_links: Vec<MemoryLink> = db.list_memory_links()?.into_iter().filter(link_allowed).collect();
 
     let all_tasks = db.list_tasks()?;
     let tasks: Vec<Task> = all_tasks
@@ -405,10 +382,14 @@ pub fn apply_sync_bundle_on_hub(
         }
     }
     for rev in &bundle.memory_revisions {
-        if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
+        if auth_applied && !db.hub_deleted("memory", &rev.entry_id)? {
+            db.upsert_hub_revision_projection(rev)?;
+        }
     }
     for link in &bundle.memory_links {
-        merge_memory_link(db, link, false)?;
+        if auth_applied && let Some(conflict) = merge_memory_link(db, link, now_iso, false)? {
+            conflicts.push(conflict);
+        }
     }
     if auth_applied {
         // 移除已撤权端点残留的离机知识关联，防止撤权后反向引用残留
@@ -524,7 +505,9 @@ pub fn apply_hub_delta_on_desktop(
         if !db.hub_deleted("memory", &rev.entry_id)? { db.insert_memory_revision_ignore(rev)?; }
     }
     for link in &delta.memory_links {
-        merge_memory_link(db, link, true)?;
+        if let Some(conflict) = merge_memory_link(db, link, now_iso, true)? {
+            conflicts.push(conflict);
+        }
     }
     let mut updated_tasks = BTreeSet::new();
     for task in &delta.tasks {
@@ -564,30 +547,58 @@ pub fn apply_hub_delta_on_desktop(
     Ok(conflicts)
 }
 
-fn merge_memory_link(db: &Db, incoming: &MemoryLink, desktop: bool) -> Result<()> {
+fn link_summary(link: &MemoryLink) -> String {
+    format!("{} → {} · {} · {:?} · {} · {}", link.from_id, link.to_id, link.relation.as_str(),
+        link.verification, link.meaning.as_deref().unwrap_or_default(), link.evidence.as_deref().unwrap_or_default())
+}
+
+fn merge_memory_link(db: &Db, incoming: &MemoryLink, now_iso: &str, desktop: bool) -> Result<Option<HubSyncConflict>> {
     if let Some(deleted_rev) = db.hub_deletion_revision("memory_link", &incoming.id)? {
         if deleted_rev >= incoming.revision as i64 {
-            return Ok(());
+            return Ok(None);
         }
         db.clear_hub_deletion("memory_link", &incoming.id)?;
     }
     if (incoming.from_kind == MemoryNodeKind::Memory && db.hub_deleted("memory", &incoming.from_id)?)
         || (incoming.to_kind == MemoryNodeKind::Memory && db.hub_deleted("memory", &incoming.to_id)?)
     {
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(local) = db.get_memory_link(&incoming.id)?
-        && (local == *incoming
-            || local.revision > incoming.revision
-            || (local.revision == incoming.revision && local.updated_at >= incoming.updated_at))
-    {
-        return Ok(());
+    if let Some(local) = db.get_memory_link(&incoming.id)? {
+        if local == *incoming || local.revision > incoming.revision {
+            return Ok(None);
+        }
+        if local.revision == incoming.revision {
+            let conflict = HubSyncConflict {
+                id: format!("hcf_link_{}_{}", local.id, local.revision),
+                entity_kind: HubSyncEntityKind::MemoryLink,
+                entity_id: local.id.clone(),
+                title: local.meaning.clone().unwrap_or_else(|| local.relation.as_str().to_string()),
+                local_revision: local.revision,
+                remote_revision: incoming.revision,
+                local_summary: link_summary(&local),
+                remote_summary: link_summary(incoming),
+                local_updated_at: local.updated_at.clone(),
+                remote_updated_at: incoming.updated_at.clone(),
+                detected_at: now_iso.to_string(),
+                resolved: false,
+            };
+            // Keep the Hub version in the delta. Only the desktop owns the resolution.
+            if desktop {
+                if let Some(saved) = db.get_hub_conflict(&conflict.id)? {
+                    return Ok(Some(saved));
+                }
+                db.save_conflict_version(&conflict.id, incoming)?;
+                db.upsert_hub_conflict(&conflict)?;
+            }
+            return Ok(Some(conflict));
+        }
     }
     db.upsert_memory_link(incoming)?;
     if desktop {
         db.set_memory_sync_pending(true)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// 合并单条记忆：同 ID 同修订且内容一致跳过；一方严格领先且内容演进则快进；
@@ -713,7 +724,7 @@ fn merge_task(db: &Db, incoming: &Task, now_iso: &str) -> Result<Option<HubSyncC
         detected_at: now_iso.to_string(),
         resolved: false,
     };
-    db.save_task_version(&conflict.id, incoming)?;
+    db.save_conflict_version(&conflict.id, incoming)?;
     db.upsert_hub_conflict(&conflict)?;
     Ok(Some(conflict))
 }
@@ -739,9 +750,30 @@ pub fn resolve_hub_conflict(
         .get_hub_conflict(conflict_id)?
         .ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
     if conflict.resolved { return Ok(conflict); }
-    if conflict.entity_kind == HubSyncEntityKind::Task {
+    if conflict.entity_kind == HubSyncEntityKind::MemoryLink {
+        let mut local = db.get_memory_link(&conflict.entity_id)?.ok_or_else(|| AppError::ipc(IpcErrorId::MemoryStale))?;
+        if local.revision != conflict.local_revision {
+            return Err(AppError::ipc(IpcErrorId::MemoryStale));
+        }
+        let mut remote = db.take_conflict_version::<MemoryLink>(conflict_id)?
+            .ok_or_else(|| AppError::ipc(IpcErrorId::MemoryStale))?;
+        match resolution {
+            HubConflictResolution::KeepLocal => {}
+            HubConflictResolution::KeepRemote => local = remote,
+            HubConflictResolution::KeepBoth => {
+                remote.id = crate::new_id("mlk");
+                remote.revision = 1;
+                remote.updated_at = now_iso.into();
+                db.upsert_memory_link(&remote)?;
+            }
+        }
+        local.revision = conflict.local_revision.max(conflict.remote_revision) + 1;
+        local.updated_at = now_iso.into();
+        db.upsert_memory_link(&local)?;
+        db.set_memory_sync_pending(true)?;
+    } else if conflict.entity_kind == HubSyncEntityKind::Task {
         let mut local = db.require_task(&conflict.entity_id)?;
-        let mut remote = db.take_task_version(conflict_id)?.ok_or_else(|| AppError::ipc(IpcErrorId::TaskStale))?;
+        let mut remote = db.take_conflict_version::<Task>(conflict_id)?.ok_or_else(|| AppError::ipc(IpcErrorId::TaskStale))?;
         if local.revision != conflict.local_revision || crate::memory::tasks::has_active_delegation(&local) {
             return Err(AppError::ipc(IpcErrorId::TaskStale));
         }
@@ -1083,6 +1115,32 @@ mod tests {
     use super::*;
 
     const NOW: &str = "2026-12-18T10:00:00Z";
+
+    #[test]
+    fn equal_revision_link_edits_wait_for_resolution_and_converge() {
+        let db = Db::open_in_memory().unwrap();
+        let hub = Db::open_in_memory().unwrap();
+        let local: MemoryLink = serde_json::from_value(serde_json::json!({
+            "id":"mlk_1", "fromKind":"memory", "fromId":"m1", "toKind":"asset", "toId":"a1",
+            "relation":"documents", "source":"agent", "verification":"verified", "revision":2,
+            "createdAt": NOW, "updatedAt": NOW, "evidence":"local"
+        })).unwrap();
+        let mut remote = local.clone();
+        remote.evidence = Some("remote".into());
+        db.upsert_memory_link(&local).unwrap();
+        hub.upsert_memory_link(&remote).unwrap();
+        merge_memory_link(&hub, &local, NOW, false).unwrap();
+        let conflict = merge_memory_link(&db, &remote, NOW, true).unwrap().unwrap();
+        merge_memory_link(&db, &remote, NOW, true).unwrap();
+        assert_eq!(db.list_hub_conflicts(true).unwrap().len(), 1);
+        assert_eq!(db.get_memory_link(&local.id).unwrap().unwrap(), local);
+        resolve_hub_conflict(&db, &conflict.id, HubConflictResolution::KeepBoth, NOW).unwrap();
+        for link in db.list_memory_links().unwrap() {
+            merge_memory_link(&hub, &link, NOW, false).unwrap();
+        }
+        assert_eq!(db.list_memory_links().unwrap().len(), 2);
+        assert_eq!(hub.list_memory_links().unwrap(), db.list_memory_links().unwrap());
+    }
 
     fn task() -> Task {
         serde_json::from_value(serde_json::json!({

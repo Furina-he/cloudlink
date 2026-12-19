@@ -500,6 +500,9 @@ pub struct MemoryLink {
 pub struct MemoryLinkInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -526,6 +529,9 @@ pub struct MemoryLinkInput {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "memory.ts")]
 pub struct MemoryBacklink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<u64>,
     pub link_id: String,
     pub peer_kind: MemoryNodeKind,
     pub peer_id: String,

@@ -303,6 +303,16 @@ impl Db {
         Ok(())
     }
 
+    /// Only the Hub cache follows changes in the desktop's authorized link projection.
+    pub(crate) fn upsert_hub_revision_projection(&self, rev: &MemoryRevision) -> Result<()> {
+        self.insert_memory_revision_ignore(rev)?;
+        self.conn.execute(
+            "UPDATE memory_revisions SET json = json_set(json, '$.links', json_extract(?2, '$.links')) WHERE id = ?1",
+            params![rev.id, to_json(rev)?],
+        )?;
+        Ok(())
+    }
+
     /// Hub 同步路径幂等写入不可变记忆修订
     pub fn insert_memory_revision_ignore(&self, rev: &MemoryRevision) -> Result<()> {
         self.conn.execute(

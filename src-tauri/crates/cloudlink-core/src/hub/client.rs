@@ -575,9 +575,8 @@ async fn run_single_ws_connection(
                                     let guard = db.lock().map_err(|_| "db-lock".to_string())?;
                                     let found = apply_hub_delta_on_desktop(&guard, &delta, &format!("delta_{delivery_id}"), &now_iso)
                                         .map_err(|_| "sync-apply-failed".to_string())?;
-                                    for rev_id in &acked_revocation_ids {
-                                        guard.ack_pending_revocation(rev_id, &now_iso).map_err(|_| "sync-ack-failed".to_string())?;
-                                    }
+                                    guard.ack_hub_sync(&acked_revocation_ids, &now_iso)
+                                        .map_err(|_| "sync-ack-failed".to_string())?;
                                     crate::memory::retry_pending_sync(&mcp_ctx.paths, &guard, crate::time::now_secs());
                                     found
                                 };
