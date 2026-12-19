@@ -263,7 +263,7 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
                     {
                         let db = acquire_db()?;
                         let rotated = snapshot_only
-                            && expected_db_id
+                            && latest_source_db_id
                                 .as_ref()
                                 .zip(report.source_db_id.as_ref())
                                 .is_some_and(|(a, b)| a != b);
