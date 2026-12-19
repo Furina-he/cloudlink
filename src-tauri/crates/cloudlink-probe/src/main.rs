@@ -472,7 +472,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                 &all_events,
                 &anom.gaps,
             )?;
-            let _ = storage.run_maintenance(sample.collected_at_ms);
+            let _ = storage.run_maintenance(sample.collected_at_ms, PROBE_DEFAULT_INTERVAL_SECS);
             if json {
                 println!(
                     "{}",
@@ -516,7 +516,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                 &init_events,
                 &init_anom.gaps,
             )?;
-            let _ = storage.run_maintenance(initial.collected_at_ms);
+            let _ = storage.run_maintenance(initial.collected_at_ms, interval_secs);
 
             let flush_batch = (flush_secs / interval_secs).max(1) as usize;
             let flush_window = Duration::from_secs(flush_secs.max(1));
@@ -584,7 +584,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                                     } else {
                                         last_flush = Instant::now();
                                         if last_maint.elapsed() >= maint_window {
-                                            if let Err(err) = storage.run_maintenance(ts_ms) {
+                                            if let Err(err) = storage.run_maintenance(ts_ms, interval_secs) {
                                                 eprintln!("maintenance failed: {err}");
                                             }
                                             last_maint = Instant::now();
@@ -682,7 +682,7 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
         } => {
             let mut storage = ProbeStorage::open_rw(&db)?;
             storage.set_policy(retention_days, budget_mib)?;
-            let _ = storage.run_maintenance(now_epoch_ms())?;
+            let _ = storage.run_maintenance(now_epoch_ms(), PROBE_DEFAULT_INTERVAL_SECS)?;
             let coverage = storage.coverage_info()?;
             if json {
                 println!(

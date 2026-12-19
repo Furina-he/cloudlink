@@ -245,7 +245,7 @@ fn nocturnal_incident_reboot_gap_and_ndjson_reconstruction() {
         .expect("final flush");
 
     let morning_ms = t0 + 240 * 15_000 + 300_000;
-    let stats = storage.run_maintenance(morning_ms).expect("run_maintenance");
+    let stats = storage.run_maintenance(morning_ms, 15).expect("run_maintenance");
     assert!(stats.host_1m_upserted > 40);
     assert!(stats.host_5m_upserted >= 10);
 
@@ -451,7 +451,7 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
         .expect("seed 35d");
 
     // 1. Default 30-day retention boundary trims days 0..4, keeps days 5..35
-    storage.run_maintenance(now_ms).expect("maint 30d");
+    storage.run_maintenance(now_ms, 15).expect("maint 30d");
     let cov30 = storage.coverage_info().expect("cov30");
     assert_eq!(cov30.retention_days, 30);
     assert!(cov30.host_5m_start_ms.unwrap() >= now_ms - 30 * DAY_MS - 300_000);
@@ -459,7 +459,7 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
 
     // 2. Shorten retention 30d -> 7d trims older 5m rollups immediately
     storage.set_policy(7, None).expect("set_policy 7d");
-    storage.run_maintenance(now_ms).expect("maint 7d");
+    storage.run_maintenance(now_ms, 15).expect("maint 7d");
     let cov7 = storage.coverage_info().expect("cov7");
     assert_eq!(cov7.retention_days, 7);
     assert!(cov7.host_5m_start_ms.unwrap() >= now_ms - 7 * DAY_MS - 300_000);
@@ -477,7 +477,7 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
         )
         .expect("insert 60d old");
     // Materialize into 5m before time pruning removes raw > 24h
-    storage.run_maintenance(now_ms).expect("maint 90d");
+    storage.run_maintenance(now_ms, 15).expect("maint 90d");
     let r5 = storage
         .load_host_rollups_range(MetricLayer::Rollup5m, old_60d_ts - 600_000, old_60d_ts + 600_000)
         .expect("load 60d rollup");
@@ -509,7 +509,9 @@ fn controlled_clock_retention_boundaries_policy_change_budget_eviction_and_crash
     storage
         .set_budget_bytes_raw((current_bytes / 2).max(65_536))
         .expect("tight budget");
-    let evict_stats = storage.run_maintenance(now_ms).expect("tight budget maint");
+    let evict_stats = storage
+        .run_maintenance(now_ms, 15)
+        .expect("tight budget maint");
     assert!(evict_stats.trimmed_by_budget, "expected budget trimming");
     assert!(evict_stats.budget_evicted_rows > 0);
     let cov_trimmed = storage.coverage_info().expect("cov trimmed");
@@ -617,7 +619,9 @@ fn controlled_clock_90_day_capacity_budget_under_128_mib() {
             .expect("commit day");
 
         if day == 6 || day == 29 || day == 89 || day % 15 == 14 {
-            let stats = storage.run_maintenance(day_start + DAY_MS).expect("run_maintenance");
+            let stats = storage
+                .run_maintenance(day_start + DAY_MS, 15)
+                .expect("run_maintenance");
             assert!(
                 stats.final_disk_bytes <= PROBE_DEFAULT_BUDGET_BYTES,
                 "day {} exceeded 128 MiB budget: {} bytes",
@@ -637,7 +641,9 @@ fn controlled_clock_90_day_capacity_budget_under_128_mib() {
     storage
         .commit_telemetry(&final_24h, &[], &[], &[], &[])
         .expect("commit final 24h raw");
-    let final_stats = storage.run_maintenance(end_ms).expect("final maintenance");
+    let final_stats = storage
+        .run_maintenance(end_ms, 15)
+        .expect("final maintenance");
     let total_disk = disk_usage_bytes(&db_path);
     assert!(
         total_disk <= PROBE_DEFAULT_BUDGET_BYTES,
@@ -670,7 +676,7 @@ fn p15b_24h_wall_clock_soak_harness() {
             .commit_telemetry(&[sample], &[], &[], &[], &[])
             .expect("soak commit");
         if tick % 20 == 0 {
-            let stats = storage.run_maintenance(now_ms).expect("soak maint");
+            let stats = storage.run_maintenance(now_ms, 15).expect("soak maint");
             assert!(stats.final_disk_bytes <= PROBE_DEFAULT_BUDGET_BYTES);
         }
         tick += 1;
