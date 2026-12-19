@@ -1,22 +1,25 @@
-//! CloudLink low-privilege Linux telemetry probe (P15a).
-//! Strictly scoped to local collection, SQLite WAL storage, and restricted read-only SSH queries.
+//! CloudLink low-privilege Linux telemetry probe (P15a / P15b).
+//! Strictly scoped to local collection, SQLite WAL v2 tiered storage, and restricted read-only SSH sync.
 //! No web UI, no public listener, no generic remote execution.
 
-mod collector;
-mod storage;
-
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cloudlink_core::monitor_contract::{
     PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS,
     PROBE_DEFAULT_RETENTION_DAYS, PROBE_PROTOCOL_VERSION, ProbeHealthReport, ProbeVersionInfo,
-    clamp_budget_mib, clamp_retention_days,
+    SyncRequest, clamp_budget_mib, clamp_retention_days,
 };
-
-use crate::collector::{CollectorState, collect_capabilities, collect_host_sample, current_arch};
-use crate::storage::{PROBE_DB_SCHEMA_VERSION, ProbeStorage, disk_usage_bytes};
+use cloudlink_probe::anomaly::HostAnomalyTracker;
+use cloudlink_probe::cgroup::{CgroupTracker, scan_cgroup_v2_containers};
+use cloudlink_probe::collector::{
+    CollectorState, collect_capabilities, collect_host_sample, current_arch, read_host_oom_kills,
+};
+use cloudlink_probe::storage::{PROBE_DB_SCHEMA_VERSION, ProbeStorage, disk_usage_bytes};
+use cloudlink_probe::systemd::{SystemdWatchBatch, start_systemd_watchers};
+use tokio::sync::mpsc;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -48,6 +51,17 @@ enum Command {
         since_ms: Option<i64>,
         limit: usize,
         stream: bool,
+    },
+    Sync {
+        db: PathBuf,
+        request_stdin: bool,
+        request_json: Option<String>,
+    },
+    SetPolicy {
+        db: PathBuf,
+        retention_days: u32,
+        budget_mib: Option<u32>,
+        json: bool,
     },
 }
 
@@ -218,8 +232,85 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 stream,
             })
         }
+        "sync" => {
+            let mut db = None;
+            let mut request_stdin = false;
+            let mut request_json = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--db" => {
+                        i += 1;
+                        db = args.get(i).map(PathBuf::from);
+                    }
+                    "--request-stdin" => request_stdin = true,
+                    "--request-json" => {
+                        i += 1;
+                        request_json = args.get(i).cloned();
+                    }
+                    other => return Err(format!("unknown flag for sync: {other}")),
+                }
+                i += 1;
+            }
+            let db = db.ok_or_else(|| "sync requires --db <path>".to_string())?;
+            Ok(Command::Sync {
+                db,
+                request_stdin,
+                request_json,
+            })
+        }
+        "set-policy" => {
+            let mut db = None;
+            let mut retention_days = None;
+            let mut budget_mib = None;
+            let mut json = true;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--db" => {
+                        i += 1;
+                        db = args.get(i).map(PathBuf::from);
+                    }
+                    "--retention-days" => {
+                        i += 1;
+                        retention_days = Some(clamp_retention_days(
+                            args.get(i)
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .ok_or_else(|| "invalid --retention-days".to_string())?,
+                        ));
+                    }
+                    "--budget-mib" => {
+                        i += 1;
+                        budget_mib = Some(clamp_budget_mib(
+                            args.get(i)
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .ok_or_else(|| "invalid --budget-mib".to_string())?,
+                        ));
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for set-policy: {other}")),
+                }
+                i += 1;
+            }
+            let db = db.ok_or_else(|| "set-policy requires --db <path>".to_string())?;
+            let retention_days =
+                retention_days.ok_or_else(|| "set-policy requires --retention-days <7..90>".to_string())?;
+            Ok(Command::SetPolicy {
+                db,
+                retention_days,
+                budget_mib,
+                json,
+            })
+        }
         other => Err(format!("unsupported command: {other}")),
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn version_info() -> ProbeVersionInfo {
@@ -238,6 +329,10 @@ async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<Pro
     let sample_count = storage.sample_count()?;
     let latest_sample = storage.latest_sample()?;
     let db_bytes = storage.db_bytes();
+    let coverage = storage.coverage_info().ok();
+    let source_db_id = storage.db_id().ok();
+    let host_identity = storage.host_identity().ok();
+    let rollup_revision = storage.rollup_revision().ok();
     let capabilities = collect_capabilities().await;
     let now_secs = cloudlink_core::time::now_secs();
     let fresh = match (&latest_sample, max_age_secs) {
@@ -248,7 +343,8 @@ async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<Pro
         (Some(_), None) => true,
         (None, _) => false,
     };
-    let ok = db_schema_version == PROBE_DB_SCHEMA_VERSION
+    let ok = db_schema_version >= 1
+        && db_schema_version <= PROBE_DB_SCHEMA_VERSION
         && sample_count > 0
         && fresh
         && capabilities.listening_sockets == 0;
@@ -264,6 +360,10 @@ async fn build_health_report(db: &Path, max_age_secs: Option<u64>) -> Result<Pro
         latest_sample,
         capabilities,
         checked_at: cloudlink_core::time::now_rfc3339(),
+        source_db_id,
+        host_identity,
+        rollup_revision,
+        coverage,
     })
 }
 
@@ -289,6 +389,44 @@ async fn wait_shutdown_signal() {
     }
 }
 
+#[derive(Default)]
+struct PendingBuffers {
+    host: Vec<cloudlink_core::monitor_contract::HostSample>,
+    containers: Vec<cloudlink_core::monitor_contract::ContainerSample>,
+    services: Vec<cloudlink_core::monitor_contract::ServiceStateRecord>,
+    events: Vec<cloudlink_core::monitor_contract::MonitorEvent>,
+    gaps: Vec<cloudlink_core::monitor_contract::CollectionGap>,
+}
+
+impl PendingBuffers {
+    fn is_empty(&self) -> bool {
+        self.host.is_empty()
+            && self.containers.is_empty()
+            && self.services.is_empty()
+            && self.events.is_empty()
+            && self.gaps.is_empty()
+    }
+
+    fn flush(&mut self, storage: &mut ProbeStorage) -> Result<usize, String> {
+        if self.is_empty() {
+            return Ok(0);
+        }
+        let n = storage.commit_telemetry(
+            &self.host,
+            &self.containers,
+            &self.services,
+            &self.events,
+            &self.gaps,
+        )?;
+        self.host.clear();
+        self.containers.clear();
+        self.services.clear();
+        self.events.clear();
+        self.gaps.clear();
+        Ok(n)
+    }
+}
+
 async fn run_command(cmd: Command) -> Result<bool, String> {
     match cmd {
         Command::Version { json } => {
@@ -299,18 +437,42 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                     serde_json::to_string(&info).map_err(|e| format!("serialize version failed: {e}"))?
                 );
             } else {
-                println!("{} {} ({}/{})", info.name, info.version, info.platform, info.arch.as_str());
+                println!(
+                    "{} {} ({}/{})",
+                    info.name,
+                    info.version,
+                    info.platform,
+                    info.arch.as_str()
+                );
             }
             Ok(true)
         }
         Command::CollectOnce { db, json } => {
             let mut storage = ProbeStorage::open_rw(&db)?;
+            let (last_ms, last_boot) = storage.last_collected_state()?;
             let mut state = CollectorState::default();
+            let mut anomaly = HostAnomalyTracker::new(PROBE_DEFAULT_INTERVAL_SECS, last_ms, last_boot);
+            let mut cgroups = CgroupTracker::default();
+
             // First tick establishes CPU/I/O baseline; brief 200ms pause yields a real CPU percentage.
             let _ = collect_host_sample(&mut state, storage.db_bytes())?;
+            let _ = cgroups.observe(&scan_cgroup_v2_containers(), now_epoch_ms());
             tokio::time::sleep(Duration::from_millis(200)).await;
+
             let sample = collect_host_sample(&mut state, storage.db_bytes())?;
-            storage.insert_samples(std::slice::from_ref(&sample))?;
+            let anom = anomaly.observe(&sample, read_host_oom_kills());
+            let (ctr_samples, mut ctr_events) =
+                cgroups.observe(&scan_cgroup_v2_containers(), sample.collected_at_ms);
+            let mut all_events = anom.events;
+            all_events.append(&mut ctr_events);
+            storage.commit_telemetry(
+                std::slice::from_ref(&sample),
+                &ctr_samples,
+                &[],
+                &all_events,
+                &anom.gaps,
+            )?;
+            let _ = storage.run_maintenance(sample.collected_at_ms);
             if json {
                 println!(
                     "{}",
@@ -323,19 +485,46 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
             db,
             interval_secs,
             flush_secs,
-            retention_days: _,
-            budget_mib: _,
+            retention_days,
+            budget_mib,
         } => {
             let mut storage = ProbeStorage::open_rw(&db)?;
+            storage.apply_cli_policy_defaults(retention_days, budget_mib)?;
+            let (last_ms, last_boot) = storage.last_collected_state()?;
+
             let mut state = CollectorState::default();
+            let mut anomaly = HostAnomalyTracker::new(interval_secs, last_ms, last_boot);
+            let mut cgroups = CgroupTracker::default();
+
+            let (sd_tx, mut sd_rx) = mpsc::channel::<SystemdWatchBatch>(128);
+            let watcher_handles = start_systemd_watchers(sd_tx, 60);
+
             // Establish baseline and persist one verified initial sample immediately on startup.
             let _ = collect_host_sample(&mut state, storage.db_bytes())?;
+            let _ = cgroups.observe(&scan_cgroup_v2_containers(), now_epoch_ms());
             tokio::time::sleep(Duration::from_millis(250)).await;
             let initial = collect_host_sample(&mut state, disk_usage_bytes(&db))?;
-            storage.insert_samples(&[initial])?;
+            let init_anom = anomaly.observe(&initial, read_host_oom_kills());
+            let (init_ctrs, mut init_ctr_ev) =
+                cgroups.observe(&scan_cgroup_v2_containers(), initial.collected_at_ms);
+            let mut init_events = init_anom.events;
+            init_events.append(&mut init_ctr_ev);
+            storage.commit_telemetry(
+                std::slice::from_ref(&initial),
+                &init_ctrs,
+                &[],
+                &init_events,
+                &init_anom.gaps,
+            )?;
+            let _ = storage.run_maintenance(initial.collected_at_ms);
 
             let flush_batch = (flush_secs / interval_secs).max(1) as usize;
-            let mut pending = Vec::with_capacity(flush_batch);
+            let flush_window = Duration::from_secs(flush_secs.max(1));
+            let maint_window = Duration::from_secs(60);
+            let mut pending = PendingBuffers::default();
+            let mut last_flush = Instant::now();
+            let mut last_maint = Instant::now();
+
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // consume immediate tick
 
@@ -345,20 +534,61 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
             loop {
                 tokio::select! {
                     _ = &mut shutdown => {
-                        if !pending.is_empty() {
-                            let _ = storage.insert_samples(&pending);
+                        for handle in &watcher_handles {
+                            handle.abort();
                         }
+                        while let Ok(batch) = sd_rx.try_recv() {
+                            pending.services.extend(batch.states);
+                            pending.events.extend(batch.events);
+                            pending.gaps.extend(batch.gaps);
+                        }
+                        let _ = pending.flush(&mut storage);
                         break;
+                    }
+                    maybe_sd = sd_rx.recv() => {
+                        if let Some(batch) = maybe_sd {
+                            let urgent = batch.immediate_flush;
+                            pending.services.extend(batch.states);
+                            pending.events.extend(batch.events);
+                            pending.gaps.extend(batch.gaps);
+                            if urgent || last_flush.elapsed() >= flush_window {
+                                if let Err(err) = pending.flush(&mut storage) {
+                                    eprintln!("flush systemd telemetry failed: {err}");
+                                } else {
+                                    last_flush = Instant::now();
+                                }
+                            }
+                        }
                     }
                     _ = ticker.tick() => {
                         match collect_host_sample(&mut state, disk_usage_bytes(&db)) {
                             Ok(sample) => {
-                                pending.push(sample);
-                                if pending.len() >= flush_batch {
-                                    if let Err(err) = storage.insert_samples(&pending) {
-                                        eprintln!("flush samples failed: {err}");
+                                let ts_ms = sample.collected_at_ms;
+                                let anom = anomaly.observe(&sample, read_host_oom_kills());
+                                let (ctr_samples, ctr_events) =
+                                    cgroups.observe(&scan_cgroup_v2_containers(), ts_ms);
+                                let urgent = anom.immediate_flush || !ctr_events.is_empty();
+
+                                pending.host.push(sample);
+                                pending.containers.extend(ctr_samples);
+                                pending.events.extend(anom.events);
+                                pending.events.extend(ctr_events);
+                                pending.gaps.extend(anom.gaps);
+
+                                let should_flush = urgent
+                                    || pending.host.len() >= flush_batch
+                                    || last_flush.elapsed() >= flush_window;
+                                if should_flush {
+                                    if let Err(err) = pending.flush(&mut storage) {
+                                        eprintln!("flush telemetry failed: {err}");
                                     } else {
-                                        pending.clear();
+                                        last_flush = Instant::now();
+                                        if last_maint.elapsed() >= maint_window {
+                                            if let Err(err) = storage.run_maintenance(ts_ms) {
+                                                eprintln!("maintenance failed: {err}");
+                                            }
+                                            last_maint = Instant::now();
+                                        }
                                     }
                                 }
                             }
@@ -412,6 +642,52 @@ async fn run_command(cmd: Command) -> Result<bool, String> {
                 println!(
                     "{}",
                     serde_json::to_string(&samples).map_err(|e| format!("serialize samples failed: {e}"))?
+                );
+            }
+            Ok(true)
+        }
+        Command::Sync {
+            db,
+            request_stdin,
+            request_json,
+        } => {
+            let raw_req = if request_stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("read sync request from stdin failed: {e}"))?;
+                buf
+            } else if let Some(j) = request_json {
+                j
+            } else {
+                String::new()
+            };
+            let req: SyncRequest = if raw_req.trim().is_empty() {
+                SyncRequest::default()
+            } else {
+                serde_json::from_str(raw_req.trim()).map_err(|e| format!("parse sync request failed: {e}"))?
+            };
+            let storage = ProbeStorage::open_ro(&db)?;
+            let capabilities = collect_capabilities().await;
+            let stdout = io::stdout();
+            let mut lock = stdout.lock();
+            storage.write_sync_ndjson(&req, capabilities, &mut lock)?;
+            Ok(true)
+        }
+        Command::SetPolicy {
+            db,
+            retention_days,
+            budget_mib,
+            json,
+        } => {
+            let mut storage = ProbeStorage::open_rw(&db)?;
+            storage.set_policy(retention_days, budget_mib)?;
+            let _ = storage.run_maintenance(now_epoch_ms())?;
+            let coverage = storage.coverage_info()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&coverage).map_err(|e| format!("serialize coverage failed: {e}"))?
                 );
             }
             Ok(true)
@@ -473,7 +749,45 @@ mod tests {
             }
         );
 
+        let sync = parse_args(&[
+            "sync".into(),
+            "--db".into(),
+            "/var/lib/cloudlink-probe/probe.db".into(),
+            "--request-stdin".into(),
+        ])
+        .expect("sync");
+        assert_eq!(
+            sync,
+            Command::Sync {
+                db: PathBuf::from("/var/lib/cloudlink-probe/probe.db"),
+                request_stdin: true,
+                request_json: None,
+            }
+        );
+
+        let policy = parse_args(&[
+            "set-policy".into(),
+            "--db".into(),
+            "/var/lib/cloudlink-probe/probe.db".into(),
+            "--retention-days".into(),
+            "3".into(),
+            "--budget-mib".into(),
+            "1024".into(),
+        ])
+        .expect("set-policy");
+        assert_eq!(
+            policy,
+            Command::SetPolicy {
+                db: PathBuf::from("/var/lib/cloudlink-probe/probe.db"),
+                retention_days: 7,
+                budget_mib: Some(512),
+                json: true,
+            }
+        );
+
         assert!(parse_args(&["exec".into(), "id".into()]).is_err());
         assert!(parse_args(&["run".into()]).is_err());
+        assert!(parse_args(&["sync".into()]).is_err());
+        assert!(parse_args(&["set-policy".into(), "--db".into(), "/tmp/p.db".into()]).is_err());
     }
 }

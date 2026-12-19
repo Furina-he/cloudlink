@@ -13,15 +13,18 @@ use crate::error::{AppError, Result};
 use crate::model::asset::ServerAsset;
 use crate::model::misc::{ActivityKind, ActivityMessageId, IpcErrorId};
 use crate::model::monitor::{
-    HostSample, InstallMonitorRequest, MonitorActionResult, MonitorChangedEvent, PROBE_DEFAULT_BUDGET_MIB,
-    PROBE_DEFAULT_RETENTION_DAYS, ProbeErrorCode, ProbeLifecycleState, ServerMonitorStatus, UninstallMonitorRequest,
+    HostSample, InstallMonitorRequest, MonitorActionResult, MonitorChangedEvent, MonitorHistoryQuery,
+    MonitorHistoryResponse, PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_RETENTION_DAYS, ProbeErrorCode, ProbeErrorInfo,
+    ProbeLifecycleState, ServerMonitorStatus, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest,
+    UpdateMonitorPolicyRequest,
 };
 use crate::monitor::TRUSTED_RELEASE_PUBKEY_B64;
 use crate::monitor::cache::{HttpReleaseArtifactSource, ProbeArtifactCache, ProbeArtifactSource};
 use crate::monitor::lifecycle::{
     ProbeSshTransport, RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe, read_on_demand_ssh_snapshot,
-    stop_remote_probe, uninstall_remote_probe, verify_remote_probe,
+    stop_remote_probe, uninstall_remote_probe, update_remote_monitor_policy, verify_remote_probe,
 };
+use crate::monitor::sync::sync_remote_monitor_with_db_provider;
 use crate::params;
 
 pub(super) struct MonitorService {
@@ -343,8 +346,11 @@ impl Backend {
         let result = uninstall_remote_probe(transport.as_ref(), &target, &current, req.purge_history);
 
         self.database()?.put_server_monitor(&result.status)?;
-        self.emit_monitor_changed(&result.status);
         let ok = result.status.state == ProbeLifecycleState::Disabled;
+        if req.purge_history && ok {
+            let _ = self.database()?.clear_monitor_cache(&server.id);
+        }
+        self.emit_monitor_changed(&result.status);
         let msg = if req.purge_history {
             ActivityMessageId::MonitorHistoryPurged
         } else {
@@ -383,5 +389,123 @@ impl Backend {
         self.database()?.put_server_monitor(&status)?;
         self.emit_monitor_changed(&status);
         Ok(sample)
+    }
+
+    /// Queries cached history strictly from local isolated desktop SQLite (instant first paint, zero SSH).
+    pub fn query_server_monitor_history(&self, query: MonitorHistoryQuery) -> Result<MonitorHistoryResponse> {
+        let server = self.require_server(&query.asset_id)?;
+        let db = self.database()?;
+        db.query_monitor_history(&MonitorHistoryQuery {
+            asset_id: server.id,
+            ..query
+        })
+    }
+
+    /// Streams NDJSON (`meta` -> `snapshot` -> chunked streams -> `done`) over a single SSH session,
+    /// emitting `monitor://changed` immediately on snapshot arrival before backfill completes.
+    pub fn sync_server_monitor(&self, req: SyncMonitorRequest) -> Result<SyncMonitorResult> {
+        let server = self.require_verified_server(&req.asset_id)?;
+        let _guard = self.monitor.acquire(&server.id)?;
+        let target = self.remote_target_for_server(&server)?;
+        let current = self
+            .database()?
+            .get_server_monitor(&server.id)?
+            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        let transport = self.monitor_transport()?;
+
+        match sync_remote_monitor_with_db_provider(
+            transport.as_ref(),
+            &target,
+            || self.database().map_err(|_| ProbeErrorCode::DatabaseError),
+            &current,
+            &req,
+            |snap_status| {
+                self.emit_monitor_changed(snap_status);
+            },
+        ) {
+            Ok(result) => {
+                self.emit_monitor_changed(&result.status);
+                self.activity(
+                    ActivityKind::Monitor,
+                    ActivityMessageId::MonitorSynced,
+                    Some(&server.id),
+                    params! {
+                        "name" => server.name.clone(),
+                        "records" => result.records_applied.to_string(),
+                    },
+                    true,
+                )?;
+                Ok(result)
+            }
+            Err(code) => {
+                let mut failed = self.database()?.get_server_monitor(&server.id)?.unwrap_or(current);
+                if code == ProbeErrorCode::ServerIdentityMismatch {
+                    failed.state = ProbeLifecycleState::Unverified;
+                }
+                failed.last_error = Some(ProbeErrorInfo {
+                    code,
+                    detail: None,
+                    at: crate::time::now_rfc3339(),
+                    rolled_back: false,
+                });
+                failed.updated_at = crate::time::now_rfc3339();
+                self.database()?.put_server_monitor(&failed)?;
+                self.emit_monitor_changed(&failed);
+                self.activity(
+                    ActivityKind::Monitor,
+                    ActivityMessageId::MonitorSynced,
+                    Some(&server.id),
+                    params! {
+                        "name" => server.name.clone(),
+                        "records" => "0".to_string(),
+                    },
+                    false,
+                )?;
+                Err(AppError::ipc_with(
+                    IpcErrorId::MonitorFailed,
+                    params! {"code" => format!("{code:?}")},
+                ))
+            }
+        }
+    }
+
+    /// Updates remote probe retention/budget policy (7-90d, 32-512 MiB) and aligns local cache immediately.
+    pub fn update_server_monitor_policy(&self, req: UpdateMonitorPolicyRequest) -> Result<MonitorActionResult> {
+        let server = self.require_verified_server(&req.asset_id)?;
+        let _guard = self.monitor.acquire(&server.id)?;
+        let target = self.remote_target_for_server(&server)?;
+        let current = self
+            .database()?
+            .get_server_monitor(&server.id)?
+            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        let transport = self.monitor_transport()?;
+        let result = update_remote_monitor_policy(
+            transport.as_ref(),
+            &target,
+            &current,
+            req.retention_days,
+            req.budget_mib,
+        );
+
+        let ok = result.status.last_error.is_none();
+        {
+            let db = self.database()?;
+            db.put_server_monitor(&result.status)?;
+            if ok && let Some(ref cov) = result.status.coverage {
+                let _ = db.trim_monitor_cache_to_coverage(&server.id, cov);
+            }
+        }
+        self.emit_monitor_changed(&result.status);
+        self.activity(
+            ActivityKind::Monitor,
+            ActivityMessageId::MonitorPolicyUpdated,
+            Some(&server.id),
+            params! {
+                "name" => server.name.clone(),
+                "days" => result.status.retention_days.to_string(),
+            },
+            ok,
+        )?;
+        Ok(result)
     }
 }

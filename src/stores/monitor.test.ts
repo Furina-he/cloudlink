@@ -1,12 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { HostSample, MonitorActionResult, ServerMonitorStatus } from "@/bindings"
+import type {
+  HostSample,
+  MonitorActionResult,
+  MonitorHistoryResponse,
+  ServerMonitorStatus,
+  SyncMonitorResult,
+} from "@/bindings"
 
 const ipcMock = vi.hoisted(() => ({
   listServerMonitors: vi.fn<() => Promise<ServerMonitorStatus[]>>(),
   getServerMonitor: vi.fn<(assetId: string) => Promise<ServerMonitorStatus>>(),
   installServerMonitor: vi.fn<() => Promise<MonitorActionResult>>(),
   verifyServerMonitor: vi.fn<() => Promise<MonitorActionResult>>(),
+  syncServerMonitor: vi.fn<() => Promise<SyncMonitorResult>>(),
+  queryServerMonitorHistory: vi.fn<() => Promise<MonitorHistoryResponse>>(),
+  updateServerMonitorPolicy: vi.fn<() => Promise<MonitorActionResult>>(),
   stopServerMonitor: vi.fn<() => Promise<MonitorActionResult>>(),
   uninstallServerMonitor: vi.fn<() => Promise<MonitorActionResult>>(),
   purgeServerMonitorHistory: vi.fn<() => Promise<MonitorActionResult>>(),
@@ -35,10 +44,16 @@ function makeStatus(overrides: Partial<ServerMonitorStatus> = {}): ServerMonitor
   }
 }
 
-describe("useMonitorStore (P15a)", () => {
+describe("useMonitorStore (P15a / P15b)", () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    useMonitorStore.setState({ byAssetId: {}, busyByAssetId: {}, status: "idle", error: null })
+    useMonitorStore.setState({
+      byAssetId: {},
+      historyByAssetId: {},
+      busyByAssetId: {},
+      status: "idle",
+      error: null,
+    })
   })
 
   it("loads default-off monitors and updates on install/stop/uninstall/purge", async () => {
@@ -111,5 +126,66 @@ describe("useMonitorStore (P15a)", () => {
     expect(st?.enabled).toBe(false)
     expect(st?.state).toBe("disabled")
     expect(st?.lastSample?.source).toBe("ssh-snapshot")
+  })
+
+  it("syncs history, updates retention policy, and clears cached history on purge", async () => {
+    const syncedStatus = makeStatus({
+      enabled: true,
+      state: "running",
+      serviceScope: "system",
+      persistence: "guaranteed",
+      installedVersion: "0.9.0",
+      lastSyncedAt: "2026-12-19T06:05:00Z",
+      retentionDays: 30,
+    })
+    ipcMock.syncServerMonitor.mockResolvedValue({
+      assetId: "ast_hk_edge",
+      status: syncedStatus,
+      realigned: false,
+      snapshotUpdated: true,
+      chunksApplied: 2,
+      recordsApplied: 18,
+      hasMore: false,
+      snapshotMs: 25,
+      totalMs: 70,
+    })
+    const syncRes = await useMonitorStore.getState().sync({
+      assetId: "ast_hk_edge",
+      mode: "incremental",
+    })
+    expect(syncRes.recordsApplied).toBe(18)
+    expect(useMonitorStore.getState().byAssetId.ast_hk_edge?.lastSyncedAt).toBe("2026-12-19T06:05:00Z")
+
+    const hist: MonitorHistoryResponse = {
+      assetId: "ast_hk_edge",
+      fromMs: 1_766_000_000_000,
+      toMs: 1_766_124_000_000,
+      hostSeries: [],
+      containers: [],
+      services: [],
+      events: [],
+      gaps: [],
+      overallCoverageRatio: 1,
+    }
+    ipcMock.queryServerMonitorHistory.mockResolvedValue(hist)
+    await useMonitorStore.getState().loadHistory({
+      assetId: "ast_hk_edge",
+      fromMs: hist.fromMs,
+      toMs: hist.toMs,
+      includeContainers: false,
+      includeServices: true,
+      includeEvents: true,
+    })
+    expect(useMonitorStore.getState().historyByAssetId.ast_hk_edge?.overallCoverageRatio).toBe(1)
+
+    const updatedPolicy = makeStatus({ ...syncedStatus, retentionDays: 60 })
+    ipcMock.updateServerMonitorPolicy.mockResolvedValue({ status: updatedPolicy, steps: [] })
+    await useMonitorStore.getState().updatePolicy({ assetId: "ast_hk_edge", retentionDays: 60 })
+    expect(useMonitorStore.getState().byAssetId.ast_hk_edge?.retentionDays).toBe(60)
+
+    const purged = makeStatus({ state: "disabled", enabled: false, historyPreserved: false })
+    ipcMock.purgeServerMonitorHistory.mockResolvedValue({ status: purged, steps: [] })
+    await useMonitorStore.getState().purgeHistory("ast_hk_edge")
+    expect(useMonitorStore.getState().historyByAssetId.ast_hk_edge).toBeUndefined()
   })
 })

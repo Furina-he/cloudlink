@@ -6,18 +6,20 @@
 //! - Post-install/upgrade health gate + automatic rollback preserving previous binary & SQLite history
 //! - Explicit stop, uninstall keeping history, and explicit history purge
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::cache::{ProbeArtifactCache, ProbeArtifactSource};
 use super::ssh_snapshot::{SSH_SNAPSHOT_SCRIPT, parse_ssh_snapshot};
 use crate::model::monitor::{MonitorActionResult, MonitorStepRecord, ServerMonitorStatus};
 use crate::monitor_contract::{
-    HostSample, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS, ProbeArch, ProbeErrorCode,
-    ProbeErrorInfo, ProbeHealthReport, ProbeLifecycleState, ProbePersistenceStatus, ProbeServicePreference,
-    ProbeServiceScope, clamp_budget_mib, clamp_retention_days, is_valid_probe_version, is_valid_sha256_hex,
+    HostSample, MonitorCoverageInfo, PROBE_DEFAULT_FLUSH_SECS, PROBE_DEFAULT_INTERVAL_SECS, ProbeArch,
+    ProbeErrorCode, ProbeErrorInfo, ProbeHealthReport, ProbeLifecycleState, ProbePersistenceStatus,
+    ProbeServicePreference, ProbeServiceScope, clamp_budget_mib, clamp_retention_days,
+    is_valid_probe_version, is_valid_sha256_hex,
 };
 
 #[derive(Debug, Clone)]
@@ -45,19 +47,33 @@ pub trait ProbeSshTransport: Send + Sync {
         stdin: &[u8],
         timeout: Duration,
     ) -> Result<RemoteExecOutput, ProbeErrorCode>;
-}
 
-/// Real system OpenSSH transport (`--` separates target alias, `StrictHostKeyChecking=yes`, no shell escaping of binary stdin).
-pub struct SystemSshTransport;
-
-impl ProbeSshTransport for SystemSshTransport {
-    fn run_remote(
+    /// Executes `remote_cmd` in a single SSH session and invokes `on_line` immediately as each
+    /// non-empty stdout line arrives, enabling snapshot-first paint before full backfill completes.
+    fn run_remote_streaming(
         &self,
         target: &RemoteSshTarget,
         remote_cmd: &str,
         stdin: &[u8],
         timeout: Duration,
-    ) -> Result<RemoteExecOutput, ProbeErrorCode> {
+        on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
+    ) -> Result<i32, ProbeErrorCode> {
+        let out = self.run_remote(target, remote_cmd, stdin, timeout)?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if !line.trim().is_empty() {
+                on_line(line)?;
+            }
+        }
+        Ok(out.exit_code)
+    }
+}
+
+/// Real system OpenSSH transport (`--` separates target alias, `StrictHostKeyChecking=yes`, no shell escaping of binary stdin).
+pub struct SystemSshTransport;
+
+impl SystemSshTransport {
+    fn build_ssh_command(target: &RemoteSshTarget, remote_cmd: &str) -> Result<Command, ProbeErrorCode> {
         let alias = target.alias.trim();
         if alias.is_empty() || alias.starts_with('-') {
             return Err(ProbeErrorCode::SshUnavailable);
@@ -114,7 +130,19 @@ impl ProbeSshTransport for SystemSshTransport {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
+        Ok(cmd)
+    }
+}
 
+impl ProbeSshTransport for SystemSshTransport {
+    fn run_remote(
+        &self,
+        target: &RemoteSshTarget,
+        remote_cmd: &str,
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> Result<RemoteExecOutput, ProbeErrorCode> {
+        let mut cmd = Self::build_ssh_command(target, remote_cmd)?;
         let mut child = cmd.spawn().map_err(|_| ProbeErrorCode::SshUnavailable)?;
         let stdin_payload = stdin.to_vec();
         let writer = child.stdin.take().map(|mut pipe| {
@@ -162,6 +190,126 @@ impl ProbeSshTransport for SystemSshTransport {
             stdout: output.stdout,
             stderr: output.stderr,
         })
+    }
+
+    fn run_remote_streaming(
+        &self,
+        target: &RemoteSshTarget,
+        remote_cmd: &str,
+        stdin: &[u8],
+        timeout: Duration,
+        on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
+    ) -> Result<i32, ProbeErrorCode> {
+        let mut cmd = Self::build_ssh_command(target, remote_cmd)?;
+        let mut child = cmd.spawn().map_err(|_| ProbeErrorCode::SshUnavailable)?;
+
+        let stdin_payload = stdin.to_vec();
+        let writer = child.stdin.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&stdin_payload);
+                let _ = pipe.flush();
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let stdout = child.stdout.take().ok_or(ProbeErrorCode::SshUnavailable)?;
+        let (tx, rx) = mpsc::channel::<Result<String, ()>>();
+        let reader = std::thread::spawn(move || {
+            let mut br = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match br.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                        if tx.send(Ok(trimmed)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err(()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut callback_err: Option<ProbeErrorCode> = None;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = writer {
+                    let _ = h.join();
+                }
+                let _ = reader.join();
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
+                return Err(ProbeErrorCode::SshUnavailable);
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(line)) => {
+                    if !line.trim().is_empty()
+                        && let Err(code) = on_line(&line)
+                    {
+                        callback_err = Some(code);
+                        let _ = child.kill();
+                        break;
+                    }
+                }
+                Ok(Err(())) => {
+                    callback_err = Some(ProbeErrorCode::TransferTruncated);
+                    let _ = child.kill();
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = writer {
+                        let _ = h.join();
+                    }
+                    let _ = reader.join();
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(ProbeErrorCode::SshUnavailable);
+                }
+            }
+        }
+
+        let status = child.wait().map_err(|_| ProbeErrorCode::SshUnavailable)?;
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        let _ = reader.join();
+        let stderr_bytes = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if let Some(code) = callback_err {
+            return Err(code);
+        }
+
+        let stderr_lower = String::from_utf8_lossy(&stderr_bytes).to_ascii_lowercase();
+        if status.code() == Some(255) {
+            if stderr_lower.contains("remote host identification has changed")
+                || stderr_lower.contains("host key verification failed")
+            {
+                return Err(ProbeErrorCode::ServerIdentityMismatch);
+            }
+            return Err(ProbeErrorCode::SshUnavailable);
+        }
+        Ok(status.code().unwrap_or(-1))
     }
 }
 
@@ -841,6 +989,61 @@ exec "$BIN" snapshot --db "$DB" --json
     }
 }
 
+/// Builds the single-SSH streaming sync command (`stdin` carries raw `SyncRequest` JSON directly).
+pub fn build_sync_remote_cmd(scope: ProbeServiceScope) -> Result<&'static str, ProbeErrorCode> {
+    match scope {
+        ProbeServiceScope::System => Ok(
+            r#"BIN=/opt/cloudlink-probe/bin/cloudlink-probe; DB=/var/lib/cloudlink-probe/probe.db; [ -x "$BIN" ] || { echo "CLOUDLINK_ERR=READBACK_FAILED" >&2; exit 48; }; if [ "$(id -u)" = "0" ]; then exec su -s /bin/sh cloudlink-probe -c "'$BIN' sync --db '$DB' --request-stdin"; elif command -v sudo >/dev/null 2>&1 && sudo -n -u cloudlink-probe true >/dev/null 2>&1; then exec sudo -n -u cloudlink-probe "$BIN" sync --db "$DB" --request-stdin; else exec "$BIN" sync --db "$DB" --request-stdin; fi"#,
+        ),
+        ProbeServiceScope::User => Ok(
+            r#"BIN="${HOME}/.local/share/cloudlink-probe/bin/cloudlink-probe"; DB="${HOME}/.local/share/cloudlink-probe/data/probe.db"; [ -x "$BIN" ] || { echo "CLOUDLINK_ERR=READBACK_FAILED" >&2; exit 48; }; exec "$BIN" sync --db "$DB" --request-stdin"#,
+        ),
+        ProbeServiceScope::None => Err(ProbeErrorCode::ReadbackFailed),
+    }
+}
+
+pub fn build_set_policy_script(
+    scope: ProbeServiceScope,
+    retention_days: u32,
+    budget_mib: Option<u32>,
+) -> Result<String, ProbeErrorCode> {
+    let retention = clamp_retention_days(retention_days);
+    let budget_arg = budget_mib
+        .map(|b| format!(" --budget-mib {}", clamp_budget_mib(b)))
+        .unwrap_or_default();
+    match scope {
+        ProbeServiceScope::System => Ok(format!(
+            r#"set -eu
+BIN=/opt/cloudlink-probe/bin/cloudlink-probe
+DB=/var/lib/cloudlink-probe/probe.db
+if [ ! -x "$BIN" ]; then
+  echo "CLOUDLINK_ERR=READBACK_FAILED" >&2
+  exit 48
+fi
+if [ "$(id -u)" = "0" ]; then
+  exec su -s /bin/sh cloudlink-probe -c "'$BIN' set-policy --db '$DB' --retention-days {retention}{budget_arg} --json"
+elif command -v sudo >/dev/null 2>&1 && sudo -n -u cloudlink-probe true >/dev/null 2>&1; then
+  exec sudo -n -u cloudlink-probe "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --json
+else
+  exec "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --json
+fi
+"#
+        )),
+        ProbeServiceScope::User => Ok(format!(
+            r#"set -eu
+BIN="${{HOME}}/.local/share/cloudlink-probe/bin/cloudlink-probe"
+DB="${{HOME}}/.local/share/cloudlink-probe/data/probe.db"
+if [ ! -x "$BIN" ]; then
+  echo "CLOUDLINK_ERR=READBACK_FAILED" >&2
+  exit 48
+fi
+exec "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --json
+"#
+        )),
+        ProbeServiceScope::None => Err(ProbeErrorCode::ReadbackFailed),
+    }
+}
+
 pub fn build_stop_script(scope: ProbeServiceScope) -> Result<&'static str, ProbeErrorCode> {
     match scope {
         ProbeServiceScope::System => Ok(r#"set -eu
@@ -1356,6 +1559,8 @@ pub fn install_or_upgrade_probe(
     status.last_sample = report.latest_sample;
     status.capabilities = Some(report.capabilities);
     status.storage_bytes = Some(report.db_bytes);
+    status.source_db_id = report.source_db_id;
+    status.coverage = report.coverage;
     status.history_preserved = false;
     status.host_fingerprint = Some(env.host_identity);
     status.last_error = None;
@@ -1471,6 +1676,12 @@ pub fn verify_remote_probe(
         status.last_sample = rep.latest_sample.clone();
         status.capabilities = Some(rep.capabilities);
         status.storage_bytes = Some(rep.db_bytes);
+        if rep.source_db_id.is_some() {
+            status.source_db_id = rep.source_db_id;
+        }
+        if rep.coverage.is_some() {
+            status.coverage = rep.coverage;
+        }
         if active && rep.latest_sample.is_some() {
             status.enabled = true;
             status.state = ProbeLifecycleState::Running;
@@ -1621,6 +1832,86 @@ pub fn read_on_demand_ssh_snapshot(
     parse_ssh_snapshot(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Updates remote probe retention/budget policy via `cloudlink-probe set-policy` and immediately
+/// runs remote maintenance so retention changes take effect and report truthful coverage.
+pub fn update_remote_monitor_policy(
+    transport: &dyn ProbeSshTransport,
+    target: &RemoteSshTarget,
+    current: &ServerMonitorStatus,
+    retention_days: u32,
+    budget_mib: Option<u32>,
+) -> MonitorActionResult {
+    let mut status = current.clone();
+    let mut steps = Vec::new();
+    let t0 = Instant::now();
+    let script = match build_set_policy_script(current.service_scope, retention_days, budget_mib) {
+        Ok(s) => s,
+        Err(code) => {
+            push_step(&mut steps, "update-policy", false, Some(code), t0);
+            status.last_error = Some(error_info(code, None, false));
+            status.updated_at = crate::time::now_rfc3339();
+            return MonitorActionResult { status, steps };
+        }
+    };
+    match transport.run_remote(target, "sh -s", script.as_bytes(), Duration::from_secs(30)) {
+        Ok(out) if out.exit_code == 0 => {
+            match serde_json::from_slice::<MonitorCoverageInfo>(&out.stdout) {
+                Ok(coverage) => {
+                    if let Some(pinned) = current.host_fingerprint.as_deref()
+                        && !coverage.host_identity.is_empty()
+                        && pinned != coverage.host_identity
+                    {
+                        push_step(
+                            &mut steps,
+                            "verify-host-identity",
+                            false,
+                            Some(ProbeErrorCode::ServerIdentityMismatch),
+                            t0,
+                        );
+                        status.state = ProbeLifecycleState::Unverified;
+                        status.last_error =
+                            Some(error_info(ProbeErrorCode::ServerIdentityMismatch, None, false));
+                        status.updated_at = crate::time::now_rfc3339();
+                        return MonitorActionResult { status, steps };
+                    }
+                    push_step(&mut steps, "update-policy", true, None, t0);
+                    let now = crate::time::now_rfc3339();
+                    status.retention_days = coverage.retention_days;
+                    status.budget_bytes = coverage.budget_bytes;
+                    status.storage_bytes = Some(coverage.storage_bytes);
+                    status.source_db_id = Some(coverage.source_db_id.clone());
+                    status.coverage = Some(coverage);
+                    status.last_error = None;
+                    status.updated_at = now;
+                }
+                Err(_) => {
+                    push_step(
+                        &mut steps,
+                        "update-policy",
+                        false,
+                        Some(ProbeErrorCode::ReadbackFailed),
+                        t0,
+                    );
+                    status.last_error = Some(error_info(ProbeErrorCode::ReadbackFailed, None, false));
+                    status.updated_at = crate::time::now_rfc3339();
+                }
+            }
+        }
+        Ok(out) => {
+            let code = classify_remote_error(&out, ProbeErrorCode::ReadbackFailed);
+            push_step(&mut steps, "update-policy", false, Some(code), t0);
+            status.last_error = Some(error_info(code, None, false));
+            status.updated_at = crate::time::now_rfc3339();
+        }
+        Err(code) => {
+            push_step(&mut steps, "update-policy", false, Some(code), t0);
+            status.last_error = Some(error_info(code, None, false));
+            status.updated_at = crate::time::now_rfc3339();
+        }
+    }
+    MonitorActionResult { status, steps }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1696,6 +1987,10 @@ mod tests {
                     has_docker_socket_access: false,
                 },
                 checked_at: "2026-12-19T00:00:01Z".to_string(),
+                source_db_id: None,
+                host_identity: None,
+                rollup_revision: None,
+                coverage: None,
             };
             Self {
                 env_stdout: format!(

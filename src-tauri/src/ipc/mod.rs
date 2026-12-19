@@ -31,6 +31,8 @@ mod p13_tests;
 #[cfg(test)]
 mod p15a_tests;
 #[cfg(test)]
+mod p15b_tests;
+#[cfg(test)]
 mod p4c_tests;
 #[cfg(test)]
 mod tests;

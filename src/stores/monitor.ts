@@ -1,4 +1,4 @@
-// P15a 持续监测探针状态 store（按服务器 ID 索引，独立于 Skill 编译与资源表单草稿）
+// P15a / P15b 持续监测探针状态与本地缓存历史 store（按服务器 ID 索引，独立于 Skill 编译与资源表单草稿）
 import { create } from "zustand"
 
 import type {
@@ -6,16 +6,30 @@ import type {
   InstallMonitorRequest,
   IpcError,
   MonitorActionResult,
+  MonitorHistoryQuery,
+  MonitorHistoryResponse,
   ServerMonitorStatus,
+  SyncMonitorRequest,
+  SyncMonitorResult,
   UninstallMonitorRequest,
+  UpdateMonitorPolicyRequest,
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
 import type { LoadStatus } from "./assets"
 
-export type MonitorBusyAction = "install" | "verify" | "stop" | "uninstall" | "purge" | "snapshot"
+export type MonitorBusyAction =
+  | "install"
+  | "verify"
+  | "sync"
+  | "policy"
+  | "stop"
+  | "uninstall"
+  | "purge"
+  | "snapshot"
 
 interface MonitorState {
   byAssetId: Record<string, ServerMonitorStatus>
+  historyByAssetId: Record<string, MonitorHistoryResponse>
   busyByAssetId: Record<string, MonitorBusyAction | undefined>
   status: LoadStatus
   error: IpcError | null
@@ -24,6 +38,9 @@ interface MonitorState {
   refreshOne: (assetId: string) => Promise<ServerMonitorStatus>
   install: (req: InstallMonitorRequest) => Promise<MonitorActionResult>
   verify: (assetId: string) => Promise<MonitorActionResult>
+  sync: (req: SyncMonitorRequest) => Promise<SyncMonitorResult>
+  loadHistory: (query: MonitorHistoryQuery) => Promise<MonitorHistoryResponse>
+  updatePolicy: (req: UpdateMonitorPolicyRequest) => Promise<MonitorActionResult>
   stop: (assetId: string) => Promise<MonitorActionResult>
   uninstall: (req: UninstallMonitorRequest) => Promise<MonitorActionResult>
   purgeHistory: (assetId: string) => Promise<MonitorActionResult>
@@ -47,6 +64,7 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
 
   return {
     byAssetId: {},
+    historyByAssetId: {},
     busyByAssetId: {},
     status: "idle",
     error: null,
@@ -85,6 +103,26 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         return res
       }),
 
+    sync: (req) =>
+      runBusy(req.assetId, "sync", async () => {
+        const res = await ipc.syncServerMonitor(req)
+        set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: res.status } }))
+        return res
+      }),
+
+    loadHistory: async (query) => {
+      const history = await ipc.queryServerMonitorHistory(query)
+      set((s) => ({ historyByAssetId: { ...s.historyByAssetId, [query.assetId]: history } }))
+      return history
+    },
+
+    updatePolicy: (req) =>
+      runBusy(req.assetId, "policy", async () => {
+        const res = await ipc.updateServerMonitorPolicy(req)
+        set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: res.status } }))
+        return res
+      }),
+
     stop: (assetId) =>
       runBusy(assetId, "stop", async () => {
         const res = await ipc.stopServerMonitor(assetId)
@@ -95,14 +133,28 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
     uninstall: (req) =>
       runBusy(req.assetId, "uninstall", async () => {
         const res = await ipc.uninstallServerMonitor(req)
-        set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: res.status } }))
+        set((s) => {
+          const nextHistory = { ...s.historyByAssetId }
+          if (req.purgeHistory) delete nextHistory[req.assetId]
+          return {
+            byAssetId: { ...s.byAssetId, [req.assetId]: res.status },
+            historyByAssetId: nextHistory,
+          }
+        })
         return res
       }),
 
     purgeHistory: (assetId) =>
       runBusy(assetId, "purge", async () => {
         const res = await ipc.purgeServerMonitorHistory(assetId)
-        set((s) => ({ byAssetId: { ...s.byAssetId, [assetId]: res.status } }))
+        set((s) => {
+          const nextHistory = { ...s.historyByAssetId }
+          delete nextHistory[assetId]
+          return {
+            byAssetId: { ...s.byAssetId, [assetId]: res.status },
+            historyByAssetId: nextHistory,
+          }
+        })
         return res
       }),
 

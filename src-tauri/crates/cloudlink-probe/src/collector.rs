@@ -14,7 +14,9 @@ mod platform;
 #[path = "collector_stub.rs"]
 mod platform;
 
-pub use platform::{CollectorState, collect_capabilities, collect_host_sample, current_arch};
+pub use platform::{
+    CollectorState, collect_capabilities, collect_host_sample, current_arch, read_host_oom_kills,
+};
 
 /// Computes CPU usage percentage (0..=100) from cumulative kernel CPU ticks.
 /// Returns `None` if counters reset or total delta is zero (never fabricates zero on reset).

@@ -1,8 +1,9 @@
-//! P15a desktop-side probe verification, artifact cache, SSH lifecycle, and on-demand snapshot.
+//! P15a / P15b desktop-side probe verification, artifact cache, SSH lifecycle, streaming sync, and on-demand snapshot.
 
 pub mod cache;
 pub mod lifecycle;
 pub mod ssh_snapshot;
+pub mod sync;
 pub mod verify;
 
 /// Built-in trusted minisign public key (matches `src-tauri/tauri.conf.json` `plugins.updater.pubkey`).

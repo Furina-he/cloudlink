@@ -120,6 +120,8 @@ export type ActivityMessageId =
   | "monitor-uninstalled"
   | "monitor-history-purged"
   | "monitor-verified"
+  | "monitor-synced"
+  | "monitor-policy-updated"
 
 export interface ActivityItem {
   id: string

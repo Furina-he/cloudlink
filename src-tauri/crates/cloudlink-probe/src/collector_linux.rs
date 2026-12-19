@@ -43,6 +43,19 @@ fn read_boot_id() -> String {
         .unwrap_or_else(|_| "unknown-boot".to_string())
 }
 
+/// Reads cumulative kernel OOM kill count from `/proc/vmstat` (`oom_kill <n>`).
+/// Returns `None` if `/proc/vmstat` is unreadable or lacks the counter.
+pub fn read_host_oom_kills() -> Option<u64> {
+    let text = fs::read_to_string("/proc/vmstat").ok()?;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("oom_kill") {
+            return parts.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

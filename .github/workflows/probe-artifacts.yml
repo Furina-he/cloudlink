@@ -9,16 +9,20 @@ on:
     paths:
       - "src-tauri/crates/cloudlink-probe/**"
       - "src-tauri/crates/cloudlink-core/src/monitor/**"
+      - "src-tauri/crates/cloudlink-core/src/db/monitor.rs"
       - "src-tauri/crates/cloudlink-core/src/monitor_contract.rs"
       - "src-tauri/crates/cloudlink-core/tests/p15a_linux_e2e.rs"
+      - "src-tauri/crates/cloudlink-core/tests/p15b_linux_e2e.rs"
       - "scripts/probe-manifest.mjs"
       - ".github/workflows/probe-artifacts.yml"
   pull_request:
     paths:
       - "src-tauri/crates/cloudlink-probe/**"
       - "src-tauri/crates/cloudlink-core/src/monitor/**"
+      - "src-tauri/crates/cloudlink-core/src/db/monitor.rs"
       - "src-tauri/crates/cloudlink-core/src/monitor_contract.rs"
       - "src-tauri/crates/cloudlink-core/tests/p15a_linux_e2e.rs"
+      - "src-tauri/crates/cloudlink-core/tests/p15b_linux_e2e.rs"
       - "scripts/probe-manifest.mjs"
       - ".github/workflows/probe-artifacts.yml"
 
@@ -168,6 +172,13 @@ jobs:
           CLOUDLINK_TEST_SSH_KNOWN_HOSTS="$WORK/client/known_hosts" \
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-core --features testkit \
             --target ${{ matrix.target }} --test p15a_linux_e2e -- --ignored --nocapture
+
+          CLOUDLINK_TEST_PROBE_DIST="$PWD/test-probe-dist" \
+          CLOUDLINK_TEST_PROBE_VERSION="$PROBE_VERSION" \
+          CLOUDLINK_TEST_SSH_CONFIG="$WORK/client/ssh_config" \
+          CLOUDLINK_TEST_SSH_KNOWN_HOSTS="$WORK/client/known_hosts" \
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p cloudlink-core --features testkit \
+            --target ${{ matrix.target }} --test p15b_linux_e2e -- --ignored --nocapture
       - uses: actions/upload-artifact@v7
         with:
           name: cloudlink-probe-linux-${{ matrix.arch }}

@@ -43,6 +43,8 @@ import type {
   HostSample,
   InstallMonitorRequest,
   MonitorActionResult,
+  MonitorHistoryQuery,
+  MonitorHistoryResponse,
   RuntimeStatus,
   ImportHost,
   Inclusion,
@@ -85,6 +87,9 @@ import type {
   SaveOfflineCloudAdapterRequest,
   SaveResult,
   ServerMonitorStatus,
+  SyncMonitorRequest,
+  SyncMonitorResult,
+  UpdateMonitorPolicyRequest,
   SetAssetRemoteGrantRequest,
   SetExecutorEnabledRequest,
   SetOfflineServerAccessRequest,
@@ -341,6 +346,12 @@ export const ipc = {
     invoke<MonitorActionResult>("purge_server_monitor_history", { assetId }),
   readServerSshSnapshot: (assetId: string) =>
     invoke<HostSample>("read_server_ssh_snapshot", { assetId }),
+  syncServerMonitor: (req: SyncMonitorRequest) =>
+    invoke<SyncMonitorResult>("sync_server_monitor", { req }),
+  queryServerMonitorHistory: (query: MonitorHistoryQuery) =>
+    invoke<MonitorHistoryResponse>("query_server_monitor_history", { query }),
+  updateServerMonitorPolicy: (req: UpdateMonitorPolicyRequest) =>
+    invoke<MonitorActionResult>("update_server_monitor_policy", { req }),
   listActivity: (q: ActivityQuery) =>
     invoke<ActivityItem[]>("list_activity", { q }),
   getSettings: () => invoke<Settings>("get_settings"),

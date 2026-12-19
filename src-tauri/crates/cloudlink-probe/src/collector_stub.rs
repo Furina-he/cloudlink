@@ -25,6 +25,10 @@ pub fn collect_host_sample(_state: &mut CollectorState, _storage_bytes: u64) -> 
     Err("cloudlink-probe native collection is only supported on Linux".to_string())
 }
 
+pub fn read_host_oom_kills() -> Option<u64> {
+    None
+}
+
 pub async fn collect_capabilities() -> ProbeCapabilities {
     ProbeCapabilities {
         host_metrics: ProbeCapabilityAvailability::Unavailable,

@@ -38,7 +38,8 @@ use crate::model::memory::{
 };
 use crate::model::misc::{ActivityItem, ActivityQuery, DeleteResult, SaveResult, Settings, UpdateStatus};
 use crate::model::monitor::{
-    HostSample, InstallMonitorRequest, MonitorActionResult, ServerMonitorStatus, UninstallMonitorRequest,
+    HostSample, InstallMonitorRequest, MonitorActionResult, MonitorHistoryQuery, MonitorHistoryResponse,
+    ServerMonitorStatus, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest, UpdateMonitorPolicyRequest,
 };
 use crate::model::notes::AgentNote;
 use crate::model::project::{
@@ -860,6 +861,27 @@ pub async fn purge_server_monitor_history(
 #[tauri::command]
 pub async fn read_server_ssh_snapshot(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<HostSample> {
     blocking(state, move |backend| backend.read_server_ssh_snapshot(&asset_id)).await
+}
+
+#[tauri::command]
+pub async fn sync_server_monitor(state: State<'_, Arc<Backend>>, req: SyncMonitorRequest) -> Result<SyncMonitorResult> {
+    blocking(state, move |backend| backend.sync_server_monitor(req)).await
+}
+
+#[tauri::command]
+pub async fn query_server_monitor_history(
+    state: State<'_, Arc<Backend>>,
+    query: MonitorHistoryQuery,
+) -> Result<MonitorHistoryResponse> {
+    early(state, move |backend| backend.query_server_monitor_history(query)).await
+}
+
+#[tauri::command]
+pub async fn update_server_monitor_policy(
+    state: State<'_, Arc<Backend>>,
+    req: UpdateMonitorPolicyRequest,
+) -> Result<MonitorActionResult> {
+    blocking(state, move |backend| backend.update_server_monitor_policy(req)).await
 }
 
 #[tauri::command]

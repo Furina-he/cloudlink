@@ -24,6 +24,7 @@ import type {
   MemoryLink,
   MemoryMigrationStatus,
   MemoryRevision,
+  MonitorHistoryResponse,
   OfflineCloudAdapterConfig,
   OfflineServerAccess,
   Project,
@@ -243,6 +244,7 @@ export const db = {
   offlineClouds: [] as OfflineCloudAdapterConfig[],
   hubConflicts: [] as HubSyncConflict[],
   serverMonitors: new Map<string, ServerMonitorStatus>(),
+  monitorHistoryCache: new Map<string, MonitorHistoryResponse>(),
   remoteStatus: {
     running: false,
     publicUrlChanged: false,

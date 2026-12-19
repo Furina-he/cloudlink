@@ -44,6 +44,7 @@ import type {
   MemoryStaleReasonId,
   MemoryStatus,
   Mode,
+  MonitorEventKind,
   OfflineCapabilityStatus,
   OfflineReasonId,
   OfflineResourceKind,
@@ -2265,6 +2266,8 @@ export const copy = {
     "monitor-uninstalled": (p) => `已卸载 ${v(p, "name")} 的持续监测探针（保留历史数据）`,
     "monitor-history-purged": (p) => `已清除 ${v(p, "name")} 的探针本地历史数据`,
     "monitor-verified": (p) => `核实了 ${v(p, "name")} 的持续监测探针状态`,
+    "monitor-synced": (p) => `从 ${v(p, "name")} 同步了持续监测历史（${v(p, "records")} 条记录）`,
+    "monitor-policy-updated": (p) => `已将 ${v(p, "name")} 的持续监测本地保留期更新为 ${v(p, "days")} 天`,
   } satisfies Record<ActivityMessageId, Msg>,
 
   /** P11b 项目与工作区（PRD §3.6、F-111、F-112） */
@@ -3444,6 +3447,9 @@ export const copy = {
       version: "版本与架构",
       latestSample: "最近观测",
       storage: "本地存储与保留",
+      retention: "本地历史保留期",
+      coverage: "实际可回溯范围",
+      recentEvents: "近期异常与采样缺口",
       history: "本地历史数据",
     },
     actions: {
@@ -3451,12 +3457,43 @@ export const copy = {
       installUser: "改用用户级服务安装",
       retry: "重试安装",
       verify: "核实状态",
+      sync: "同步历史",
       refreshSnapshot: "按需读取当前快照",
       stop: "停止",
       resume: "重新启用",
       uninstall: "卸载探针",
       purgeHistory: "清除历史数据",
     },
+    retentionOptions: [7, 14, 30, 60, 90] as const,
+    retentionDaysLabel: (days: number) => `${days} 天`,
+    retentionHint: "仅保留服务器本地 SQLite 分层聚合历史，可按需在 7–90 天之间调整。",
+    coverageSummary: (daysText: string, syncText: string) => `${daysText} · ${syncText}`,
+    coverageNotSynced: "尚未同步桌面本地缓存",
+    coverageSyncedAt: (rel: string) => `已同步于 ${rel}`,
+    coverageSpanDays: (days: number) => (days < 1 ? "不足 1 天" : `可回溯约 ${days.toFixed(1)} 天`),
+    budgetTrimmedNotice: "已触发 128 MiB 空间预算上限，按优先级裁切了更早的历史数据，实际可回溯范围已缩短。",
+    eventSummary: (eventCount: number, gapCount: number) => {
+      const parts: string[] = []
+      if (eventCount > 0) parts.push(`${eventCount} 条异常事件`)
+      if (gapCount > 0) parts.push(`${gapCount} 段采样缺口`)
+      return parts.join(" · ")
+    },
+    eventKindLabel: {
+      "host-reboot": "主机重启",
+      "host-oom": "主机 OOM",
+      "container-oom": "容器 OOM",
+      "service-failed": "服务失败",
+      "service-restarted": "服务重启",
+      "service-stopped": "服务停止",
+      "service-recovered": "服务恢复",
+      "host-cpu-high": "CPU 持续高压",
+      "host-memory-high": "内存高压",
+      "host-disk-high": "根磁盘高压",
+      "host-pressure-recovered": "资源压力恢复",
+      "collection-gap": "采样缺口",
+      "systemd-watch-gap": "systemd 监听缺口",
+      "budget-trimmed": "空间预算裁切",
+    } satisfies Record<MonitorEventKind, string>,
     historyPreservedHint: "探针已卸载，服务器本地 SQLite 历史数据仍保留。重新安装可继续追溯，或手动清除。",
     unverifiedHint: "桌面端与服务器上的探针状态暂时无法核实，不假定仍在采集。请点击「核实状态」重新确认。",
     zeroListenerNote: "探针仅使用低权限账号运行，不开放公网监听，也不获取 Docker 完整控制权。",
@@ -3482,6 +3519,11 @@ export const copy = {
       uninstalled: (name: string) => `已卸载 ${name} 的持续监测探针，本地历史已保留`,
       purged: (name: string) => `已清除 ${name} 的探针历史数据`,
       verified: (name: string) => `已核实 ${name} 的持续监测状态`,
+      synced: (name: string, records: number) =>
+        records > 0
+          ? `已从 ${name} 增量同步 ${records} 条历史记录`
+          : `已同步 ${name} 的最新状态（本地缓存已是最新）`,
+      policyUpdated: (name: string, days: number) => `已将 ${name} 的本地保留期更新为 ${days} 天`,
       snapshotRead: (name: string) => `已通过 SSH 读取 ${name} 的当前主机快照`,
       rolledBack: (name: string) => `${spaced(name)}升级健康检查未通过，已自动回退到上一可用版本`,
     },

@@ -161,6 +161,8 @@ const MIGRATIONS: &[&str] = &[
     memory::WIKI_LINKS_MIGRATION,
     // v17: P15a server continuous monitoring probe lifecycle state (default off for all existing/new servers).
     monitor::MIGRATION,
+    // v18: P15b desktop per-server isolated telemetry history cache and atomic sync cursors.
+    monitor::HISTORY_MIGRATION,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

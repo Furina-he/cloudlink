@@ -1,4 +1,4 @@
-// P15a 持续监测探针手写契约（PRD §6.2.1、§8.9），由 contract.check.ts 与 generated/monitor.ts 双向校验
+// P15a / P15b 持续监测探针手写契约（PRD §6.2.1、§8.9），由 contract.check.ts 与 generated/monitor.ts 双向校验
 
 export type ProbeArch = "x86_64" | "arm64"
 export type ProbeServiceScope = "system" | "user" | "none"
@@ -6,6 +6,25 @@ export type ProbeServicePreference = "system-preferred" | "system-only" | "user-
 export type ProbeLifecycleState = "disabled" | "installing" | "running" | "stopped" | "failed" | "unverified"
 export type ProbePersistenceStatus = "guaranteed" | "linger-enabled" | "session-only" | "unknown"
 export type ProbeCapabilityAvailability = "available" | "unavailable" | "permission-denied"
+export type MetricLayer = "raw" | "1m" | "5m"
+export type MonitorSyncMode = "snapshot-only" | "incremental" | "full-backfill"
+export type MonitorEventSeverity = "info" | "warning" | "critical"
+
+export type MonitorEventKind =
+  | "host-reboot"
+  | "host-oom"
+  | "container-oom"
+  | "service-failed"
+  | "service-restarted"
+  | "service-stopped"
+  | "service-recovered"
+  | "host-cpu-high"
+  | "host-memory-high"
+  | "host-disk-high"
+  | "host-pressure-recovered"
+  | "collection-gap"
+  | "systemd-watch-gap"
+  | "budget-trimmed"
 
 export type ProbeErrorCode =
   | "manifest-fetch-failed"
@@ -86,6 +105,134 @@ export interface HostSample {
   storageBytes: number
 }
 
+export interface HostRollupSample {
+  layer: MetricLayer
+  bucketStartMs: number
+  bucketEndMs: number
+  rollupRevision: number
+  sampleCount: number
+  expectedCount: number
+  coverageRatio: number
+  cpuAvgPct?: number
+  cpuMinPct?: number
+  cpuMaxPct?: number
+  load1mAvg: number
+  load1mMax: number
+  memUsedAvgBytes: number
+  memUsedMinBytes: number
+  memUsedMaxBytes: number
+  memTotalBytes: number
+  swapUsedMaxBytes: number
+  swapTotalBytes: number
+  diskRootUsedAvgBytes: number
+  diskRootUsedMaxBytes: number
+  diskRootTotalBytes: number
+  diskReadAvgBps?: number
+  diskReadMaxBps?: number
+  diskWriteAvgBps?: number
+  diskWriteMaxBps?: number
+  netRxAvgBps?: number
+  netRxMaxBps?: number
+  netTxAvgBps?: number
+  netTxMaxBps?: number
+  clockJumped: boolean
+  counterReset: boolean
+}
+
+export interface ContainerSample {
+  sampleId: string
+  containerId: string
+  cgroupPath: string
+  source: string
+  collectedAt: string
+  collectedAtMs: number
+  cpuUsagePct?: number
+  memUsedBytes: number
+  memLimitBytes?: number
+  oomKillCount: number
+  ioReadBytesPerSec?: number
+  ioWriteBytesPerSec?: number
+  counterReset: boolean
+}
+
+export interface ContainerRollupSample {
+  layer: MetricLayer
+  containerId: string
+  bucketStartMs: number
+  bucketEndMs: number
+  rollupRevision: number
+  sampleCount: number
+  expectedCount: number
+  coverageRatio: number
+  cpuAvgPct?: number
+  cpuMaxPct?: number
+  memUsedAvgBytes: number
+  memUsedMaxBytes: number
+  memLimitBytes?: number
+  oomKillDelta: number
+}
+
+export interface ServiceStateRecord {
+  recordId: string
+  unitName: string
+  source: string
+  observedAt: string
+  observedAtMs: number
+  activeState: string
+  subState: string
+  loadState: string
+  result?: string
+  execMainStatus?: number
+  nRestarts?: number
+  isCheckpoint: boolean
+}
+
+export interface MonitorEvent {
+  eventId: string
+  seq: number
+  kind: MonitorEventKind
+  severity: MonitorEventSeverity
+  subjectType: string
+  subjectId: string
+  source: string
+  observedAt: string
+  observedAtMs: number
+  summary: string
+  detail?: string
+  value?: number
+  threshold?: number
+  resolvedAtMs?: number
+}
+
+export interface CollectionGap {
+  gapId: string
+  seq: number
+  startMs: number
+  endMs: number
+  durationSecs: number
+  reason: string
+  source: string
+}
+
+export interface MonitorCoverageInfo {
+  sourceDbId: string
+  hostIdentity: string
+  rollupRevision: number
+  retentionDays: number
+  budgetBytes: number
+  storageBytes: number
+  earliestAvailableMs?: number
+  latestAvailableMs?: number
+  hostRawStartMs?: number
+  host1mStartMs?: number
+  host5mStartMs?: number
+  containerStartMs?: number
+  eventsStartMs?: number
+  trimmedByBudget: boolean
+  trimmedReason?: string
+  lastPrunedAtMs?: number
+}
+
 export interface ProbeHealthReport {
   ok: boolean
   version: string
@@ -98,6 +245,10 @@ export interface ProbeHealthReport {
   latestSample?: HostSample
   capabilities: ProbeCapabilities
   checkedAt: string
+  sourceDbId?: string
+  hostIdentity?: string
+  rollupRevision?: number
+  coverage?: MonitorCoverageInfo
 }
 
 export interface ProbeArtifactEntry {
@@ -136,6 +287,9 @@ export interface ServerMonitorStatus {
   retentionDays: number
   historyPreserved: boolean
   hostFingerprint?: string
+  sourceDbId?: string
+  coverage?: MonitorCoverageInfo
+  lastSyncedAt?: string
   lastError?: ProbeErrorInfo
   updatedAt: string
 }
@@ -168,4 +322,81 @@ export interface MonitorChangedEvent {
   assetId: string
   status: ServerMonitorStatus
   revision: number
+}
+
+export interface SyncMonitorRequest {
+  assetId: string
+  mode: MonitorSyncMode
+  windowHours?: number
+  chunkSize?: number
+}
+
+export interface SyncMonitorResult {
+  assetId: string
+  status: ServerMonitorStatus
+  coverage?: MonitorCoverageInfo
+  realigned: boolean
+  realignReason?: string
+  snapshotUpdated: boolean
+  chunksApplied: number
+  recordsApplied: number
+  hasMore: boolean
+  snapshotMs: number
+  totalMs: number
+}
+
+export interface MonitorHistoryQuery {
+  assetId: string
+  fromMs: number
+  toMs: number
+  includeContainers: boolean
+  includeServices: boolean
+  includeEvents: boolean
+}
+
+export interface TieredHostPoint {
+  layer: MetricLayer
+  bucketStartMs: number
+  bucketEndMs: number
+  cpuAvgPct?: number
+  cpuMinPct?: number
+  cpuMaxPct?: number
+  memUsedAvgBytes: number
+  memUsedMinBytes: number
+  memUsedMaxBytes: number
+  memTotalBytes: number
+  swapUsedMaxBytes: number
+  diskRootUsedMaxBytes: number
+  diskRootTotalBytes: number
+  load1mAvg: number
+  load1mMax: number
+  diskReadAvgBps?: number
+  diskWriteAvgBps?: number
+  netRxAvgBps?: number
+  netTxAvgBps?: number
+  sampleCount: number
+  coverageRatio: number
+  source: string
+  clockJumped: boolean
+  counterReset: boolean
+}
+
+export interface MonitorHistoryResponse {
+  assetId: string
+  fromMs: number
+  toMs: number
+  sourceCacheUpdatedAt?: string
+  coverage?: MonitorCoverageInfo
+  hostSeries: TieredHostPoint[]
+  containers: ContainerRollupSample[]
+  services: ServiceStateRecord[]
+  events: MonitorEvent[]
+  gaps: CollectionGap[]
+  overallCoverageRatio: number
+}
+
+export interface UpdateMonitorPolicyRequest {
+  assetId: string
+  retentionDays: number
+  budgetMib?: number
 }

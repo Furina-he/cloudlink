@@ -119,7 +119,7 @@ pub enum ActivityMessageId {
     HubCloudVerified,
     RemoteExecutorRegistered,
     RemoteExecutorVerified,
-    /// P15a：持续监测探针安装、验证、停止、升级回滚、卸载与清理历史
+    /// P15a–b：持续监测探针安装、验证、停止、升级回滚、卸载、清理历史、增量同步与策略调整
     MonitorInstalled,
     MonitorInstallFailed,
     MonitorUpgraded,
@@ -128,6 +128,8 @@ pub enum ActivityMessageId {
     MonitorUninstalled,
     MonitorHistoryPurged,
     MonitorVerified,
+    MonitorSynced,
+    MonitorPolicyUpdated,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

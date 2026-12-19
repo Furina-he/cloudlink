@@ -87,6 +87,10 @@ impl FakeProbeTransport {
                 has_docker_socket_access: false,
             },
             checked_at: "2026-12-19T06:00:01Z".into(),
+            source_db_id: Some("db_p15a_1".into()),
+            host_identity: Some("host-p15a".into()),
+            rollup_revision: Some(1),
+            coverage: None,
         };
         Self {
             state: Mutex::new(FakeRemoteState {
