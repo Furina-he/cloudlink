@@ -43,7 +43,7 @@ impl FakeProbeTransport {
             sample_id: "boot-p15a:1700000000000".into(),
             source: "probe".into(),
             collected_at: "2026-12-19T06:00:00Z".into(),
-            collected_at_ms: 1_700_000_000_000,
+            collected_at_ms: crate::time::parse_rfc3339("2026-12-19T06:00:00Z").unwrap() * 1000,
             boot_id: "boot-p15a".into(),
             uptime_secs: 640,
             cpu_usage_pct: Some(7.5),
@@ -319,6 +319,7 @@ fn p15a_default_off_install_lifecycle_rollback_snapshot_and_concurrency() {
     // 6. Stop -> Uninstall keeping history -> Explicit history purge
     let stopped = f.backend.stop_server_monitor(&asset_id).unwrap();
     assert_eq!(stopped.status.state, ProbeLifecycleState::Stopped);
+    assert!(f.backend.monitor_work().unwrap().0.is_empty());
 
     let kept = f
         .backend

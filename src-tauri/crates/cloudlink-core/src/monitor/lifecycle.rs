@@ -608,23 +608,23 @@ pub fn build_stage_transfer_command(expected_size: u64, expected_sha256: &str) -
     Ok(format!(
         r#"sh -c 'set -eu
 umask 077
-STAGE=$(mktemp -d "${{TMPDIR:-/tmp}}/cloudlink-probe-stage.XXXXXX")
+STAGE=$(mktemp -d /tmp/cloudlink-probe-stage.XXXXXX)
 cleanup() {{ rm -f -- "$STAGE/cloudlink-probe"; rmdir "$STAGE"; }}
+trap cleanup EXIT
 BIN="$STAGE/cloudlink-probe"
 cat > "$BIN"
 ACTUAL_SIZE=$(wc -c < "$BIN" | tr -d " \t\n")
 ACTUAL_SHA=$(sha256sum "$BIN" | cut -d " " -f 1)
 if [ "$ACTUAL_SIZE" != "{expected_size}" ] || [ "$ACTUAL_SHA" != "{expected_sha256}" ]; then
-  cleanup
   echo "CLOUDLINK_ERR=TRANSFER_TRUNCATED" >&2
   exit 41
 fi
 chmod 0755 "$BIN"
 if ! "$BIN" version --json >/dev/null 2>&1; then
-  cleanup
   echo "CLOUDLINK_ERR=ARCH_MISMATCH" >&2
   exit 43
 fi
+trap - EXIT
 printf "STAGED_DIR=%s\nSTAGED_BIN=%s\n" "$STAGE" "$BIN"
 '"#
     ))
@@ -644,13 +644,10 @@ pub fn build_activate_script(
 ) -> Result<String, ProbeErrorCode> {
     if !is_valid_probe_version(version)
         || !is_valid_sha256_hex(sha256)
-        || staged_dir.contains(['\'', '\n', '\r', '\0'])
-        || staged_bin.contains(['\'', '\n', '\r', '\0'])
         || staged_bin != format!("{staged_dir}/cloudlink-probe")
         || !staged_dir
-            .rsplit('/')
-            .next()
-            .is_some_and(|s| s.starts_with("cloudlink-probe-stage."))
+            .strip_prefix("/tmp/cloudlink-probe-stage.")
+            .is_some_and(|suffix| suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
         || installed_at.contains(['\'', '\n', '\r'])
     {
         return Err(ProbeErrorCode::Internal);
@@ -680,8 +677,16 @@ BUDGET={budget}
     Ok(format!(
         r#"set -eu
 STAGE_DIR='{staged_dir}'
-trap 'rm -f -- "$STAGE_DIR/cloudlink-probe"; rmdir "$STAGE_DIR" 2>/dev/null || true' EXIT
-{body}"#
+cleanup_stage() {{
+  if [ -d "$STAGE_DIR" ] && [ ! -L "$STAGE_DIR" ] && [ "$(stat -c %u "$STAGE_DIR")" = "$(id -u)" ]; then
+    rm -f -- "$STAGE_DIR/cloudlink-probe"
+    rmdir "$STAGE_DIR" 2>/dev/null || true
+  fi
+}}
+trap cleanup_stage EXIT
+(
+{body}
+)"#
     ))
 }
 
@@ -791,37 +796,15 @@ pub fn build_set_policy_script(
     let budget_arg = budget_mib
         .map(|b| format!(" --budget-mib {}", clamp_budget_mib(b)))
         .unwrap_or_default();
-    match scope {
-        ProbeServiceScope::System => Ok(format!(
-            r#"set -eu
-BIN=/opt/cloudlink-probe/bin/cloudlink-probe
-DB=/var/lib/cloudlink-probe/probe.db
-if [ ! -x "$BIN" ]; then
-  echo "CLOUDLINK_ERR=READBACK_FAILED" >&2
-  exit 48
-fi
-if [ "$(id -u)" = "0" ]; then
-  exec su -s /bin/sh cloudlink-probe -c "'$BIN' set-policy --db '$DB' --retention-days {retention}{budget_arg} --json"
-elif command -v sudo >/dev/null 2>&1 && sudo -n -u cloudlink-probe true >/dev/null 2>&1; then
-  exec sudo -n -u cloudlink-probe "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --json
-else
-  exec "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --json
-fi
+    managed_script(
+        scope,
+        &format!(
+            r#"
+[ -f "$MARKER" ] && [ -f "$UNIT" ] && [ -f "$DB_PATH" ] || conflict
+probe set-policy --db "$DB_PATH" --retention-days {retention}{budget_arg} --json
 "#
-        )),
-        ProbeServiceScope::User => Ok(format!(
-            r#"set -eu
-BIN="${{HOME}}/.local/share/cloudlink-probe/bin/cloudlink-probe"
-DB="${{HOME}}/.local/share/cloudlink-probe/data/probe.db"
-if [ ! -x "$BIN" ]; then
-  echo "CLOUDLINK_ERR=READBACK_FAILED" >&2
-  exit 48
-fi
-exec "$BIN" set-policy --db "$DB" --retention-days {retention}{budget_arg} --json
-"#
-        )),
-        ProbeServiceScope::None => Err(ProbeErrorCode::ReadbackFailed),
-    }
+        ),
+    )
 }
 
 pub fn build_docker_events_script(scope: ProbeServiceScope, enabled: bool) -> Result<String, ProbeErrorCode> {
@@ -957,8 +940,6 @@ pub fn install_or_upgrade_probe(
     let mut status = previous
         .cloned()
         .unwrap_or_else(|| ServerMonitorStatus::disabled(&target.asset_id, now.clone()));
-    status.retention_days = retention;
-    status.budget_bytes = u64::from(budget) * 1024 * 1024;
     status.target_version = Some(target_version.to_string());
     status.updated_at = now;
 
@@ -1054,7 +1035,9 @@ pub fn install_or_upgrade_probe(
 
     // Step 4: Transfer binary via SSH stdin & verify remote byte length + SHA-256
     let t3 = Instant::now();
-    let stage_cmd = match build_stage_transfer_command(artifact.entry.size, &artifact.entry.sha256) {
+    let stage_cmd = match build_stage_transfer_command(artifact.entry.size, &artifact.entry.sha256)
+        .and_then(|cmd| on_pinned_host(Some(&env.host_identity), &cmd))
+    {
         Ok(c) => c,
         Err(code) => {
             push_step(&mut steps, "transfer-binary", false, Some(code), t3);
@@ -1068,10 +1051,10 @@ pub fn install_or_upgrade_probe(
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::TransferTruncated);
             push_step(&mut steps, "transfer-binary", false, Some(code), t3);
-            status.state = if previous.is_some_and(|p| p.state == ProbeLifecycleState::Running) {
-                ProbeLifecycleState::Running
+            status.state = if code == ProbeErrorCode::ServerIdentityMismatch {
+                ProbeLifecycleState::Unverified
             } else {
-                ProbeLifecycleState::Failed
+                previous.map_or(ProbeLifecycleState::Failed, |prior| prior.state)
             };
             status.last_error = Some(error_info(code, None, false));
             return MonitorActionResult { status, steps };
@@ -1152,7 +1135,10 @@ pub fn install_or_upgrade_probe(
         push_step(&mut steps, "activate-service", false, Some(code), t4);
         status.state = if rolled_back {
             previous.map_or(ProbeLifecycleState::Unverified, |prior| prior.state)
-        } else if code == ProbeErrorCode::RollbackFailed {
+        } else if matches!(
+            code,
+            ProbeErrorCode::RollbackFailed | ProbeErrorCode::ServerIdentityMismatch
+        ) {
             ProbeLifecycleState::Unverified
         } else {
             ProbeLifecycleState::Failed
@@ -1165,15 +1151,16 @@ pub fn install_or_upgrade_probe(
 
     // Step 6: Independent SSH readback of persisted sample (`snapshot --json`)
     let t5 = Instant::now();
-    let read_script = match build_read_snapshot_script(scope) {
-        Ok(s) => s,
-        Err(code) => {
-            push_step(&mut steps, "verify-readback", false, Some(code), t5);
-            status.state = ProbeLifecycleState::Unverified;
-            status.last_error = Some(error_info(code, None, false));
-            return MonitorActionResult { status, steps };
-        }
-    };
+    let read_script =
+        match build_read_snapshot_script(scope).and_then(|script| on_pinned_host(Some(&env.host_identity), script)) {
+            Ok(s) => s,
+            Err(code) => {
+                push_step(&mut steps, "verify-readback", false, Some(code), t5);
+                status.state = ProbeLifecycleState::Unverified;
+                status.last_error = Some(error_info(code, None, false));
+                return MonitorActionResult { status, steps };
+            }
+        };
     let snap_out = match transport.run_remote(target, "sh -s", read_script.as_bytes(), Duration::from_secs(20)) {
         Ok(out) if out.exit_code == 0 => out,
         Ok(out) => {
@@ -1206,12 +1193,22 @@ pub fn install_or_upgrade_probe(
             return MonitorActionResult { status, steps };
         }
     };
-    if report.latest_sample.is_none() || report.capabilities.listening_sockets != 0 {
-        let code = if report.latest_sample.is_none() {
-            ProbeErrorCode::SampleEmpty
-        } else {
-            ProbeErrorCode::HealthCheckFailed
-        };
+    let readback_error = if report
+        .host_identity
+        .as_deref()
+        .is_some_and(|id| id != env.host_identity)
+    {
+        Some(ProbeErrorCode::ServerIdentityMismatch)
+    } else if report.version != target_version || report.arch != env.arch {
+        Some(ProbeErrorCode::VersionMismatch)
+    } else if report.latest_sample.is_none() {
+        Some(ProbeErrorCode::SampleEmpty)
+    } else if !sample_is_fresh(&report) || report.capabilities.listening_sockets != 0 {
+        Some(ProbeErrorCode::HealthCheckFailed)
+    } else {
+        None
+    };
+    if let Some(code) = readback_error {
         push_step(&mut steps, "verify-readback", false, Some(code), t5);
         status.state = ProbeLifecycleState::Unverified;
         status.last_error = Some(error_info(code, None, false));
@@ -1221,6 +1218,11 @@ pub fn install_or_upgrade_probe(
 
     let verified_at = crate::time::now_rfc3339();
     status.enabled = true;
+    status.retention_days = report.coverage.as_ref().map_or(retention, |c| c.retention_days);
+    status.budget_bytes = report
+        .coverage
+        .as_ref()
+        .map_or(u64::from(budget) * 1024 * 1024, |c| c.budget_bytes);
     status.state = ProbeLifecycleState::Running;
     status.service_scope = scope;
     status.persistence = persistence_for(scope, &env);
@@ -1230,6 +1232,9 @@ pub fn install_or_upgrade_probe(
     status.last_verified_at = Some(verified_at.clone());
     status.last_sample_at = report.latest_sample.as_ref().map(|s| s.collected_at.clone());
     status.last_sample = report.latest_sample;
+    status.docker_events_enabled =
+        report.capabilities.docker_events == crate::monitor_contract::ProbeCapabilityAvailability::Available;
+    status.docker_events_source = status.docker_events_enabled.then(|| "journald".into());
     status.capabilities = Some(report.capabilities);
     status.storage_bytes = Some(report.db_bytes);
     status.source_db_id = report.source_db_id;
@@ -1332,17 +1337,30 @@ pub fn verify_remote_probe(
 
     let t1 = Instant::now();
     let read_script = build_read_snapshot_script(scope).unwrap();
-    let snap_out = transport.run_remote(target, "sh -s", read_script.as_bytes(), Duration::from_secs(20));
-    let report = snap_out
+    status.host_fingerprint = Some(env.host_identity.clone());
+    let snapshot = run_pinned_script(transport, target, &status, read_script, Duration::from_secs(20));
+    let report = snapshot
+        .as_ref()
         .ok()
         .filter(|o| o.exit_code == 0)
         .and_then(|o| serde_json::from_slice::<ProbeHealthReport>(&o.stdout).ok());
+    if matches!(snapshot, Err(ProbeErrorCode::ServerIdentityMismatch))
+        || report
+            .as_ref()
+            .and_then(|r| r.host_identity.as_ref())
+            .is_some_and(|id| id != &env.host_identity)
+    {
+        let code = ProbeErrorCode::ServerIdentityMismatch;
+        push_step(&mut steps, "verify-readback", false, Some(code), t1);
+        status.state = ProbeLifecycleState::Unverified;
+        status.last_error = Some(error_info(code, None, false));
+        return MonitorActionResult { status, steps };
+    }
 
     let now = crate::time::now_rfc3339();
     status.service_scope = scope;
     status.persistence = persistence_for(scope, &env);
     status.arch = Some(env.arch);
-    status.host_fingerprint = Some(env.host_identity);
     status.last_verified_at = Some(now.clone());
     status.updated_at = now;
 
@@ -1353,6 +1371,9 @@ pub fn verify_remote_probe(
         status.running_user = Some(rep.capabilities.running_user.clone());
         status.last_sample_at = rep.latest_sample.as_ref().map(|s| s.collected_at.clone());
         status.last_sample = rep.latest_sample.clone();
+        status.docker_events_enabled =
+            active && rep.capabilities.docker_events == crate::monitor_contract::ProbeCapabilityAvailability::Available;
+        status.docker_events_source = status.docker_events_enabled.then(|| "journald".into());
         status.capabilities = Some(rep.capabilities);
         status.storage_bytes = Some(rep.db_bytes);
         if rep.source_db_id.is_some() {
@@ -1414,6 +1435,8 @@ pub fn stop_remote_probe(
             push_step(&mut steps, "stop-service", true, None, t0);
             let now = crate::time::now_rfc3339();
             status.state = ProbeLifecycleState::Stopped;
+            status.docker_events_enabled = false;
+            status.docker_events_source = None;
             status.last_verified_at = Some(now.clone());
             status.updated_at = now;
             status.last_error = None;
@@ -1465,6 +1488,10 @@ pub fn uninstall_remote_probe(
             if purge_history {
                 status.service_scope = ProbeServiceScope::None;
                 status.storage_bytes = None;
+                status.coverage = None;
+                status.source_db_id = None;
+                status.last_synced_at = None;
+                status.host_fingerprint = None;
                 status.last_sample = None;
                 status.last_sample_at = None;
             }
@@ -1472,6 +1499,8 @@ pub fn uninstall_remote_probe(
             status.installed_version = None;
             status.running_user = None;
             status.capabilities = None;
+            status.docker_events_enabled = false;
+            status.docker_events_source = None;
             status.history_preserved = preserved;
             status.last_verified_at = Some(now.clone());
             status.updated_at = now;
@@ -1616,7 +1645,7 @@ mod tests {
                 sample_id: "boot:1700000000000".to_string(),
                 source: "probe".to_string(),
                 collected_at: "2026-12-19T00:00:00Z".to_string(),
-                collected_at_ms: 1_700_000_000_000,
+                collected_at_ms: crate::time::parse_rfc3339("2026-12-19T00:00:00Z").unwrap() * 1000,
                 boot_id: "boot".to_string(),
                 uptime_secs: 300,
                 cpu_usage_pct: Some(5.2),

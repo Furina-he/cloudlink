@@ -38,7 +38,8 @@ for dir in "$BASE" "$BIN_DIR" "$DATA_DIR" "$UNIT_DIR"; do
     dir=$(dirname -- "$dir")
   done
 done
-for file in "$BIN" "$MARKER" "$UNIT" "$BIN.prev" "$MARKER.prev" "$BASE/$NAME.prev"             "$DATA_MARKER" "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"; do
+for file in "$BIN" "$MARKER" "$UNIT" "$BIN.prev" "$MARKER.prev" "$BASE/$NAME.prev" \
+            "$DATA_MARKER" "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"; do
   [ ! -L "$file" ] || conflict
   if [ -e "$file" ]; then
     [ -f "$file" ] && [ "$(stat -c %h "$file")" = 1 ] || conflict

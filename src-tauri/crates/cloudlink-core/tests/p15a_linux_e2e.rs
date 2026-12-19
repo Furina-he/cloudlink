@@ -51,6 +51,31 @@ fn ssh_target(alias: &str) -> RemoteSshTarget {
     }
 }
 
+/// Fail one activation call after the file swap. All rollback calls still use the real systemd manager.
+struct FailActivation(&'static str);
+
+impl ProbeSshTransport for FailActivation {
+    fn run_remote(
+        &self,
+        target: &RemoteSshTarget,
+        command: &str,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<RemoteExecOutput, ProbeErrorCode> {
+        if command == "sh -s"
+            && let Ok(script) = std::str::from_utf8(input)
+            && let Some((setup, activation)) = script.split_once("trap rollback EXIT")
+        {
+            let call = format!("\nctl {}", self.0);
+            assert!(activation.contains(&call));
+            let failed = activation.replacen(&call, "\nfalse", 1);
+            let script = format!("{setup}trap rollback EXIT{failed}");
+            return SystemSshTransport.run_remote(target, command, script.as_bytes(), timeout);
+        }
+        SystemSshTransport.run_remote(target, command, input, timeout)
+    }
+}
+
 #[test]
 #[ignore = "Requires disposable Linux runner with ephemeral sshd, systemd, and compiled cloudlink-probe"]
 fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
@@ -174,9 +199,20 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
             .trim(),
         "unmanaged"
     );
-    let _ = Command::new("sudo")
-        .args(["rm", "-rf", "/opt/cloudlink-probe"])
-        .status();
+    assert!(
+        Command::new("sudo")
+            .args(["rm", "--", "/opt/cloudlink-probe/bin/cloudlink-probe"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("sudo")
+            .args(["rmdir", "/opt/cloudlink-probe/bin", "/opt/cloudlink-probe"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     // Directories without a binary must never be adopted, even when the data path alone exists.
     for dir in ["/opt/cloudlink-probe", "/var/lib/cloudlink-probe"] {
@@ -273,6 +309,33 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
         Some(&installed.status),
     );
     assert_eq!(repeat.status.state, ProbeLifecycleState::Running);
+
+    // A changed unit must be restored even if the failure precedes health polling.
+    let unit = "/etc/systemd/system/cloudlink-probe.service";
+    let prior = fs::read(unit).unwrap();
+    for step in ["daemon-reload", "enable", "restart"] {
+        let failure = install_or_upgrade_probe(
+            &FailActivation(step),
+            &sudo_target,
+            &cache,
+            &source,
+            &version,
+            ProbeServicePreference::SystemOnly,
+            14,
+            64,
+            Some(&repeat.status),
+        );
+        assert_eq!(
+            failure.status.last_error.unwrap().code,
+            ProbeErrorCode::RollbackSucceeded,
+            "{step}"
+        );
+        assert_eq!(failure.status.retention_days, repeat.status.retention_days);
+        assert_eq!(fs::read(unit).unwrap(), prior);
+        let restored = verify_remote_probe(&transport, &sudo_target, &repeat.status);
+        assert_eq!(restored.status.state, ProbeLifecycleState::Running);
+        assert_eq!(restored.status.source_db_id, repeat.status.source_db_id);
+    }
 
     // 8. Upgrade to a broken binary triggers health-check failure + automatic rollback preserving old version & data
     let broken_bytes = fs::read(&broken_bin_path).expect("read broken probe binary");
@@ -463,6 +526,49 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+        let unowned = transport
+            .run_remote(
+                &nosudo_target,
+                "sh -s",
+                br#"set -eu
+base="$HOME/.local/share/cloudlink-probe"
+mkdir -p "$HOME/.local/share"
+mkdir "$base"
+printf keep > "$base/sentinel"
+"#,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(unowned.exit_code, 0);
+        let refused = install_or_upgrade_probe(
+            &transport,
+            &nosudo_target,
+            &cache,
+            &source,
+            &version,
+            ProbeServicePreference::UserOnly,
+            30,
+            128,
+            None,
+        );
+        assert_eq!(
+            refused.status.last_error.unwrap().code,
+            ProbeErrorCode::UnmanagedConflict
+        );
+        let untouched = transport
+            .run_remote(
+                &nosudo_target,
+                "sh -s",
+                br#"set -eu
+base="$HOME/.local/share/cloudlink-probe"
+[ "$(cat "$base/sentinel")" = keep ]
+rm -- "$base/sentinel"
+rmdir "$base"
+"#,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(untouched.exit_code, 0);
         let user_install = install_or_upgrade_probe(
             &transport,
             &nosudo_target,
@@ -490,6 +596,27 @@ fn p15a_full_dual_arch_build_install_readback_and_lifecycle_e2e() {
         assert_eq!(user_verified.status.state, ProbeLifecycleState::Running);
         assert!(user_verified.status.last_sample.is_some());
 
+        let failure = install_or_upgrade_probe(
+            &FailActivation("restart"),
+            &nosudo_target,
+            &cache,
+            &source,
+            &version,
+            ProbeServicePreference::UserOnly,
+            14,
+            64,
+            Some(&user_verified.status),
+        );
+        assert_eq!(
+            failure.status.last_error.unwrap().code,
+            ProbeErrorCode::RollbackSucceeded
+        );
+        assert_eq!(
+            verify_remote_probe(&transport, &nosudo_target, &user_verified.status)
+                .status
+                .state,
+            ProbeLifecycleState::Running
+        );
         let user_uninstalled = uninstall_remote_probe(&transport, &nosudo_target, &user_verified.status, false);
         assert_eq!(user_uninstalled.status.state, ProbeLifecycleState::Disabled);
         assert!(user_uninstalled.status.history_preserved);
