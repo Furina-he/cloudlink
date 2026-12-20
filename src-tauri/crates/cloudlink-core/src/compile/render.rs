@@ -13,7 +13,7 @@ use crate::model::env::EnvId;
 use crate::model::github::GithubScopeMode;
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 
-pub const TEMPLATE_VERSION: u32 = 13;
+pub const TEMPLATE_VERSION: u32 = 14;
 pub const DESCRIPTION_LIMIT: usize = 1024;
 pub const HEALTH_CHECK: &str = include_str!("templates/health-check.md");
 /// 等待审批、超时和结果不明时怎么办；正文只留一句指向它
@@ -585,10 +585,10 @@ pub struct Rendered {
 
 /// 内置红线（5.5），任何档位都注入、不可删除
 pub const BUILTIN_RULES: [&str; 4] = [
-    "Never read or print credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`) and never use `docker inspect` to view environment variables.",
-    "Never ask for or record passwords, private keys or IP addresses; use the Connect entry in the resource's details file.",
+    "Before accessing, inspecting, or migrating credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`, `docker inspect`, `env`, CLI secret exports), explain the target and risk to the user and get confirmation first. Never echo secrets unnecessarily, and never write secrets or credentials into this Skill, shared memory, or task handoffs.",
+    "Never ask for or record passwords, private keys or IP addresses in documentation; use the Connect entry in the resource's details file.",
     "If a host does not match its details file, report the difference to the user instead of \"fixing\" the server to match the document.",
-    "If CloudLink's guard blocks a command, report it to the user; never try to work around the block with scripts, encoding or other tools.",
+    "If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.",
 ];
 
 /// Windows Agent 可用 Git Bash 或 PowerShell；分别引用，不截断路径、不拼远端 shell。
@@ -732,7 +732,6 @@ pub fn render_skill(input: &RenderInput) -> Rendered {
     let execution = render(
         "execution",
         serde_json::json!({
-            "runner_ps": (input.env_id == &EnvId::windows()).then(|| entry.quote(input.runner, true)),
             "status": entry.call("status", None, "", false),
             "status_ps": entry.powershell("status", None, ""),}),
     );

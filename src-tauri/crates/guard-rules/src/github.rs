@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+use crate::execution::ExecutionChannel;
+
 fn words(args: &[String]) -> &[String] {
     if args.first().is_some_and(|word| {
         matches!(
@@ -243,6 +245,15 @@ fn remote_repo(remote: &str, github: &Value) -> Option<String> {
 /// Extract a repository explicitly named in CLI argv. `None` is reserved for bound
 /// owner-list/identity queries, or git remotes the runner must resolve from its cwd.
 pub fn target(resource: &Value, args: &[String], tool: Option<&str>) -> Result<Option<String>, &'static str> {
+    target_for(ExecutionChannel::RemoteMcp, resource, args, tool)
+}
+
+pub fn target_for(
+    channel: ExecutionChannel,
+    resource: &Value,
+    args: &[String],
+    tool: Option<&str>,
+) -> Result<Option<String>, &'static str> {
     let github = config(resource);
     let args = words(args);
     if tool == Some("git") {
@@ -304,14 +315,25 @@ pub fn target(resource: &Value, args: &[String], tool: Option<&str>) -> Result<O
     }
     match args.first().map(String::as_str) {
         Some("--version" | "version") => Ok(None),
-        Some("auth") if args.get(1).is_some_and(|word| word == "status") => Ok(None),
+        Some("auth")
+            if args
+                .get(1)
+                .is_some_and(|word| word == "status" || channel == ExecutionChannel::LocalCli && word == "token") =>
+        {
+            Ok(None)
+        }
         Some("api") => {
             let parts = endpoint_parts(api_endpoint(args).ok_or("cli-scope")?)?;
             if parts.first() == Some(&"repos") && parts.len() >= 3 {
                 let name = format!("{}/{}", parts[1], parts[2]);
                 return allowed_repo(github, &name).then_some(Some(name)).ok_or("cli-scope");
             }
-            if parts.as_slice() == ["user"] {
+            if parts.as_slice() == ["user"]
+                || channel == ExecutionChannel::LocalCli
+                    && parts.first() == Some(&"user")
+                    && parts.len() == 2
+                    && matches!(parts[1], "keys" | "gpg_keys" | "ssh_signing_keys")
+            {
                 return Ok(None);
             }
             if parts.len() == 3 && parts[0] == "orgs" && parts[2] == "repos" && owner_matches(github, parts[1]) {
@@ -542,6 +564,15 @@ fn routine_options(args: &[String]) -> bool {
 /// None means a supported allowance; a reason is either a permanent denial, an
 /// ordinary write, a high-risk operation, or target-clear but unparsed structure.
 pub fn judge(resource: &Value, args: &[String], tool: Option<&str>) -> Option<&'static str> {
+    judge_for(ExecutionChannel::RemoteMcp, resource, args, tool)
+}
+
+pub fn judge_for(
+    channel: ExecutionChannel,
+    resource: &Value,
+    args: &[String],
+    tool: Option<&str>,
+) -> Option<&'static str> {
     let github = config(resource);
     let args = words(args);
     if args.is_empty()
@@ -554,17 +585,25 @@ pub fn judge(resource: &Value, args: &[String], tool: Option<&str>) -> Option<&'
     }
     if tool == Some("git") {
         let reason = git_judge(github, args);
-        if reason == Some("github-delete")
-            && let Err(reason) = target(resource, args, tool)
+        if (reason == Some("github-delete")
+            || channel == ExecutionChannel::LocalCli && reason == Some("github-default-force"))
+            && let Err(reason) = target_for(channel, resource, args, tool)
         {
             return Some(reason);
         }
         return reason;
     }
+    // On LocalCli, credential and destructive repository operations are downgraded to
+    // danger rather than hard-denied, so target/host/scope verification must run first.
+    if channel == ExecutionChannel::LocalCli
+        && let Err(reason) = target_for(channel, resource, args, tool)
+    {
+        return Some(reason);
+    }
     let verb = args.first().map(String::as_str).unwrap_or("");
     let sub = args.get(1).map(String::as_str).unwrap_or("");
     // Credentials and destructive repository/default-branch operations win even
-    // over missing targets or parse failures, and are never approval candidates.
+    // over missing targets or parse failures on RemoteMcp, and are never approval candidates there.
     if verb == "auth"
         && (sub == "token"
             || args.iter().any(|word| {
@@ -628,7 +667,9 @@ pub fn judge(resource: &Value, args: &[String], tool: Option<&str>) -> Option<&'
             }
         }
     }
-    if let Err(reason) = target(resource, args, tool) {
+    if channel == ExecutionChannel::RemoteMcp
+        && let Err(reason) = target_for(channel, resource, args, tool)
+    {
         return Some(reason);
     }
     let auto_ops = resource["mode"] == "auto-ops";

@@ -27,21 +27,21 @@ Only touch the owner/account and scope in each details file. Always use its runn
 
 ## Modes
 Each details file states its resource's mode.
-- **confirm-changes**: use `query` for inspection and `exec` for routine changes with verified one-time approval in the Agent window.
-- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope. Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.
-- In both modes, use `danger` for data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes. Each requires fresh one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.
+- **confirm-changes**: use `query` for inspection and `exec` for routine changes after explaining the target and getting user confirmation.
+- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope (including heredoc/redirect config writes). Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, SSH configuration or stopping sshd, and credential access/migration.
+- In both modes, use `danger` for high-risk changes and credential access/migration (`.env`, keys, `docker inspect`, CLI secret exports, repository deletion, default-branch force-push). Always explain the target and impact and get user confirmation first. Out-of-scope targets, wrong cloud accounts, uncertain identities, and CloudLink runtime changes remain strictly denied.
 
 ## Running commands
 - Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.
 - Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.
-- No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.
-- For changes requiring approval, use `mcp__cloudlink__change` when connected. See `references/execution.md` for setup. If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.
+- Entries are monotonic (`danger >= exec >= auto >= query`): low-risk entries reject higher-risk commands with `suggestedEntry`. No TTY; foreground execution defaults to 90 seconds (`--timeout <seconds>`, maximum 3600).
+- In Claude Code, the CloudLink hook prompts for native confirmation on `exec`, `danger`, `put`, and credential `get`, then runs directly once allowed. In other local Agents, explain the target, command, and impact in chat and get user confirmation before running `exec`, `danger`, `put`, or credential `get`. All executions are redacted and logged with risk tags. See `references/execution.md` for entry selection, timeouts, and unknown results.
 
 ## Rules for every resource
-1. Never read or print credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`) and never use `docker inspect` to view environment variables.
-2. Never ask for or record passwords, private keys or IP addresses; use the Connect entry in the resource's details file.
+1. Before accessing, inspecting, or migrating credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`, `docker inspect`, `env`, CLI secret exports), explain the target and risk to the user and get confirmation first. Never echo secrets unnecessarily, and never write secrets or credentials into this Skill, shared memory, or task handoffs.
+2. Never ask for or record passwords, private keys or IP addresses in documentation; use the Connect entry in the resource's details file.
 3. If a host does not match its details file, report the difference to the user instead of "fixing" the server to match the document.
-4. If CloudLink's guard blocks a command, report it to the user; never try to work around the block with scripts, encoding or other tools.
+4. If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.
 5. Deploy with docker compose in /opt/apps/<name>; never edit containers by hand
 6. Tell the user before restarting anything on a production server
 

@@ -3,7 +3,7 @@
 > Mode: confirm-changes
 
 ## Connect
-Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Confirm with the user before exporting secrets and never write credentials into shared memory or handoffs:
 
     'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' query --env 'windows' --asset 'ast_01JB9CLI01' -- <command arguments>
 

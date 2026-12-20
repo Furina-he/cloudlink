@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/trace"
 import { copy } from "@/lib/copy"
 import { formatDateTime, formatDuration, formatRelative } from "@/lib/format"
-import { operationStatus } from "@/lib/operation-status"
+import { operationRiskReason, operationStatus } from "@/lib/operation-status"
 import { cn } from "@/lib/utils"
 
 /**
@@ -23,8 +23,9 @@ import { cn } from "@/lib/utils"
  */
 export function OperationLine({ op }: { op: Operation }) {
   const status = operationStatus(op)
+  const riskReason = operationRiskReason(op)
   const Icon = status.tone === "ok" ? CircleCheckIcon : status.tone === "err" ? ShieldXIcon : ClockIcon
-  const className = status.tone === "ok" ? "text-success" : status.tone === "err" ? "text-destructive" : "text-muted-foreground"
+  const className = status.tone === "ok" ? "text-success" : status.tone === "err" ? "text-destructive" : riskReason ? "text-warning" : "text-muted-foreground"
   const reason = op.reasonId ? copy.guardReason[op.reasonId] : null
   return (
     <TraceCollapsible role="listitem">
@@ -36,13 +37,14 @@ export function OperationLine({ op }: { op: Operation }) {
           <TraceDescription className="shrink-0">{formatRelative(op.at)}</TraceDescription>
           <InvocationAvatar caller={op.caller} channel={op.source} />
           <TraceTitle className="font-mono text-xs text-foreground">{op.command}</TraceTitle>
+          {riskReason && <span className="shrink-0 text-xs text-warning">{copy.feed.reasonShort(riskReason)}</span>}
           <span className="sr-only">{status.text}</span>
         </TraceLine>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="flex flex-col gap-1 text-xs">
         <code className="font-mono break-all text-foreground">{op.command}</code>
-        <span className={cn(status.tone === "err" && "text-destructive")}>
-          {/* 标准运维资源上解析不了的命令：放行并在记录中标注（F-306 AC3） */}
+        <span className={cn(status.tone === "err" ? "text-destructive" : riskReason && "text-warning")}>
+          {/* 本机放行的高危/凭据操作或解析不了的命令：保留执行结果并标注原因（F-306 AC3、P16f） */}
           {reason ? `${status.text}：${reason}` : status.text}
         </span>
         <span>{invocationName(op.caller)}</span>

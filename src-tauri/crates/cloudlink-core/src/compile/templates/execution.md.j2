@@ -2,22 +2,16 @@
 
 Keep the quoted runner, environment and asset ID from Connect. Change only the entry and the requested arguments.
 - `query` accepts recognized read-only commands in either mode.
-- `auto` runs ordinary changes only in auto-ops. Use `exec` for ordinary changes in confirm-changes.
-- `danger` requires fresh one-time approval for each high-risk change in either mode. Show the target, action and impact first.
-- If the runner rejects a wrong entry, review `suggestedEntry` and the scope before proceeding. Never switch modes to bypass a check.
+- `auto` runs ordinary changes only in auto-ops (including heredoc/redirect config writes). Use `exec` for ordinary changes in confirm-changes.
+- `danger` is for high-risk changes and credential access/migration in either mode. Show the target, action, and impact first and confirm with the user.
+- Entries are monotonic (`danger >= exec >= auto >= query`): a lower-risk entry rejects higher-risk commands and returns `suggestedEntry`; a higher-risk entry can also run lower-risk commands without an entry error. Never switch resource modes to bypass a check.
 
-## One-time approval
-{% if runner_ps %}
-- Windows Claude Code CLI 2.1.332+ (signed interactive build): the user can register the local adapter once in PowerShell, then restart Claude Code:
-
-    claude mcp add --scope user --transport stdio cloudlink -- {{ runner_ps }} consent-stdio
-
-- For `exec`, `danger` or a confirmation-required `put`, call `mcp__cloudlink__change` with `entry`, `envId`, `assetId`, and `args` (one SSH command or separate CLI arguments). Keep the same working directory, use `tool: "git"` for Git. Review the target and action, then check Allow once and accept. Plain CLI, headless runs, and clients without this channel pause these changes.
-{% endif %}
-- The host must verify the user's choice for this exact action. Permanent permissions, skipped prompts and model-supplied tokens cannot authorize it.
-- Approval expires after 5 minutes and permits at most one start. A changed account, target, input or policy invalidates it.
-- A `paused` result means the change did not start. Explain why, keep authorized queries available and never resubmit it through another tool.
-- Cancellation and rejection leave the change unstarted. Restarting CloudLink never approves or resumes an old request.
+## Local confirmation and guard boundaries
+- **Claude Code**: CloudLink's `PreToolUse` hook silently allows `query` and `auto-ops` routine `auto`, prompts for native confirmation (`ask`) on `exec`, `danger`, `put`, credential `get`, and recognized direct commands, and runs directly once you allow.
+- **Other local Agents** (Antigravity, Codex, Cursor, etc.): local CLI calls do not block with `paused`. Always explain the target, command, and risk in conversation and get user confirmation before calling `exec`, `danger`, `put`, or credential `get`.
+- **Always hard-denied**: cloud account/identity mismatches, out-of-scope or excluded resources/repositories, modifying CloudLink's own runtime/policy files, and unsafe local file paths (path traversal, symlinks/reparse points, or paths outside allowed roots).
+- **Audit & secrets**: every local runner call is logged with redacted commands and risk tags (stdout/stderr are not stored). Never write secrets or credentials into shared memory, task handoffs, or Skill files.
+- **Remote MCP**: external remote MCP clients remain strictly gated by verified one-time consent (`paused` when unverified) and hard-block credential reads, repo deletion, and default-branch force-pushes.
 
 ## Timeouts and unknown results
 - A timeout may leave remote work running; inspect rather than retry. Never replay unknown results.

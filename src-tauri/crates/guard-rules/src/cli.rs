@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::execution::ExecutionChannel;
 use crate::shell;
 
 pub(crate) fn provider(binary: &str) -> Option<&'static str> {
@@ -384,7 +385,13 @@ fn routine_change(provider: &str, words: &[String], args: &[&str]) -> bool {
 /// `cf` has thousands of generated commands. It is judged by ordered shape instead of
 /// an exhaustive list: local/identity queries, credential red lines, scope, deletion
 /// verbs, ordinary queries, then ordinary changes by mode.
-fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell: bool) -> Option<&'static str> {
+fn cf_judge_for(
+    channel: ExecutionChannel,
+    resource: &Value,
+    words: &[String],
+    prefix: &[String],
+    unsafe_shell: bool,
+) -> Option<&'static str> {
     let args = cf_positional(words);
     let auto_ops = resource["mode"] == "auto-ops";
     let local = matches!(
@@ -406,7 +413,8 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
     {
         return Some("cli-identity");
     }
-    if cf_credential(words, &args) {
+    let credential = cf_credential(words, &args);
+    if channel == ExecutionChannel::RemoteMcp && credential {
         return Some("cli-env-export");
     }
     if words.iter().any(|w| w == "--profile" || w.starts_with("--profile="))
@@ -424,10 +432,11 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
     {
         return Some("cli-account");
     }
-    if local
-        || words
-            .iter()
-            .any(|w| matches!(w.as_str(), "--dry-run" | "--dry-run=true" | "--dry-run=1"))
+    if !credential
+        && (local
+            || words
+                .iter()
+                .any(|w| matches!(w.as_str(), "--dry-run" | "--dry-run=true" | "--dry-run=1")))
     {
         return unsafe_shell.then_some("unparsed");
     }
@@ -552,6 +561,9 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
             return Some("cli-scope");
         }
     }
+    if credential {
+        return Some("cli-env-export");
+    }
     if cf_destructive(&args) {
         return Some("cli-destroy");
     }
@@ -589,7 +601,8 @@ fn cf_judge(resource: &Value, words: &[String], prefix: &[String], unsafe_shell:
     Some("cli-write")
 }
 
-pub(crate) fn judge(
+pub(crate) fn judge_for(
+    channel: ExecutionChannel,
     resource: &Value,
     provider: &str,
     words: &[String],
@@ -597,7 +610,7 @@ pub(crate) fn judge(
     unsafe_shell: bool,
 ) -> Option<&'static str> {
     if provider == "cloudflare" {
-        return cf_judge(resource, words, prefix, unsafe_shell);
+        return cf_judge_for(channel, resource, words, prefix, unsafe_shell);
     }
     let args = positional(words);
     let auto_ops = resource.get("mode").and_then(Value::as_str) == Some("auto-ops");
@@ -608,8 +621,7 @@ pub(crate) fn judge(
             .any(|w| w == needle || w.starts_with(&format!("{needle}=")))
     };
 
-    // Credential exports are global prohibitions, checked before account/scope/mode.
-    if provider == "vercel"
+    let env_export = provider == "vercel"
         && (starts(&["env", "pull"]) || starts(&["env", "ls"]) || starts(&["env", "list"]) || starts(&["pull"]))
         || provider == "oracle"
             && starts(&["iam"])
@@ -623,11 +635,13 @@ pub(crate) fn judge(
                 ]
                 .contains(s)
             })
-        || provider == "oracle" && (starts(&["secrets", "secret-bundle", "get"]) || starts(&["setup", "config"]))
-    {
+        || provider == "oracle" && (starts(&["secrets", "secret-bundle", "get"]) || starts(&["setup", "config"]));
+    // Remote MCP treats credential exports as global prohibitions before account/scope/mode.
+    // Local CLI verifies account and scope first, then downgrades in-scope exports to danger.
+    if channel == ExecutionChannel::RemoteMcp && env_export {
         return Some("cli-env-export");
     }
-    if identity_only(provider, words) {
+    if !env_export && identity_only(provider, words) {
         return unsafe_shell.then_some("unparsed");
     }
     let account_options: &[&str] = match provider {
@@ -664,12 +678,15 @@ pub(crate) fn judge(
         // Every other operation must name a scope; never infer it from cwd/config files.
         let account_listing = match provider {
             "vercel" => starts(&["ls"]) || starts(&["list"]),
-            "oracle" => args.get(2) == Some(&"list"),
+            "oracle" => args.get(2) == Some(&"list") || env_export,
             _ => false,
         };
         if scopes.iter().any(|scope| !in_scope(resource, scope)) || scopes.is_empty() && !account_listing {
             return Some("cli-scope");
         }
+    }
+    if env_export {
+        return Some("cli-env-export");
     }
     if provider == "vercel"
         && (starts(&["project", "rm"])

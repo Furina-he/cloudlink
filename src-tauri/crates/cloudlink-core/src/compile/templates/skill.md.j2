@@ -45,15 +45,15 @@ Project associations provide context only and never expand authorization or chan
 
 ## Modes
 Each details file states its resource's mode.
-- **confirm-changes**: use `query` for inspection and `exec` for routine changes with verified one-time approval in the Agent window.
-- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope. Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.
-- In both modes, use `danger` for data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes. Each requires fresh one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.
+- **confirm-changes**: use `query` for inspection and `exec` for routine changes after explaining the target and getting user confirmation.
+- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope (including heredoc/redirect config writes). Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, SSH configuration or stopping sshd, and credential access/migration.
+- In both modes, use `danger` for high-risk changes and credential access/migration (`.env`, keys, `docker inspect`, CLI secret exports, repository deletion, default-branch force-push). Always explain the target and impact and get user confirmation first. Out-of-scope targets, wrong cloud accounts, uncertain identities, and CloudLink runtime changes remain strictly denied.
 
 ## Running commands
 - Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.
 - Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.
-- No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.
-- For changes requiring approval, use `mcp__cloudlink__change` when connected. See `references/execution.md` for setup. If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.
+- Entries are monotonic (`danger >= exec >= auto >= query`): low-risk entries reject higher-risk commands with `suggestedEntry`. No TTY; foreground execution defaults to 90 seconds (`--timeout <seconds>`, maximum 3600).
+- In Claude Code, the CloudLink hook prompts for native confirmation on `exec`, `danger`, `put`, and credential `get`, then runs directly once allowed. In other local Agents, explain the target, command, and impact in chat and get user confirmation before running `exec`, `danger`, `put`, or credential `get`. All executions are redacted and logged with risk tags. See `references/execution.md` for entry selection, timeouts, and unknown results.
 
 ## Rules for every resource
 {% for r in rules %}

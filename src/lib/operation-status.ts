@@ -1,6 +1,32 @@
-import type { Operation } from "@/bindings"
+import type { GuardReasonId, Operation } from "@/bindings"
 import type { DotTone } from "@/components/app/StatusDot"
 import { copy } from "./copy"
+
+const ALLOWED_RISK_REASONS: ReadonlySet<GuardReasonId> = new Set<GuardReasonId>([
+  "credential-read",
+  "cli-env-export",
+  "github-repo-delete",
+  "github-default-force",
+  "github-delete",
+  "github-dangerous",
+  "volume-delete",
+  "data-delete",
+  "cli-destroy",
+  "host-reboot",
+  "firewall",
+  "ssh-config",
+  "critical-service",
+  "opaque-script",
+  "file-transfer",
+  "read-only",
+  "cli-write",
+])
+
+/** 本机放行但命中高危/凭据分类时返回对应风险原因，用于「动态」页高亮标记（P16f）。 */
+export function operationRiskReason(operation: Operation): GuardReasonId | null {
+  if (operation.decision !== "allowed" || !operation.reasonId) return null
+  return ALLOWED_RISK_REASONS.has(operation.reasonId) ? operation.reasonId : null
+}
 
 /** Permission decisions and observed execution outcomes are deliberately not interchangeable. */
 export function operationStatus(operation: Operation): { text: string; tone: DotTone } {

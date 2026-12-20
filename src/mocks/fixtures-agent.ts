@@ -93,11 +93,17 @@ export const guardRules: GuardRules = {
     { id: "firewall", examples: ["iptables -A", "nft add", "ufw allow", "firewall-cmd --add-port"] },
     { id: "ssh-config", examples: ["vi /etc/ssh/sshd_config", "~/.ssh/authorized_keys", "systemctl stop sshd"] },
     { id: "critical-service", examples: ["docker stop <关键服务>", "docker rm <关键服务>", "systemctl stop <关键服务>"] },
-    { id: "opaque-script", examples: ["curl … | sh", "base64 -d … | sh", 'eval "$(…)"'] },
+    { id: "opaque-script", examples: ["curl … | sh", "base64 -d … | sh", "sh -s", 'eval "$(…)"'] },
+    { id: "credential-read", examples: ["cat .env", "cat *.pem", "cat ~/.ssh/id_ed25519", "cat /etc/shadow", "docker inspect", "env", "printenv"] },
+    { id: "cli-env-export", examples: ["vercel env pull", "cf … secrets get", "cf … tokens create", "oci iam credentials", "~/.oci/config"] },
+    { id: "github-repo-delete", examples: ["gh repo delete <owner/repo>", "gh api -X DELETE repos/<owner/repo>"] },
+    { id: "github-default-force", examples: ["git push --force origin main", "git push --force origin"] },
   ],
   alwaysDeny: [
-    { id: "credential-read", examples: ["cat .env", "cat *.pem", "cat ~/.ssh/id_ed25519", "cat /etc/shadow", "docker inspect", "env", "printenv"] },
-    { id: "cli-env-export", examples: ["vercel env pull", "cf … secrets get", "cf … tokens create", "oci iam … --export", "~/.oci/config"] },
+    { id: "cli-account", examples: ["cf --account-id <其他账号>", "vercel --scope <其他团队>", "oci --profile <其他配置>", "gh --hostname <其他主机>"] },
+    { id: "cli-scope", examples: ["cf deploy --name <范围外资源>", "gh pr view -R <范围外仓库>", "vercel deploy --project <范围外项目>"] },
+    { id: "cli-identity", examples: ["cf auth login", "cf auth logout"] },
+    { id: "runtime-protected", examples: ["rm ~/.cloudlink/guard/policy.json", "echo … > runtime.json", "taskkill /PID <CloudLink>"] },
   ],
 }
 

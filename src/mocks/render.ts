@@ -4,10 +4,10 @@ import { relationLines } from "./relations"
 import { handleOf, isCli, isServer } from "@/stores/assets"
 
 const BUILTIN_RULES = [
-  "Never read or print credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`) and never use `docker inspect` to view environment variables.",
-  "Never ask for or record passwords, private keys or IP addresses; use the Connect entry in the resource's details file.",
+  "Before accessing, inspecting, or migrating credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`, `docker inspect`, `env`, CLI secret exports), explain the target and risk to the user and get confirmation first. Never echo secrets unnecessarily, and never write secrets or credentials into this Skill, shared memory, or task handoffs.",
+  "Never ask for or record passwords, private keys or IP addresses in documentation; use the Connect entry in the resource's details file.",
   'If a host does not match its details file, report the difference to the user instead of "fixing" the server to match the document.',
-  "If CloudLink's guard blocks a command, report it to the user; never try to work around the block with scripts, encoding or other tools.",
+  "If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.",
 ]
 
 const HEALTH_CHECK = `# Health check
@@ -246,7 +246,7 @@ function renderCliDetails(a: CliAsset, aliasById: (id: string) => string | undef
     `> Mode: ${a.agent.mode}`,
     "",
     "## Connect",
-    "Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:",
+    "Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Confirm with the user before exporting secrets and never write credentials into shared memory or handoffs:",
     ...entryLines(settings, envId, "query", a.id, "-- <command arguments>"),
     ...(a.cliProvider === "github"
       ? [`- Host: ${code(github?.host ?? "github.com")}`, `- Owner: ${github?.owner ? code(github.owner.login) : "not verified; preserve the historical selection"}`, `- Effective \`gh\` login in this environment: ${snapshot?.identity ? code(snapshot.identity.login) : "not verified"}`, `- Snapshot: ${snapshot?.status ?? "not verified"}. The owner is not the login identity; never switch accounts to expand access. A \`gh\` login does not identify SSH Git or custom Git credential helpers.`]
@@ -267,7 +267,7 @@ function renderCliDetails(a: CliAsset, aliasById: (id: string) => string | undef
           "| --- | --- | --- |",
           ...scope.map((x) => `| ${code(x.name)} | ${x.defaultBranch ? code(x.defaultBranch) : "-"} | ${x.visibility ?? "-"} |`),
           "",
-          "Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch cannot be approved. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.",
+          "Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch are high-risk (`danger`) locally (confirm with the user first; still hard-denied over remote MCP) and still require an in-scope repository. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.",
           "For the specifically checked high-risk Git operations, use `--tool git` and explicit Git arguments/branch; the runner verifies the actual push remote and repository. This is not an arbitrary local-program runner:",
           ...entryLines(settings, envId, "danger", a.id, "--tool git -- <git arguments>"),
         ]
@@ -353,7 +353,7 @@ export function renderDetails(a: ServerAsset, settings: Settings, envId: EnvId):
     ...(a.export.listeningPorts && a.listeningPorts.length
       ? ["", "## Listening ports", ...a.listeningPorts.map((p) => `- ${code(`${p.addr}:${p.port}/${p.proto}`)}`)]
       : []),
-    "", "## Single-file transfer", "Only new destination paths, never overwrite, recurse, glob or resume. Upload is a write and binds the source digest; a changed source invalidates approval. Download refuses credential paths and follows no local links. Failure may leave remote partial data; do not delete user directories. The remote existence check is not an exclusive safe-publication guarantee.",
+    "", "## Single-file transfer", "Only new destination paths, never overwrite, recurse, glob or resume. Upload is a write and binds the source digest; download follows no local links. Local CLI allows credential-file migration after user confirmation and tags the audit log; never write transferred secrets into shared memory or handoffs. Failure may leave remote partial data; do not delete user directories. The remote existence check is not an exclusive safe-publication guarantee.",
     ...entryLines(settings, envId, "put", a.id, "-- '<localFile>' '<remoteFile>'"),
     ...entryLines(settings, envId, "get", a.id, "-- '<remoteFile>' '<localFile>'"),
     "",
@@ -378,22 +378,16 @@ function renderExecution(settings: Settings, envId: EnvId): string {
     "",
     "Keep the quoted runner, environment and asset ID from Connect. Change only the entry and the requested arguments.",
     "- `query` accepts recognized read-only commands in either mode.",
-    "- `auto` runs ordinary changes only in auto-ops. Use `exec` for ordinary changes in confirm-changes.",
-    "- `danger` requires fresh one-time approval for each high-risk change in either mode. Show the target, action and impact first.",
-    "- If the runner rejects a wrong entry, review `suggestedEntry` and the scope before proceeding. Never switch modes to bypass a check.",
+    "- `auto` runs ordinary changes only in auto-ops (including heredoc/redirect config writes). Use `exec` for ordinary changes in confirm-changes.",
+    "- `danger` is for high-risk changes and credential access/migration in either mode. Show the target, action, and impact first and confirm with the user.",
+    "- Entries are monotonic (`danger >= exec >= auto >= query`): a lower-risk entry rejects higher-risk commands and returns `suggestedEntry`; a higher-risk entry can also run lower-risk commands without an entry error. Never switch resource modes to bypass a check.",
     "",
-    "## One-time approval",
-    ...(envId === "windows" ? [
-      "- Windows Claude Code CLI 2.1.332+ (signed interactive build): the user can register the local adapter once in PowerShell, then restart Claude Code:",
-      "",
-      `    claude mcp add --scope user --transport stdio cloudlink -- '${runnerPath(settings, envId).replaceAll("'", "''")}' consent-stdio`,
-      "",
-      "- For `exec`, `danger` or a confirmation-required `put`, call `mcp__cloudlink__change` with `entry`, `envId`, `assetId`, and `args` (one SSH command or separate CLI arguments). Keep the same working directory, use `tool: \"git\"` for Git. Review the target and action, then check Allow once and accept. Plain CLI, headless runs, and clients without this channel pause these changes.",
-    ] : []),
-    "- The host must verify the user's choice for this exact action. Permanent permissions, skipped prompts and model-supplied tokens cannot authorize it.",
-    "- Approval expires after 5 minutes and permits at most one start. A changed account, target, input or policy invalidates it.",
-    "- A `paused` result means the change did not start. Explain why, keep authorized queries available and never resubmit it through another tool.",
-    "- Cancellation and rejection leave the change unstarted. Restarting CloudLink never approves or resumes an old request.",
+    "## Local confirmation and guard boundaries",
+    "- **Claude Code**: CloudLink's `PreToolUse` hook silently allows `query` and `auto-ops` routine `auto`, prompts for native confirmation (`ask`) on `exec`, `danger`, `put`, credential `get`, and recognized direct commands, and runs directly once you allow.",
+    "- **Other local Agents** (Antigravity, Codex, Cursor, etc.): local CLI calls do not block with `paused`. Always explain the target, command, and risk in conversation and get user confirmation before calling `exec`, `danger`, `put`, or credential `get`.",
+    "- **Always hard-denied**: cloud account/identity mismatches, out-of-scope or excluded resources/repositories, modifying CloudLink's own runtime/policy files, and unsafe local file paths (path traversal, symlinks/reparse points, or paths outside allowed roots).",
+    "- **Audit & secrets**: every local runner call is logged with redacted commands and risk tags (stdout/stderr are not stored). Never write secrets or credentials into shared memory, task handoffs, or Skill files.",
+    "- **Remote MCP**: external remote MCP clients remain strictly gated by verified one-time consent (`paused` when unverified) and hard-block credential reads, repo deletion, and default-branch force-pushes.",
     "",
     "## Timeouts and unknown results",
     "- A timeout may leave remote work running; inspect rather than retry. Never replay unknown results.",
@@ -537,15 +531,15 @@ export function renderSkill(
     "",
     "## Modes",
     "Each details file states its resource's mode.",
-    "- **confirm-changes**: use `query` for inspection and `exec` for routine changes with verified one-time approval in the Agent window.",
-    "- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope. Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, and SSH configuration or stopping sshd.",
-    "- In both modes, use `danger` for data deletion, critical services, opaque scripts, host reboot or shutdown, firewall and SSH configuration changes. Each requires fresh one-time approval. Credentials, repository deletion and default/unspecified-branch force-pushes cannot be approved. Uncertain identities, targets or scope are denied.",
+    "- **confirm-changes**: use `query` for inspection and `exec` for routine changes after explaining the target and getting user confirmation.",
+    "- **auto-ops**: use `query` for inspection and `auto` for ordinary changes within scope (including heredoc/redirect config writes). Use `danger` for data deletion, explicitly named critical services, opaque scripts, host reboot or shutdown, firewall changes, SSH configuration or stopping sshd, and credential access/migration.",
+    "- In both modes, use `danger` for high-risk changes and credential access/migration (`.env`, keys, `docker inspect`, CLI secret exports, repository deletion, default-branch force-push). Always explain the target and impact and get user confirmation first. Out-of-scope targets, wrong cloud accounts, uncertain identities, and CloudLink runtime changes remain strictly denied.",
     "",
     "## Running commands",
     "- Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.",
     "- Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.",
-    "- No TTY or opaque stdin scripts. Foreground execution defaults to 90 seconds; set `--timeout <seconds>` before `--` (maximum 3600) and raise your own tool timeout when needed.",
-    "- For changes requiring approval, use `mcp__cloudlink__change` when connected. See `references/execution.md` for setup. If one-time approval cannot be verified, the change is `paused`. Keep queries available and never resubmit it through another tool. See `references/execution.md` for entry selection, timeouts and unknown results.",
+    "- Entries are monotonic (`danger >= exec >= auto >= query`): low-risk entries reject higher-risk commands with `suggestedEntry`. No TTY; foreground execution defaults to 90 seconds (`--timeout <seconds>`, maximum 3600).",
+    "- In Claude Code, the CloudLink hook prompts for native confirmation on `exec`, `danger`, `put`, and credential `get`, then runs directly once allowed. In other local Agents, explain the target, command, and impact in chat and get user confirmation before running `exec`, `danger`, `put`, or credential `get`. All executions are redacted and logged with risk tags. See `references/execution.md` for entry selection, timeouts, and unknown results.",
     "",
     "## Rules for every resource",
     ...rules.map((r, i) => `${i + 1}. ${r}`),

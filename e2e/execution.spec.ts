@@ -52,3 +52,25 @@ for (const nav of ["top", "side"]) {
     }
   }
 }
+
+test("P16f 本机放行的凭据操作在动态页展示执行成功与风险标记，且不误报为已拦截", async ({ page }) => {
+  const errors = collectConsoleErrors(page)
+  await ready(page)
+  await page.keyboard.press("Control+3")
+  await expect(page.getByRole("heading", { name: "操作记录" })).toBeVisible()
+  const row = page.getByRole("listitem").filter({ hasText: "cp /opt/1panel/docker/compose/api/.env" }).first()
+  await expect(row).toBeVisible()
+  await expect(row).toContainText("执行成功")
+  await expect(row).toContainText("凭据操作")
+  await expect(row).not.toContainText("已拦截")
+  // 切到「已允许」筛选仍保留该记录，切到「已拦截」则不出现
+  await page.getByRole("group", { name: "按结果筛选" }).getByText("已允许", { exact: true }).click()
+  await expect(row).toBeVisible()
+  await page.getByRole("group", { name: "按结果筛选" }).getByText("已拦截", { exact: true }).click()
+  await expect(row).toHaveCount(0)
+  await page.getByRole("group", { name: "按结果筛选" }).getByText("全部", { exact: true }).click()
+  await row.getByRole("button", { name: "复制命令" }).focus()
+  await page.keyboard.press("Tab")
+  await expect(page.locator("[data-slot=tooltip-content]")).toContainText("读取或迁移凭据文件")
+  expect(errors).toEqual([])
+})

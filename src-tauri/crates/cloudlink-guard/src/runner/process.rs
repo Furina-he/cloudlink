@@ -654,7 +654,7 @@ fn gh_query_started(
     serde_json::from_slice(&output.stdout).map_err(|_| Error::new("execution-identity-unavailable"))
 }
 
-fn repo_name(route: &Value, input: &Value) -> Result<Option<String>> {
+fn repo_name(route: &Value, input: &Value, local_cli: bool) -> Result<Option<String>> {
     if input["kind"] == "discover" {
         return Ok(None);
     }
@@ -671,7 +671,12 @@ fn repo_name(route: &Value, input: &Value) -> Result<Option<String>> {
     }
     resource["github"] = route["github"].clone();
     resource["envId"] = route["envId"].clone();
-    guard_rules::github::target(&resource, &args, None).map_err(Error::new)
+    let channel = if local_cli {
+        guard_rules::ExecutionChannel::LocalCli
+    } else {
+        guard_rules::ExecutionChannel::RemoteMcp
+    };
+    guard_rules::github::target_for(channel, &resource, &args, None).map_err(Error::new)
 }
 
 fn git_target(manifest: &Value, route: &Value, input: &Value) -> Result<String> {
@@ -793,9 +798,11 @@ fn verify_github_target(
     identity: &Value,
     identity_id: &str,
     target: &Value,
+    local_cli: bool,
 ) -> Result<Value> {
     let repo_id = github_repo_id(target).ok_or_else(|| Error::new("cli-scope"))?;
-    if input["tool"] == "git"
+    if !local_cli
+        && input["tool"] == "git"
         && force_targets_default(
             input,
             target["default_branch"]
@@ -860,13 +867,13 @@ fn filter_discovered_repos(route: &Value, rows: &[Value]) -> Result<Vec<Value>> 
     Ok(out)
 }
 
-pub(super) fn github_preflight(manifest: &Value, route: &Value, input: &Value) -> Result<Value> {
+pub(super) fn github_preflight(manifest: &Value, route: &Value, input: &Value, local_cli: bool) -> Result<Value> {
     let identity = gh_query(manifest, route, input, "user")?;
     let identity_id = verify_github_identity(route, &identity)?;
     let full = if input["tool"] == "git" {
         Some(git_target(manifest, route, input)?)
     } else {
-        repo_name(route, input)?
+        repo_name(route, input, local_cli)?
     };
     let Some(full) = full else {
         return Ok(json!({"id":identity_id,"login":identity["login"],"host":route["github"]["host"]}));
@@ -884,7 +891,7 @@ pub(super) fn github_preflight(manifest: &Value, route: &Value, input: &Value) -
         return Err(Error::new("cli-scope"));
     }
     let target = gh_query(manifest, route, input, &format!("repos/{owner}/{repo}"))?;
-    verify_github_target(route, input, &identity, &identity_id, &target)
+    verify_github_target(route, input, &identity, &identity_id, &target, local_cli)
 }
 
 pub(super) fn discover(
@@ -1078,11 +1085,16 @@ mod tests {
     fn github_targets_require_one_explicit_repository() {
         let route = json!({"envId":"windows","github":{"host":"github.com","owner":{"id":"2","login":"team","kind":"organization"},"mode":"manual","selectedRepoIds":["1"],"excludedRepoIds":[],"envStates":{"windows":{"status":"complete","repos":[{"id":"1","name":"team/repo","ownerId":"2","selected":true}]}}}});
         assert_eq!(
-            repo_name(&route, &json!({"args":["pr","list","-R","team/repo"]})).unwrap(),
+            repo_name(&route, &json!({"args":["pr","list","-R","team/repo"]}), false).unwrap(),
             Some("team/repo".into())
         );
-        assert!(repo_name(&route, &json!({"args":["pr","list"]})).is_err());
-        assert!(repo_name(&route, &json!({"args":["pr","list","-R","team/a","--repo=team/b"]})).is_err());
+        assert!(repo_name(&route, &json!({"args":["pr","list"]}), false).is_err());
+        assert!(repo_name(&route, &json!({"args":["pr","list","-R","team/a","--repo=team/b"]}), false).is_err());
+        assert_eq!(
+            repo_name(&route, &json!({"args":["auth","token"]}), true).unwrap(),
+            None
+        );
+        assert!(repo_name(&route, &json!({"args":["auth","token"]}), false).is_err());
     }
 
     #[test]
@@ -1129,11 +1141,25 @@ mod tests {
             &rest_user,
             &identity_id,
             &allowed_repo,
+            false,
         )
         .unwrap();
         assert_eq!(verified["id"], "U_kgDOUser1");
         assert_eq!(verified["ownerId"], "U_kgDOUser1");
         assert_eq!(verified["repoId"], "repo:R_kgDOApp1");
+
+        // P16f: local CLI allows scoped default-branch force-push after scope verification,
+        // while remote MCP keeps rejecting it with github-default-force.
+        let force_main = json!({"tool": "git", "args": ["push", "--force", "origin", "main"]});
+        assert!(
+            verify_github_target(&route, &force_main, &rest_user, &identity_id, &allowed_repo, true).is_ok()
+        );
+        assert_eq!(
+            verify_github_target(&route, &force_main, &rest_user, &identity_id, &allowed_repo, false)
+                .unwrap_err()
+                .reason,
+            "github-default-force"
+        );
 
         let excluded_repo = json!({
             "id": 987654322,
@@ -1149,9 +1175,16 @@ mod tests {
                 &rest_user,
                 &identity_id,
                 &excluded_repo,
+                false,
             )
             .unwrap_err()
             .reason,
+            "cli-scope"
+        );
+        assert_eq!(
+            verify_github_target(&route, &force_main, &rest_user, &identity_id, &excluded_repo, true)
+                .unwrap_err()
+                .reason,
             "cli-scope"
         );
 
@@ -1169,6 +1202,7 @@ mod tests {
                 &rest_user,
                 &identity_id,
                 &transferred_repo,
+                false,
             )
             .unwrap_err()
             .reason,

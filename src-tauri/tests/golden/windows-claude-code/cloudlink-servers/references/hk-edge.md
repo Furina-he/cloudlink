@@ -33,7 +33,7 @@ PowerShell:
 `api.example.com`, `blog.example.com`
 
 ## Single-file transfer
-Only new destination paths, never overwrite, recurse, glob or resume. Upload is a write and binds the source digest; a changed source invalidates approval. Download refuses credential paths and follows no local links. Failure may leave remote partial data; do not delete user directories. The remote existence check is not an exclusive safe-publication guarantee.
+Only new destination paths, never overwrite, recurse, glob or resume. Upload is a write and binds the source digest; download follows no local links. Local CLI allows credential-file migration after user confirmation and tags the audit log; never write transferred secrets into shared memory or handoffs. Failure may leave remote partial data; do not delete user directories. The remote existence check is not an exclusive safe-publication guarantee.
 
     'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' put --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<localFile>' '<remoteFile>'
     'C:/Users/me/.cloudlink/bin/cloudlink-guard.exe' get --env 'windows' --asset 'ast_01JB3Q8Z6W' -- '<remoteFile>' '<localFile>'

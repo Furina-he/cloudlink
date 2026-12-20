@@ -84,13 +84,25 @@ fn self_test(policy: &Value) -> bool {
         return false;
     }
     let fixture = json!({"version":1,"resources":[{"id":"self-test","kind":"vps","handle":"cloudlink-self-test","mode":"confirm-changes","envIds":["windows"],"hosts":[],"criticalServices":[]}]});
-    let allow = guard_rules::evaluate(&fixture, "windows", "ssh -- cloudlink-self-test uptime");
-    let deny = guard_rules::evaluate(&fixture, "windows", "ssh -- cloudlink-self-test 'docker restart app'");
+    let allow = guard_rules::evaluate_for(
+        guard_rules::ExecutionChannel::LocalCli,
+        &fixture,
+        "windows",
+        "ssh -- cloudlink-self-test uptime",
+    );
+    let ask = guard_rules::evaluate_for(
+        guard_rules::ExecutionChannel::LocalCli,
+        &fixture,
+        "windows",
+        "ssh -- cloudlink-self-test 'docker restart app'",
+    );
     allow.len() == 1
         && allow[0].allowed
-        && deny.len() == 1
-        && !deny[0].allowed
-        && guard_rules::deny_output(&deny).is_some_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
+        && ask.len() == 1
+        && !ask[0].allowed
+        && guard_rules::local_hook_output(&ask)
+            .is_some_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "ask")
+        && guard_rules::deny_output(&ask).is_some_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
 }
 
 fn read_policy(root: &Path) -> std::io::Result<Value> {
@@ -166,15 +178,16 @@ fn run() -> i32 {
     let policy = read_policy(&root).unwrap_or(Value::Null);
     let protected = guard_rules::runtime_modification(&policy, command);
     let invalid_policy = !guard_rules::policy_valid(&policy) || command.len() > 65_536;
-    // Even for Auto-Ops, direct changes must use the scoped runner. A hook
-    // cannot distinguish a click from an automatic grant after returning ask.
+    // Direct managed calls ask on writes/high-risk/credentials and encourage the CloudLink runner
+    // for full execution logs; read-only queries pass silently, while scope/runtime violations stay hard-denied.
     let mut strict = policy.clone();
     if !invalid_policy && let Some(resources) = strict["resources"].as_array_mut() {
         for resource in resources {
             resource["mode"] = "confirm-changes".into();
         }
     }
-    let mut decisions = guard_rules::evaluate(&strict, &env_id, command);
+    let mut decisions =
+        guard_rules::evaluate_for(guard_rules::ExecutionChannel::LocalCli, &strict, &env_id, command);
     if decisions.is_empty() && !protected && !invalid_policy {
         return 0;
     }
@@ -201,7 +214,7 @@ fn run() -> i32 {
         });
     }
     for d in &mut decisions {
-        if guard_rules::reason_priority(d.reason_id) == 3 {
+        if guard_rules::is_local_hard_deny(d.reason_id) {
             continue;
         }
         if !valid
@@ -213,17 +226,29 @@ fn run() -> i32 {
         {
             d.allowed = false;
             d.reason_id = Some("execution-unavailable");
-        } else if !d.allowed {
-            d.reason_id = Some("execution-channel");
         }
     }
+    let hook_response = guard_rules::local_hook_output(&decisions);
+    let audit_decisions: Vec<guard_rules::Decision> = decisions
+        .iter()
+        .map(|d| {
+            if !d.allowed && !guard_rules::is_local_hard_deny(d.reason_id) {
+                guard_rules::Decision {
+                    allowed: true,
+                    ..d.clone()
+                }
+            } else {
+                d.clone()
+            }
+        })
+        .collect();
     let mut recorded = input.clone();
     if let Ok(snapshot) = &snapshot {
         recorded["_cloudlinkEpoch"] = snapshot["epoch"].clone();
     }
-    record(&root, &env_id, &recorded, command, &decisions);
-    if let Some(deny) = guard_rules::deny_output(&decisions)
-        && let Ok(mut output) = serde_json::to_vec(&deny)
+    record(&root, &env_id, &recorded, command, &audit_decisions);
+    if let Some(response) = hook_response
+        && let Ok(mut output) = serde_json::to_vec(&response)
     {
         output.push(b'\n');
         let _ = std::io::stdout().write_all(&output);

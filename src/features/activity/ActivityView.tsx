@@ -16,7 +16,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useDelayedFlag } from "@/hooks/use-delayed-flag"
 import { copy, ipcErrorText } from "@/lib/copy"
 import { dayKey, formatDateTime, formatDay, formatRelative } from "@/lib/format"
-import { operationStatus } from "@/lib/operation-status"
+import { operationRiskReason, operationStatus } from "@/lib/operation-status"
 import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
 import { useOperationStore } from "@/stores/operations"
@@ -35,6 +35,7 @@ function FeedRow({ op }: { op: Operation }) {
   })
   const denied = op.decision === "denied"
   const status = operationStatus(op)
+  const riskReason = operationRiskReason(op)
   const copyCommand = () =>
     void navigator.clipboard
       .writeText(op.command)
@@ -63,7 +64,7 @@ function FeedRow({ op }: { op: Operation }) {
         </span>
       </div>
       <span className="w-24 shrink-0 truncate text-xs text-muted-foreground">{name}</span>
-      <span className="flex w-36 shrink-0 items-center text-xs">
+      <span className="flex w-40 shrink-0 items-center text-xs">
         {denied ? (
           <Tooltip>
             <TooltipTrigger
@@ -84,6 +85,24 @@ function FeedRow({ op }: { op: Operation }) {
               </span>
             </TooltipTrigger>
             {op.reasonId && <TooltipContent>{copy.guardReason[op.reasonId]}</TooltipContent>}
+          </Tooltip>
+        ) : riskReason ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <span
+                  tabIndex={0}
+                  className="flex min-w-0 items-center rounded-sm text-fg-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              }
+            >
+              <StatusDot tone={status.tone === "off" ? "warn" : status.tone} />
+              <span className="truncate">
+                {status.text}
+                <span className="text-warning">{` · ${copy.feed.reasonShort(riskReason)}`}</span>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>{copy.guardReason[riskReason]}</TooltipContent>
           </Tooltip>
         ) : (
           <span className="flex min-w-0 items-center text-fg-2">

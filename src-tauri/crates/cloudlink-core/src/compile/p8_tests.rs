@@ -128,19 +128,18 @@ fn graded_entries_and_pauses_replace_legacy_tickets() {
         "`auto`",
         "`exec`",
         "`danger`",
-        "5 minutes",
-        "at most one start",
+        "monotonic",
+        "Always hard-denied",
         "Never replay unknown",
-        "never approves or resumes an old request",
-        "`paused`",
+        "Remote MCP",
     ] {
         assert!(execution.contains(phrase), "missing {phrase}");
     }
-    // 正文只留调用约定和一句指向；单次许可细节按需再读
+    assert!(!execution.contains("consent-stdio"));
+    // 正文只留调用约定和一句指向；本机确认细节按需再读
     for phrase in [
         "`references/execution.md`",
-        "`paused`",
-        "never resubmit it through another tool",
+        "monotonic",
         "maximum 3600",
         "No TTY",
         "confirm-changes",
@@ -149,7 +148,7 @@ fn graded_entries_and_pauses_replace_legacy_tickets() {
     ] {
         assert!(skill.contains(phrase), "missing {phrase}");
     }
-    assert!(!skill.contains("ownerToken") && !skill.contains("5 minutes"));
+    assert!(!skill.contains("ownerToken") && !skill.contains("5 minutes") && !skill.contains("mcp__cloudlink__change"));
     for file in &p.files {
         for phrase in [
             "exit 75",
@@ -167,7 +166,7 @@ fn graded_entries_and_pauses_replace_legacy_tickets() {
     }
     assert!(p.lint.is_empty(), "{:#?}", p.lint);
     assert!(p.budget.body_lines <= 60, "{}", p.budget.body_lines);
-    assert_eq!(render::TEMPLATE_VERSION, 13);
+    assert_eq!(render::TEMPLATE_VERSION, 14);
     assert!(render::HEALTH_CHECK.contains("Do not replace that entry with direct SSH"));
     let wsl = EnvId::parse("wsl:Ubuntu-24.04").unwrap();
     let p = preview(

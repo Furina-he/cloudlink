@@ -61,6 +61,26 @@ const cli = (i: number, assetId: string, at: string, [command, decision = "allow
 })
 
 export const operations: Operation[] = [
+  // P16f 本机放行的凭据迁移：执行成功但带风险标记，不误报为已拦截
+  {
+    id: "exec_p16f_cred_1",
+    requestId: "p16f_cred_1",
+    epoch: "mock-epoch",
+    assetId: "ast_hk_edge",
+    envId: "windows",
+    source: "runner",
+    checked: true,
+    at: ago(3 * MIN),
+    sessionId: "agy-migrate-1",
+    cwd: "C:\\Users\\me\\code\\blog",
+    command: "cp /opt/1panel/docker/compose/api/.env /srv/new-api/.env",
+    decision: "allowed",
+    executionState: "succeeded",
+    exitCode: 0,
+    durationMs: 420,
+    reasonId: "credential-read",
+    caller: { agent: "antigravity", provenance: "self-reported" },
+  },
   ...HK_TODAY.map((row, i) => op(i, "ast_hk_edge", "hk-edge", ago(5 * MIN + i * 2 * MIN), "windows", "C:\\Users\\me\\code\\blog", row)),
   ...HK_YESTERDAY.map((row, i) => op(20 + i, "ast_hk_edge", "hk-edge", ago(DAY + i * 7 * MIN), "windows", "C:\\Users\\me\\code\\api", row)),
   // sg-db 开着标准运维：普通重启放行

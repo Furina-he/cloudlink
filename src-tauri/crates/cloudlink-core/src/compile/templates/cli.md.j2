@@ -4,7 +4,7 @@
 
 ## Connect
 {% if execution %}
-Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Never print or export credentials:
+Use `query` for inspection. For changes, choose `auto`, `exec` or `danger` as described in `references/execution.md`. Use separate CLI arguments after `--`, without the provider binary or a shell wrapper. Confirm with the user before exporting secrets and never write credentials into shared memory or handoffs:
 
     {{ execution }}
 {% if execution_ps %}
@@ -65,7 +65,7 @@ PowerShell:
 | {{ r.name }} | {{ r.branch }} | {{ r.visibility }} |
 {% endfor %}
 
-Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch cannot be approved. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.
+Deleting repositories, exporting credentials, or force-pushing the default/unspecified branch are high-risk (`danger`) locally (confirm with the user first; still hard-denied over remote MCP) and still require an in-scope repository. Ordinary commits/pushes are not blanket-protected by CloudLink. Deployment relations are collected evidence, not additional authorization.
 {% if git %}
 For the specifically checked high-risk Git operations, use `--tool git` and explicit Git arguments/branch; the runner verifies the actual push remote and repository. This is not an arbitrary local-program runner:
 

@@ -409,9 +409,9 @@ export const copy = {
   mode: MODE_LABEL,
   modeHint: {
     "confirm-changes":
-      "查询直接执行，变更先问你。高危或目标明确但解析不明时仍需确认；凭据红线和目标不明一律拒绝。",
+      "查询直接执行，常规变更与高危/凭据操作先确认（Claude Code 走原生确认，其他本机 Agent 在对话中确认并审计）；账号或范围越界一律拒绝，远程接入保持严格确认与凭据红线。",
     "auto-ops":
-      "删除数据、关键服务、内容不可见的脚本、重启或关闭主机、修改防火墙、修改 SSH 配置或停止 sshd 先问你；其余变更直接执行。凭据红线和目标不明一律拒绝。",
+      "常规变更（含 heredoc 写配置）直接执行；删数据、关键服务、不透明脚本、重启、防火墙、SSH 配置与凭据操作仍走高危入口确认并标记审计；账号或范围越界一律拒绝，远程接入保持严格确认与凭据红线。",
   } satisfies Record<Mode, string>,
 
   /** 资源行和详情的连接状态（6.11 状态词表）。changed 仍是「未验证」，另附一句提示（F-106 AC4） */
@@ -487,7 +487,7 @@ export const copy = {
   /** 护栏拦下或标注的原因（8.6） */
   guardReason: {
     "read-only": "这项变更需要确认",
-    "credential-read": "读取凭据文件",
+    "credential-read": "读取或迁移凭据文件（本机需高危确认并标记审计，远程硬拒绝）",
     "volume-delete": "删除数据卷",
     "data-delete": "删除数据",
     "host-reboot": "重启或关闭主机",
@@ -496,7 +496,7 @@ export const copy = {
     "critical-service": "停止或删除标为「关键」的服务",
     "file-transfer": "文件上传需要确认",
     interactive: "不支持交互式登录",
-    "cli-env-export": "导出云平台 CLI 的凭据",
+    "cli-env-export": "导出云平台 CLI 凭据（本机需高危确认并标记审计，远程硬拒绝）",
     "cli-write": "这项云平台变更需要确认",
     "cli-destroy": "删库、删站或销毁云资源",
     "cli-account": "无法确认命令使用的是已绑定的云平台账号",
@@ -504,15 +504,15 @@ export const copy = {
     unparsed: "目标已确定，但命令未能明确解析",
     "execution-channel": "请通过 CloudLink 执行入口操作这项资源",
     "execution-entry-mismatch": "所选入口与操作风险不符，请按返回的建议核对入口。",
-    "execution-consent-unverified": "无法核实这次操作的单次许可，变更已暂停。请在已接入 CloudLink 的 Claude Code 交互窗口确认。已授权查询仍可使用。",
+    "execution-consent-unverified": "无法核实这次操作的单次许可，变更已暂停。远程接入需在支持交互确认的客户端核实后执行；已授权查询仍可使用。",
     "execution-rejected": "用户拒绝了本次操作。",
     "execution-cancelled": "用户已取消本次操作。",
     "execution-unavailable": "无法核实执行环境、策略或资源范围。",
     "runtime-protected": "不能结束或改写正在运行的命令检查",
     "cli-identity": "当前登录身份与资源绑定不符",
-    "github-repo-delete": "删除 GitHub 仓库不允许审批",
+    "github-repo-delete": "删除 GitHub 仓库（本机需高危确认并标记审计，远程硬拒绝）",
     "github-delete": "覆盖或删除仓库内容",
-    "github-default-force": "不允许强推默认分支或未明确指定的分支",
+    "github-default-force": "强推默认分支或未明确指定的分支（本机需高危确认并标记审计，远程硬拒绝）",
     "github-dangerous": "GitHub 仓库的高风险变更",
     "opaque-script": "内容不可见的脚本",
     "remote-unauthorized": "远程客户端未通过鉴权或已被撤销",
@@ -1639,7 +1639,7 @@ export const copy = {
     portsHint: "例如 127.0.0.1:8080->8080, 80->80/udp，多个用逗号分隔。",
     role: "角色",
     critical: "关键服务",
-    criticalHint: "停止、重启或删除关键服务属于高危操作。两档都要在 Agent 窗口核实单次许可。",
+    criticalHint: "停止、重启或删除关键服务属于高危操作。本机两档均需走 danger 入口并先向用户确认，远程接入仍需核实单次许可。",
     submitAdd: "添加服务",
     submitEdit: "保存修改",
   },
@@ -1647,7 +1647,7 @@ export const copy = {
   guardrails: {
     advisoryTitle: "红线是写给 Agent 的指令。",
     advisoryDescription:
-      "确认变更时，每次变更都要在 Agent 窗口确认。自动运维允许常规变更，高危操作仍需单次许可。无法核实许可时暂停，触及红线或目标不明时拒绝。退出桌面端后，本机执行入口继续检查。",
+      "本机优先在 Agent 端确认：Claude Code 通过护栏弹窗确认后直接执行；其他本机 Agent 按 Skill 约定在对话中确认，执行后记入脱敏审计并附风险标记。云账号、资源范围越界与运行态保护始终硬拦截；远程 MCP 继续要求可核实单次许可并保留凭据红线。",
     custom: "自定义红线",
     customHint: "在任何档位下都会写进详情文件，逐字输出，顺序与这里一致。",
     add: "添加红线",
@@ -1659,20 +1659,20 @@ export const copy = {
     /** PRD 5.5：编译产物中的英文原文 + 界面上的中文说明 */
     builtinRules: [
       {
-        text: "Never read or print credential files (.env, *.pem, *.key, id_*, /etc/shadow, ~/.ssh/) and never use docker inspect to view environment variables.",
-        note: "不读取、不输出凭据类文件，不用 docker inspect 查看环境变量",
+        text: "Before accessing, inspecting, or migrating credential files (.env, *.pem, *.key, id_*, /etc/shadow, ~/.ssh/, docker inspect, env, CLI secret exports), explain the target and risk to the user and get confirmation first. Never echo secrets unnecessarily, and never write secrets or credentials into this Skill, shared memory, or task handoffs.",
+        note: "访问、检查或迁移凭据类文件前先向用户说明目标与风险并确认；绝不将密钥写入 Skill、共享记忆或任务交接",
       },
       {
-        text: "Never ask for or record passwords, private keys or IP addresses; use the Connect entry in the resource's details file.",
-        note: "不询问、不记录密码、私钥或 IP；使用详情文件中指定的执行入口",
+        text: "Never ask for or record passwords, private keys or IP addresses in documentation; use the Connect entry in the resource's details file.",
+        note: "不在文档中询问或记录密码、私钥或 IP；使用详情文件中指定的执行入口",
       },
       {
         text: 'If a host does not match its details file, report the difference to the user instead of "fixing" the server to match the document.',
         note: "现场情况与文档不一致时，先向用户报告，不要自行「修正」服务器去迎合文档",
       },
       {
-        text: "If CloudLink's guard blocks a command, report it to the user; never try to work around the block with scripts, encoding or other tools.",
-        note: "命令被护栏拦下时告诉用户，不要设法绕过",
+        text: "If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.",
+        note: "命令因越界、账号不符或运行态保护被拦下时告诉用户，不要设法绕过",
       },
     ],
   },
@@ -2021,12 +2021,12 @@ export const copy = {
       "只撤掉 CloudLink 加的那一处设置，不再拦截可识别的直连命令。本机执行入口仍按资源模式检查。",
     removeConfirm: "移除护栏",
     removed: (env: string) => `已移除 ${env} 的护栏`,
-    /** 护栏规则页（PRD 6.6）：先讲拦什么，再讲确认变更时放行什么 */
-    intro: "退出桌面端后，本机执行入口仍会检查策略和资源范围。Claude Code 护栏还会检查可识别的直连命令。需要确认的变更在 Agent 窗口处理，无法核实单次许可时暂停。",
+    /** 护栏规则页（PRD 6.6、8.8.2 P16f）：明确区分 Claude Code 原生确认、其他本机 Agent 对话确认 + 审计，以及远程 MCP 严格规则 */
+    intro: "退出桌面端后，本机执行入口仍独立检查策略、云账号与资源范围。Claude Code 护栏会对需确认的命令和可识别的直连写操作弹出原生确认，允许后直接执行；其他本机 Agent 靠 Skill 对话确认并记录带风险标记的脱敏审计；远程 MCP 保持严格单次许可与凭据硬拒绝。",
     standardTitle: "两档都先问你",
     confirmTitle: "只在确认变更时先问你",
-    confirmRow: "其他变更，以及识别不了的命令",
-    confirmExamples: ["docker restart", "systemctl restart", "apt install", "sh -c …"],
+    confirmRow: "其他常规变更（含 heredoc 写配置），以及识别不了的命令",
+    confirmExamples: ["docker restart", "systemctl restart", "cat <<'EOF' > docker-compose.yml", "apt install", "sh -c …"],
     alwaysTitle: "任何档位都拦下",
     categoryCount: (n: number) => `${n} 类`,
     readOnlyTitle: "两档都直接执行查询",
@@ -2037,7 +2037,7 @@ export const copy = {
     readOnlyNote:
       "已识别的查看类命令直接执行。docker exec 和包装中的内容仍会检查，不支持交互式登录。",
     honest:
-      "确认变更：变更先问你。自动运维：只有上面第一组先问你，其余直接执行。红线与目标不明，两档都拒绝。不是安全沙箱。",
+      "确认变更：常规与高危变更先确认。自动运维：常规变更直接执行，高危与凭据操作仍走 danger 入口确认并标记审计。云账号/范围越界与运行态保护始终硬拦截；远程 MCP 对凭据、删仓库和默认分支强推保持硬拒绝。不是安全沙箱。",
     loading: "正在加载规则",
   },
 
@@ -2231,7 +2231,9 @@ export const copy = {
     "notes-dismissed": (p) =>
       `忽略了 ${v(p, "alias")} 的 ${v(p, "count")} 条 Agent 笔记`,
     "agent-op-allowed": (p) =>
-      `CloudLink 已放行 Agent 在 ${v(p, "alias")} 上提交的 \`${v(p, "command")}\``,
+      p?.reason
+        ? `CloudLink 已放行 Agent 在 ${v(p, "alias")} 上提交的 \`${v(p, "command")}\`（已标记风险）`
+        : `CloudLink 已放行 Agent 在 ${v(p, "alias")} 上提交的 \`${v(p, "command")}\``,
     "agent-op-denied": (p) =>
       p?.reason === "execution-consent-unverified"
         ? `无法核实单次许可，已暂停 ${v(p, "alias")} 上的 \`${v(p, "command")}\``
@@ -2561,10 +2563,24 @@ export const copy = {
         "cli-write": "需确认",
         "file-transfer": "需确认",
         interactive: "需确认",
-        "credential-read": "读取凭据",
+        "credential-read": "凭据操作",
         "cli-env-export": "导出凭据",
+        "volume-delete": "删数据卷",
+        "data-delete": "删除数据",
+        "cli-destroy": "销毁云资源",
+        "host-reboot": "重启主机",
+        firewall: "修改防火墙",
+        "ssh-config": "SSH 配置",
+        "critical-service": "关键服务",
+        "opaque-script": "不透明脚本",
+        "github-repo-delete": "删除仓库",
+        "github-default-force": "强推默认分支",
+        "github-delete": "仓库删除",
+        "github-dangerous": "仓库高危",
+        "runtime-protected": "运行态保护",
         "cli-account": "账号不符",
         "cli-scope": "超出范围",
+        "cli-identity": "身份不符",
         "execution-entry-mismatch": "入口不符",
         "execution-consent-unverified": "未核实许可",
         "execution-rejected": "已拒绝",

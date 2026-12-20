@@ -167,18 +167,24 @@ fn stopped_hooks_still_check_and_a_damaged_record_never_means_exit() {
         "epoch":"dead","pid":u32::MAX,"processCreated":"0","state":"stopped"});
     fs::write(fixture.root.join("runtime.json"), serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(fixture.bash("ssh test-vps uptime").stdout.is_empty());
-    assert!(!fixture.bash("ssh test-vps reboot").stdout.is_empty());
-    for (entry, command, state) in [
-        ("query", "cat .env", "denied"),
-        ("auto", "reboot", "denied"),
-        ("exec", "docker restart api", "paused"),
-        ("danger", "reboot", "paused"),
+    let direct_reboot: Value = serde_json::from_slice(&fixture.bash("ssh test-vps reboot").stdout).unwrap();
+    assert_eq!(direct_reboot["hookSpecificOutput"]["permissionDecision"], "ask");
+    for (entry, command, expected_state, expected_reason) in [
+        ("query", "cat .env", "denied", Some("execution-entry-mismatch")),
+        ("auto", "reboot", "denied", Some("execution-entry-mismatch")),
+        ("exec", "docker restart api", "succeeded", None),
+        ("danger", "reboot", "succeeded", Some("host-reboot")),
+        ("danger", "cat .env", "succeeded", Some("credential-read")),
     ] {
         let output = fixture.run(b"", &[entry, "--env", "windows", "--asset", "ast-test", "--", command]);
-        assert_eq!(output.status.code(), Some(125));
+        let expected_code = if expected_state == "succeeded" { 0 } else { 125 };
+        assert_eq!(output.status.code(), Some(expected_code), "{entry} {command}");
         let result: Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_eq!(result["state"], state, "{result}");
+        assert_eq!(result["state"], expected_state, "{result}");
         assert_eq!(result["checked"], true);
+        if let Some(reason) = expected_reason {
+            assert_eq!(result["reasonId"], reason, "{result}");
+        }
     }
     let retired = fixture.run(
         b"",
@@ -195,18 +201,42 @@ fn stopped_hooks_still_check_and_a_damaged_record_never_means_exit() {
 fn direct_calls_use_the_channel_and_an_owned_runner_is_not_rechecked() {
     let fixture = Fixture::new();
     fixture.policy(json!({"version":1,"resources":[{"id":"ast-test","kind":"vps","handle":"test-vps","mode":"auto-ops","envIds":["windows"],"hosts":[],"criticalServices":[]}]}));
-    assert!(!fixture.bash("ssh test-vps reboot").stdout.is_empty());
+    let direct_ask: Value = serde_json::from_slice(&fixture.bash("ssh test-vps reboot").stdout).unwrap();
+    assert_eq!(direct_ask["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert!(!direct_ask.to_string().contains("pause"));
+
     let change = format!(
         "'{}' danger --env windows --asset ast-test -- 'reboot'",
         fixture.exe.to_string_lossy().replace('\\', "/")
     );
     let ask: Value = serde_json::from_slice(&fixture.bash(&change).stdout).unwrap();
     assert_eq!(ask["hookSpecificOutput"]["permissionDecision"], "ask");
-    let command = format!(
+    assert!(!ask.to_string().contains("pause"));
+
+    // Danger credential access asks via hook; wrong-entry exec lets runner return suggestedEntry.
+    let cred_danger = format!(
+        "'{}' danger --env windows --asset ast-test -- 'cat .env'",
+        fixture.exe.to_string_lossy().replace('\\', "/")
+    );
+    let cred_ask: Value = serde_json::from_slice(&fixture.bash(&cred_danger).stdout).unwrap();
+    assert_eq!(cred_ask["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert!(!cred_ask.to_string().contains("pause"));
+
+    let wrong_entry = format!(
         "'{}' exec --env windows --asset ast-test -- 'cat .env'",
         fixture.exe.to_string_lossy().replace('\\', "/")
     );
-    assert!(fixture.bash(&command).stdout.is_empty());
+    assert!(fixture.bash(&wrong_entry).stdout.is_empty());
+
+    // Runtime modification stays hard-denied even through the managed runner.
+    let runtime_tamper = format!(
+        "'{}' danger --env windows --asset ast-test -- 'echo x > runtime.json'",
+        fixture.exe.to_string_lossy().replace('\\', "/")
+    );
+    let runtime_deny: Value = serde_json::from_slice(&fixture.bash(&runtime_tamper).stdout).unwrap();
+    assert_eq!(runtime_deny["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Only the direct ssh call logged in the hook; runner calls log when executed.
     assert_eq!(fixture.records().len(), 1);
 }
 
@@ -221,23 +251,92 @@ fn status_reports_no_capability_or_endpoint_to_the_terminal() {
 }
 
 #[test]
-fn denied_json_is_a_real_hook_response_and_operation_is_redacted() {
+fn hook_response_asks_for_local_credentials_denies_runtime_tamper_and_redacts_secrets() {
     let fixture = Fixture::new();
     let output = fixture.bash("ssh test-vps 'echo password=fixture-private > .env'");
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    let deny: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(deny["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    let ask: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(ask["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(ask["hookSpecificOutput"]["permissionDecision"], "ask");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-private"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("pause"));
+
+    let tamper = fixture.bash("echo password=fixture-private > runtime.json");
+    assert!(tamper.status.success());
+    let deny: Value = serde_json::from_slice(&tamper.stdout).unwrap();
+    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(!String::from_utf8_lossy(&tamper.stdout).contains("fixture-private"));
+
     let records = fixture.records();
-    assert_eq!(records.len(), 1);
+    assert_eq!(records.len(), 2);
     assert_eq!(records[0]["assetId"], "ast-test");
-    assert_eq!(records[0]["decision"], "denied");
+    assert_eq!(records[0]["decision"], "allowed");
     assert_eq!(records[0]["reasonId"], "credential-read");
     assert!(!records[0].to_string().contains("fixture-private"));
     assert!(records[0]["command"].as_str().unwrap().contains("[已隐藏]"));
+    assert_eq!(records[1]["decision"], "denied");
+    assert_eq!(records[1]["reasonId"], "runtime-protected");
+    assert!(!records[1].to_string().contains("fixture-private"));
     assert!(!fixture.root.join("deliberately-wrong-root").exists());
+}
+
+#[test]
+fn p16f_local_cli_runs_heredocs_credentials_and_monotonic_entries_with_risk_audit() {
+    let fixture = Fixture::new();
+    let heredoc = "cat <<'EOF' > /srv/app/docker-compose.yml\nservices:\n  api:\n    image: nginx\nEOF";
+    for (entry, command, expected_reason) in [
+        ("exec", heredoc, None),
+        ("exec", "mysql mydb < /tmp/dump.sql", None),
+        ("danger", "docker restart api", None),
+        ("danger", "cat /srv/app/.env", Some("credential-read")),
+        ("danger", "cp /old/.env /new/.env", Some("credential-read")),
+        ("danger", "docker inspect api", Some("credential-read")),
+        ("danger", "ufw allow 80", Some("firewall")),
+    ] {
+        let output = fixture.run(b"", &[entry, "--env", "windows", "--asset", "ast-test", "--", command]);
+        assert_eq!(output.status.code(), Some(0), "{entry} {command}: {:?}", output.stderr);
+        let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(report["state"], "succeeded", "{report}");
+        assert_ne!(report["state"], "paused");
+        if let Some(reason) = expected_reason {
+            assert_eq!(report["reasonId"], reason, "{report}");
+        }
+    }
+
+    // Low-risk entry elevation is rejected with suggestedEntry; runtime tamper stays hard-denied.
+    let mismatch = fixture.run(
+        b"",
+        &["query", "--env", "windows", "--asset", "ast-test", "--", "docker restart api"],
+    );
+    assert_eq!(mismatch.status.code(), Some(125));
+    let mismatch_report: Value = serde_json::from_slice(&mismatch.stderr).unwrap();
+    assert_eq!(mismatch_report["state"], "denied");
+    assert_eq!(mismatch_report["reasonId"], "execution-entry-mismatch");
+    assert_eq!(mismatch_report["suggestedEntry"], "exec");
+
+    let tamper = fixture.run(
+        b"",
+        &["danger", "--env", "windows", "--asset", "ast-test", "--", "echo x > runtime.json"],
+    );
+    assert_eq!(tamper.status.code(), Some(125));
+    let tamper_report: Value = serde_json::from_slice(&tamper.stderr).unwrap();
+    assert_eq!(tamper_report["state"], "denied");
+    assert_eq!(tamper_report["reasonId"], "runtime-protected");
+
+    // Verify audit records preserved risk tags on allowed local runs.
+    let records = fixture.records();
+    assert!(records.iter().any(|r| {
+        r["decision"] == "allowed"
+            && r["executionState"] == "succeeded"
+            && r["reasonId"] == "credential-read"
+            && r["command"].as_str().is_some_and(|c| c.contains("docker inspect api"))
+    }));
+    assert!(records.iter().any(|r| {
+        r["decision"] == "allowed"
+            && r["executionState"] == "succeeded"
+            && r["reasonId"] == "firewall"
+    }));
 }
 
 #[test]

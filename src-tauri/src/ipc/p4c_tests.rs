@@ -587,9 +587,15 @@ fn shared_rule_catalog_matches_the_frontend_guard_contract() {
     assert!(!rules.read_only_allow.is_empty());
     assert!(
         rules
-            .always_deny
+            .standard_deny
             .iter()
             .any(|r| r.id == crate::model::guard::GuardReasonId::CliEnvExport)
+    );
+    assert!(
+        rules
+            .always_deny
+            .iter()
+            .any(|r| r.id == crate::model::guard::GuardReasonId::CliScope)
     );
 }
 

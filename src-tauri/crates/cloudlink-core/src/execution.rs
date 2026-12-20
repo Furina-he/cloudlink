@@ -1,10 +1,14 @@
 //! A launch is scoped to one in-process request. No serialized input conveys consent.
 use std::time::{Duration, Instant};
 
-use guard_rules::{evaluate_execution, reason_priority, runtime};
+use guard_rules::{
+    ExecutionChannel, evaluate_execution_for, is_risk_reason, reason_priority_for, runtime,
+};
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Eq)]
+pub use guard_rules::ExecutionChannel as Channel;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Deny(String),
     WrongEntry(&'static str),
@@ -12,7 +16,27 @@ pub enum Decision {
     Allow,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub decision: Decision,
+    pub risk_reason: Option<String>,
+}
+
+fn entry_rank(entry: &str) -> Option<u8> {
+    match entry {
+        "query" => Some(0),
+        "auto" => Some(1),
+        "exec" => Some(2),
+        "danger" => Some(3),
+        _ => None,
+    }
+}
+
 pub fn decide(policy: &Value, input: &Value) -> Decision {
+    decide_for(ExecutionChannel::RemoteMcp, policy, input).decision
+}
+
+pub fn decide_for(channel: ExecutionChannel, policy: &Value, input: &Value) -> Verdict {
     let kind = input["kind"].as_str().unwrap_or_default();
     let entry = input["entry"].as_str().unwrap_or_default();
     let Some(args) = input["args"].as_array().and_then(|args| {
@@ -20,21 +44,36 @@ pub fn decide(policy: &Value, input: &Value) -> Decision {
             .map(|arg| arg.as_str().map(String::from))
             .collect::<Option<Vec<_>>>()
     }) else {
-        return Decision::Deny("execution-input-invalid".into());
+        return Verdict {
+            decision: Decision::Deny("execution-input-invalid".into()),
+            risk_reason: None,
+        };
     };
-    let evaluate = |resource: &Value| evaluate_execution(resource, kind, &args, input["tool"].as_str());
+    let evaluate = |resource: &Value| evaluate_execution_for(channel, resource, kind, &args, input["tool"].as_str());
     let actual = evaluate(policy);
     if actual["decision"] == "deny" {
-        return Decision::Deny(actual["reasonId"].as_str().unwrap_or("execution-input-invalid").into());
+        return Verdict {
+            decision: Decision::Deny(actual["reasonId"].as_str().unwrap_or("execution-input-invalid").into()),
+            risk_reason: None,
+        };
     }
     if kind != "exec" {
-        return if kind != entry {
-            Decision::Deny("execution-input-invalid".into())
-        } else if actual["decision"] == "allow" {
+        if kind != entry {
+            return Verdict {
+                decision: Decision::Deny("execution-input-invalid".into()),
+                risk_reason: None,
+            };
+        }
+        let risk_reason = actual["reasonId"]
+            .as_str()
+            .filter(|reason| is_risk_reason(reason))
+            .map(String::from);
+        let decision = if actual["decision"] == "allow" {
             Decision::Allow
         } else {
             Decision::Confirm
         };
+        return Verdict { decision, risk_reason };
     }
     // Strict rules identify queries. Auto-Ops also scans otherwise opaque commands
     // for destructive actions. Neither mode can downgrade a hard denial.
@@ -43,17 +82,26 @@ pub fn decide(policy: &Value, input: &Value) -> Decision {
     other["mode"] = if auto { "confirm-changes" } else { "auto-ops" }.into();
     let alternate = evaluate(&other);
     if alternate["decision"] == "deny" {
-        return Decision::Deny(
-            alternate["reasonId"]
-                .as_str()
-                .unwrap_or("execution-input-invalid")
-                .into(),
-        );
+        return Verdict {
+            decision: Decision::Deny(
+                alternate["reasonId"]
+                    .as_str()
+                    .unwrap_or("execution-input-invalid")
+                    .into(),
+            ),
+            risk_reason: None,
+        };
     }
     let strict = if auto { &alternate } else { &actual };
     let danger = [&actual, &alternate]
         .iter()
-        .any(|d| reason_priority(d["reasonId"].as_str()) == 2);
+        .any(|d| reason_priority_for(channel, d["reasonId"].as_str()) == 2);
+    let risk_reason = [&actual, &alternate]
+        .iter()
+        .filter_map(|d| d["reasonId"].as_str())
+        .filter(|reason| is_risk_reason(reason))
+        .max_by_key(|reason| reason_priority_for(channel, Some(reason)))
+        .map(String::from);
     let required = if danger {
         "danger"
     } else if strict["decision"] == "allow" && actual["decision"] == "allow" {
@@ -63,14 +111,37 @@ pub fn decide(policy: &Value, input: &Value) -> Decision {
     } else {
         "exec"
     };
-    if entry != required {
-        return Decision::WrongEntry(required);
+    match channel {
+        ExecutionChannel::RemoteMcp => {
+            if entry != required {
+                return Verdict {
+                    decision: Decision::WrongEntry(required),
+                    risk_reason,
+                };
+            }
+        }
+        ExecutionChannel::LocalCli => {
+            let Some(actual_rank) = entry_rank(entry) else {
+                return Verdict {
+                    decision: Decision::Deny("execution-input-invalid".into()),
+                    risk_reason: None,
+                };
+            };
+            let required_rank = entry_rank(required).expect("valid required entry");
+            if actual_rank < required_rank {
+                return Verdict {
+                    decision: Decision::WrongEntry(required),
+                    risk_reason,
+                };
+            }
+        }
     }
-    if matches!(required, "exec" | "danger") {
+    let decision = if matches!(required, "exec" | "danger") {
         Decision::Confirm
     } else {
         Decision::Allow
-    }
+    };
+    Verdict { decision, risk_reason }
 }
 
 /// Only a trusted host adapter can supply a fresh affirmative answer. A prompt,
@@ -100,6 +171,17 @@ impl Launch {
         input: &Value,
         verify: impl FnOnce(&str, &Value, &Value) -> Consent,
     ) -> Result<Self, Decision> {
+        Self::authorize_for(ExecutionChannel::RemoteMcp, request, session, manifest, input, verify)
+    }
+
+    pub fn authorize_for(
+        channel: ExecutionChannel,
+        request: &str,
+        session: &Value,
+        manifest: &Value,
+        input: &Value,
+        verify: impl FnOnce(&str, &Value, &Value) -> Consent,
+    ) -> Result<Self, Decision> {
         let route = guard_rules::routes::select(
             manifest,
             input["assetId"].as_str().unwrap_or_default(),
@@ -115,8 +197,9 @@ impl Launch {
             return Err(Decision::Deny("execution-unavailable".into()));
         }
         let deadline = Instant::now() + Duration::from_secs(300);
-        match decide(&route["policy"], input) {
+        match decide_for(channel, &route["policy"], input).decision {
             Decision::Allow => (),
+            Decision::Confirm if channel == ExecutionChannel::LocalCli => (),
             Decision::Confirm => match verify(request, &route, input) {
                 Consent::Once => (),
                 Consent::Unverified => return Err(Decision::Confirm),
@@ -277,5 +360,155 @@ mod tests {
         let mut revised = manifest.clone();
         revised["revision"] = 10.into();
         assert!(permit().consume("first", &session, &revised, &input).is_err());
+    }
+
+    #[test]
+    fn p16f_local_cli_enforces_monotonic_entries_non_blocking_launch_and_risk_reasons() {
+        let server_confirm = json!({"mode":"confirm-changes","kind":"vps","criticalServices":["gateway"]});
+        let server_auto = json!({"mode":"auto-ops","kind":"vps","criticalServices":["gateway"]});
+
+        // Lower-risk entry cannot smuggle higher-risk operations.
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_confirm,
+                &json!({"kind":"exec","entry":"query","args":["docker restart api"]})
+            )
+            .decision,
+            Decision::WrongEntry("exec")
+        );
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_auto,
+                &json!({"kind":"exec","entry":"auto","args":["cat .env"]})
+            )
+            .decision,
+            Decision::WrongEntry("danger")
+        );
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_auto,
+                &json!({"kind":"exec","entry":"exec","args":["ufw allow 80"]})
+            )
+            .decision,
+            Decision::WrongEntry("danger")
+        );
+
+        // Monotonic higher-risk entries succeed without WrongEntry.
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_confirm,
+                &json!({"kind":"exec","entry":"danger","args":["docker restart api"]})
+            )
+            .decision,
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_auto,
+                &json!({"kind":"exec","entry":"exec","args":["docker restart api"]})
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // Heredoc and input redirects classify as routine changes locally.
+        let heredoc = "cat <<'EOF' > /srv/app/docker-compose.yml\nservices:\n  api:\n    image: nginx\nEOF";
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_auto,
+                &json!({"kind":"exec","entry":"auto","args":[heredoc]})
+            )
+            .decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            decide_for(
+                ExecutionChannel::LocalCli,
+                &server_confirm,
+                &json!({"kind":"exec","entry":"exec","args":["mysql mydb < dump.sql"]})
+            )
+            .decision,
+            Decision::Confirm
+        );
+
+        // Credential reads, docker inspect, put/get on .env carry risk_reason and never hard-deny locally.
+        for cmd in ["cat .env", "cp .env .env.bak", "docker inspect api"] {
+            let v = decide_for(
+                ExecutionChannel::LocalCli,
+                &server_auto,
+                &json!({"kind":"exec","entry":"danger","args":[cmd]}),
+            );
+            assert_eq!(v.decision, Decision::Confirm);
+            assert_eq!(v.risk_reason.as_deref(), Some("credential-read"));
+        }
+        for kind in ["put", "get"] {
+            let v = decide_for(
+                ExecutionChannel::LocalCli,
+                &server_auto,
+                &json!({"kind":kind,"entry":kind,"args":["/srv/.env","/tmp/local.env"]}),
+            );
+            assert_eq!(v.decision, Decision::Confirm);
+            assert_eq!(v.risk_reason.as_deref(), Some("credential-read"));
+        }
+
+        // Launch::authorize_for(LocalCli) succeeds without pausing on Confirm,
+        // while Launch::authorize (RemoteMcp) still pauses on Consent::Unverified.
+        let session = json!({"state":"stopped","epoch":"one"});
+        let manifest = json!({
+            "revision": 2,
+            "resources": [{
+                "kind": "vps",
+                "assetId": "a1",
+                "envId": "windows",
+                "policy": server_confirm,
+                "enabled": true
+            }]
+        });
+        let danger_input = json!({
+            "kind":"exec","entry":"danger","envId":"windows","assetId":"a1",
+            "args":["cat .env"],"cwd":"D:/fixture","timeoutSec":90
+        });
+        assert!(
+            Launch::authorize_for(
+                ExecutionChannel::LocalCli,
+                "req_local",
+                &session,
+                &manifest,
+                &danger_input,
+                |_, _, _| Consent::Unverified,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            Launch::authorize("req_remote", &session, &manifest, &danger_input, |_, _, _| Consent::Once),
+            Err(Decision::Deny(ref reason)) if reason == "credential-read"
+        ));
+
+        let exec_input = json!({
+            "kind":"exec","entry":"exec","envId":"windows","assetId":"a1",
+            "args":["docker restart api"],"cwd":"D:/fixture","timeoutSec":90
+        });
+        assert!(
+            Launch::authorize_for(
+                ExecutionChannel::LocalCli,
+                "req_local_exec",
+                &session,
+                &manifest,
+                &exec_input,
+                |_, _, _| Consent::Unverified,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            Launch::authorize("req_remote_exec", &session, &manifest, &exec_input, |_, _, _| Consent::Unverified)
+                .err(),
+            Some(Decision::Confirm)
+        );
     }
 }

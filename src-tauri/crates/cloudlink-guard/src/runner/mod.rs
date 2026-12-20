@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use cloudlink_core::execution::{self, Consent, Decision, Launch};
-use guard_rules::{routes, runtime};
+use guard_rules::{ExecutionChannel, routes, runtime};
 use serde_json::{Value, json};
 
 #[derive(Debug)]
@@ -268,8 +268,30 @@ fn audit(
             "execution-entry-mismatch"
             | "execution-consent-unverified"
             | "execution-rejected"
-            | "execution-cancelled" => reason,
-            reason if guard_rules::reason_priority(Some(reason)) == 3 && reason != "execution-input-invalid" => reason,
+            | "execution-cancelled"
+            | "execution-channel"
+            | "runtime-protected"
+            | "cli-account"
+            | "cli-scope"
+            | "cli-identity"
+            | "credential-read"
+            | "cli-env-export"
+            | "github-repo-delete"
+            | "github-default-force"
+            | "github-delete"
+            | "github-dangerous"
+            | "volume-delete"
+            | "data-delete"
+            | "cli-destroy"
+            | "host-reboot"
+            | "firewall"
+            | "ssh-config"
+            | "critical-service"
+            | "opaque-script"
+            | "file-transfer"
+            | "read-only"
+            | "cli-write"
+            | "unparsed" => reason,
             _ => "execution-unavailable",
         }
         .into();
@@ -287,6 +309,7 @@ struct Request<'a> {
     route: &'a Value,
     input: &'a Value,
     id: &'a str,
+    local_cli: bool,
 }
 
 impl Request<'_> {
@@ -297,6 +320,7 @@ impl Request<'_> {
             route,
             input,
             id,
+            local_cli,
             ..
         } = *self;
         if input["kind"] == "put"
@@ -304,7 +328,9 @@ impl Request<'_> {
         {
             return Err(Error::new("execution-input-changed"));
         }
-        if route["provider"] == "github" && input["identity"] != process::github_preflight(manifest, route, input)? {
+        if route["provider"] == "github"
+            && input["identity"] != process::github_preflight(manifest, route, input, local_cli)?
+        {
             return Err(Error::new("execution-identity-changed"));
         }
         let latest = routes::load(root)?;
@@ -312,7 +338,7 @@ impl Request<'_> {
         launch.consume(id, &session, &latest, input).map_err(Error::new)
     }
 
-    fn perform(&self, launch: Launch, host: Option<&consent::Host<'_>>) -> process::Finished {
+    fn perform(&self, launch: Launch, host: Option<&consent::Host<'_>>, risk_reason: Option<&str>) -> process::Finished {
         let Self {
             root,
             session,
@@ -320,6 +346,7 @@ impl Request<'_> {
             route,
             input,
             id,
+            ..
         } = *self;
         let now = Instant::now();
         let result = (|| {
@@ -336,7 +363,7 @@ impl Request<'_> {
                     state: "unknown",
                     ..Default::default()
                 };
-                audit(root, input, id, epoch(session), &unknown, "allowed", None);
+                audit(root, input, id, epoch(session), &unknown, "allowed", risk_reason);
                 Ok(())
             };
             let timeout = Duration::from_secs(input["timeoutSec"].as_u64().unwrap_or(90));
@@ -404,27 +431,65 @@ fn resolve(manifest: &Value, input: &Value) -> Result<Value> {
 
 pub(super) fn hook_prompt(root: &Path, args: &[String]) -> Option<Value> {
     let parsed = parse(args).ok()?;
-    let input = &parsed.input;
-    if !matches!(input["entry"].as_str(), Some("exec" | "danger" | "put")) {
+    if parsed.status {
         return None;
     }
+    let input = &parsed.input;
     let manifest = routes::load(root).ok()?;
     let route = resolve(&manifest, input).ok()?;
-    if execution::decide(&route["policy"], input) != Decision::Confirm {
-        return None;
+    let verdict = execution::decide_for(ExecutionChannel::LocalCli, &route["policy"], input);
+    let handle = crate::safe_text(route["handle"].as_str()?, 256);
+    let env_id = crate::safe_text(input["envId"].as_str()?, 256);
+    match verdict.decision {
+        Decision::Deny(reason) if guard_rules::is_local_hard_deny(Some(reason.as_str())) => {
+            let explain = match reason.as_str() {
+                "cli-account" => "The cloud account does not match this configured resource.",
+                "cli-scope" => "The requested target is outside the configured CloudLink scope.",
+                "cli-identity" => "Changing CLI login identity is not allowed.",
+                "runtime-protected" => "Modifying CloudLink runtime or policy files is forbidden.",
+                _ => "Blocked by CloudLink guard.",
+            };
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": format!("CloudLink · {handle} · {env_id}. {explain} Do not bypass this block."),
+                }
+            }))
+        }
+        Decision::Confirm => {
+            let impact = match verdict.risk_reason.as_deref() {
+                Some("credential-read" | "cli-env-export") => {
+                    "High-risk credential access or transfer. Confirm the target and never write secrets into memory or handoffs."
+                }
+                Some("github-repo-delete") => {
+                    "High-risk GitHub repository deletion. Verify the repository name before allowing."
+                }
+                Some("github-default-force") => {
+                    "High-risk force-push to the default or unspecified branch. Verify branch impact before allowing."
+                }
+                Some(_) => "High-risk change. Check service impact and potential data loss before allowing.",
+                None if input["entry"] == "danger" => {
+                    "High-risk change. Check service impact and potential data loss before allowing."
+                }
+                None if input["kind"] == "put" => {
+                    "Single-file upload to the remote host. Review paths before allowing."
+                }
+                None => "This operation changes the resource. Review target and command before allowing.",
+            };
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": format!("CloudLink · {handle} · {env_id}. {impact}"),
+                }
+            }))
+        }
+        _ => None,
     }
-    let impact = if input["entry"] == "danger" {
-        "High-risk change. Check service impact and potential data loss."
-    } else {
-        "This operation changes the resource."
-    };
-    Some(
-        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask",
-        "permissionDecisionReason":format!("CloudLink · {} · {}. {impact} Shell approval alone will pause. Use the CloudLink change tool in an interactive session for verified approval.",crate::safe_text(route["handle"].as_str()?,256),crate::safe_text(input["envId"].as_str()?,256))}}),
-    )
 }
 
-fn prepare(manifest: &Value, route: &Value, parsed: &mut Parsed) -> Result<()> {
+fn prepare(manifest: &Value, route: &Value, parsed: &mut Parsed, local_cli: bool) -> Result<()> {
     if ["put", "get"].contains(&parsed.input["kind"].as_str().unwrap_or_default()) {
         let index = if parsed.input["kind"] == "put" { 0 } else { 1 };
         let value = parsed.input["args"][index]
@@ -450,7 +515,7 @@ fn prepare(manifest: &Value, route: &Value, parsed: &mut Parsed) -> Result<()> {
         parsed.input["inputDigest"] = Value::String(transfer::input_digest(manifest, route, &parsed.input)?);
     }
     if route["provider"] == "github" {
-        parsed.input["identity"] = process::github_preflight(manifest, route, &parsed.input)?;
+        parsed.input["identity"] = process::github_preflight(manifest, route, &parsed.input, local_cli)?;
     }
     Ok(())
 }
@@ -476,17 +541,23 @@ fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) ->
     let route = resolve(&manifest, &parsed.input)?;
     let mut suggested = None;
     let mut reason = None;
-    let action = execution::decide(&route["policy"], &parsed.input);
+    let local_cli = host.is_none();
+    let channel = if local_cli {
+        ExecutionChannel::LocalCli
+    } else {
+        ExecutionChannel::RemoteMcp
+    };
+    let verdict = execution::decide_for(channel, &route["policy"], &parsed.input);
     // Never read a transfer source or start a metadata client for a red line,
     // a wrong entry, or an operation with no available consent channel.
-    if host.is_some() && action == Decision::Allow {
+    if host.is_some() && verdict.decision == Decision::Allow {
         return Err(Error::new("execution-entry-mismatch"));
     }
-    if action == Decision::Allow || action == Decision::Confirm && host.is_some() {
-        prepare(&manifest, &route, &mut parsed)?;
+    if matches!(verdict.decision, Decision::Allow | Decision::Confirm) {
+        prepare(&manifest, &route, &mut parsed, local_cli)?;
     }
     let input = &parsed.input;
-    let verified = Launch::authorize(&id, &session, &manifest, input, |id, route, input| {
+    let verified = Launch::authorize_for(channel, &id, &session, &manifest, input, |id, route, input| {
         host.map_or(Consent::Unverified, |host| host.confirm(id, route, input))
     });
     let (decision, output) = match verified {
@@ -498,8 +569,9 @@ fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) ->
                 route: &route,
                 input,
                 id: &id,
+                local_cli,
             };
-            ("allowed", request.perform(launch, host))
+            ("allowed", request.perform(launch, host, verdict.risk_reason.as_deref()))
         }
         Err(block) => {
             let mut state = "denied";
@@ -528,7 +600,11 @@ fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) ->
             )
         }
     };
-    let detail = reason.as_deref().or(output.reason);
+    let detail = reason.as_deref().or(output.reason).or(if decision == "allowed" {
+        verdict.risk_reason.as_deref()
+    } else {
+        None
+    });
     audit(root, input, &id, epoch(&session), &output, decision, detail);
     let mut report = json!({"source":"cloudlink","checked":true,"requestId":id,"operationId":format!("exec_{id}"),"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":detail});
     if host.is_some() {

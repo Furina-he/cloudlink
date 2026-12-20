@@ -11,8 +11,8 @@ mod shell;
 mod ssh;
 
 pub use execution::{
-    evaluate_execution, managed_runner_args, managed_runner_invocation, priority as reason_priority,
-    runtime_modification,
+    ExecutionChannel, evaluate_execution, evaluate_execution_for, is_risk_reason, managed_runner_args,
+    managed_runner_invocation, priority as reason_priority, priority_for as reason_priority_for, runtime_modification,
 };
 
 /// Fixed check used by the runner to supply `--force` only to approved destructive
@@ -111,14 +111,15 @@ fn matches_host(resource: &Value, host: &str) -> bool {
         })
 }
 
-fn push(out: &mut Vec<Decision>, resource: &Value, reason_id: Option<&'static str>) {
-    // An inline hook cannot grant the runner's one-time approval. Unknown
-    // commands remain blocked here and the installed hook directs them to exec.
+fn push_for(channel: ExecutionChannel, out: &mut Vec<Decision>, resource: &Value, reason_id: Option<&'static str>) {
     let allowed = reason_id.is_none();
     let asset_id = resource["id"].as_str().unwrap_or_default();
     if let Some(existing) = out.iter_mut().find(|d| d.asset_id == asset_id) {
         // One log per resource per Bash call. A denial wins over every allowance.
-        if !allowed && (existing.allowed || execution::priority(reason_id) > execution::priority(existing.reason_id)) {
+        if !allowed
+            && (existing.allowed
+                || execution::priority_for(channel, reason_id) > execution::priority_for(channel, existing.reason_id))
+        {
             existing.allowed = allowed;
             existing.reason_id = reason_id;
         }
@@ -132,7 +133,15 @@ fn push(out: &mut Vec<Decision>, resource: &Value, reason_id: Option<&'static st
     }
 }
 
-fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, depth: usize, out: &mut Vec<Decision>) {
+fn inspect(
+    channel: ExecutionChannel,
+    resources: &[Value],
+    env_id: &str,
+    text: &str,
+    outer_unsafe: bool,
+    depth: usize,
+    out: &mut Vec<Decision>,
+) {
     if depth > 8 {
         return;
     }
@@ -164,7 +173,7 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
             && let Some(index) = words.iter().position(|s| s == "-c" || s == "-lc" || s == "-ic")
             && let Some(command) = words.get(index + 1)
         {
-            inspect(resources, env_id, command, true, depth + 1, out);
+            inspect(channel, resources, env_id, command, true, depth + 1, out);
         }
         if binary == "ssh" {
             let invocation = ssh::invocation(words);
@@ -195,7 +204,7 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
                 } else {
                     reason
                 };
-                push(out, resource, reason);
+                push_for(channel, out, resource, reason);
             }
         } else if ["scp", "sftp", "rsync"].contains(&binary) {
             for resource in resources.iter().filter(|r| r["kind"] == "vps" && applies(r, env_id)) {
@@ -208,7 +217,7 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
                     } else {
                         Some("file-transfer")
                     };
-                    push(out, resource, reason);
+                    push_for(channel, out, resource, reason);
                 }
             }
         } else if binary == "gh"
@@ -230,7 +239,7 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
             {
                 let mut scoped = resource.clone();
                 scoped["envId"] = Value::String(env_id.into());
-                let reason = github::judge(&scoped, &words[1..], (binary == "git").then_some("git"));
+                let reason = github::judge_for(channel, &scoped, &words[1..], (binary == "git").then_some("git"));
                 let reason = if reason.is_none() && unsafe_shell {
                     if resource["mode"] == "auto-ops" {
                         ssh::conservative_scan(text)
@@ -240,7 +249,7 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
                 } else {
                     reason
                 };
-                push(out, resource, reason);
+                push_for(channel, out, resource, reason);
             }
         } else if let Some(provider) = cli::provider(binary) {
             if cli::no_contact(words) {
@@ -262,31 +271,95 @@ fn inspect(resources: &[Value], env_id: &str, text: &str, outer_unsafe: bool, de
                 matched
             };
             for resource in selected {
-                let reason = cli::judge(
+                let reason = cli::judge_for(
+                    channel,
                     resource,
                     provider,
                     words,
                     &simple.words[..start],
                     unsafe_shell || shell::writes_redirect(simple),
                 );
-                push(out, resource, reason);
+                push_for(channel, out, resource, reason);
             }
         }
     }
     for embedded in &parsed.embedded {
-        inspect(resources, env_id, embedded, true, depth + 1, out);
+        inspect(channel, resources, env_id, embedded, true, depth + 1, out);
     }
 }
 
 /// Missing/invalid policy cannot identify any managed resources and therefore passes through.
 pub fn evaluate(policy: &Value, env_id: &str, command: &str) -> Vec<Decision> {
+    evaluate_for(ExecutionChannel::RemoteMcp, policy, env_id, command)
+}
+
+pub fn evaluate_for(channel: ExecutionChannel, policy: &Value, env_id: &str, command: &str) -> Vec<Decision> {
     if !policy_valid(policy) || command.len() > 65_536 || env_id.len() > 256 {
         return Vec::new();
     }
     let resources = policy["resources"].as_array().expect("validated resources");
     let mut decisions = Vec::new();
-    inspect(resources, env_id, command, false, 0, &mut decisions);
+    inspect(channel, resources, env_id, command, false, 0, &mut decisions);
     decisions
+}
+
+/// Hard-denied boundary reasons that remain `deny` even in local CLI / Claude Code hooks.
+pub fn is_local_hard_deny(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(
+            "cli-account"
+                | "cli-scope"
+                | "cli-identity"
+                | "runtime-protected"
+                | "runtime-invalid"
+                | "runtime-not-ready"
+                | "execution-unavailable"
+        )
+    )
+}
+
+/// P16f Claude Code PreToolUse output for direct managed commands:
+/// hard-deny scope/account/identity/runtime/unavailable violations, otherwise emit native `ask`.
+pub fn local_hook_output(decisions: &[Decision]) -> Option<Value> {
+    if let Some(hard) = decisions
+        .iter()
+        .find(|d| !d.allowed && is_local_hard_deny(d.reason_id))
+    {
+        return deny_output(std::slice::from_ref(hard));
+    }
+    let flagged = decisions
+        .iter()
+        .filter(|d| !d.allowed)
+        .max_by_key(|d| execution::priority_for(ExecutionChannel::LocalCli, d.reason_id))?;
+    // Never echo command text or secrets in the prompt.
+    let summary = match flagged.reason_id.unwrap_or("unparsed") {
+        "credential-read" | "cli-env-export" => {
+            "High-risk credential access or export. Confirm the target and never save secrets to memory or handoffs."
+        }
+        "github-repo-delete" => "High-risk GitHub repository deletion. Verify the repository before allowing.",
+        "github-default-force" => {
+            "High-risk force-push to the default or unspecified branch. Verify branch impact before allowing."
+        }
+        "volume-delete" | "data-delete" | "cli-destroy" | "github-delete" | "github-dangerous" => {
+            "High-risk destructive operation. Check data loss impact before allowing."
+        }
+        "host-reboot" | "firewall" | "ssh-config" | "critical-service" | "opaque-script" => {
+            "High-risk host or service change. Verify service impact before allowing."
+        }
+        "file-transfer" => "Direct file transfer to or from a managed host. Review source and destination before allowing.",
+        "interactive" => "Interactive SSH session requested. Confirm before allowing.",
+        "read-only" | "cli-write" | "unparsed" => "This operation changes or could modify the resource. Review before allowing.",
+        _ => "Review target and impact before allowing.",
+    };
+    Some(json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "ask",
+        "permissionDecisionReason": format!(
+            "CloudLink · {}. {summary} Prefer the CloudLink runner entry for full execution logs.",
+            redact(&flagged.handle)
+        ),
+    }}))
 }
 
 pub fn deny_output(decisions: &[Decision]) -> Option<Value> {
@@ -354,11 +427,17 @@ pub fn rules() -> Value {
             {"id":"firewall", "examples":["iptables -A", "nft add", "ufw allow", "firewall-cmd --add-port"]},
             {"id":"ssh-config", "examples":["modify sshd_config/authorized_keys", "systemctl stop sshd"]},
             {"id":"critical-service", "examples":["docker stop/restart/kill/rm <critical service>"]},
-            {"id":"opaque-script", "examples":["curl … | sh", "wget -O- … | bash", "base64 -d … | sh", "eval \"$(…)\""]},
-        ],
-        "alwaysDeny": [
+            {"id":"opaque-script", "examples":["curl … | sh", "wget -O- … | bash", "base64 -d … | sh", "sh -s", "eval \"$(…)\""]},
             {"id":"credential-read", "examples":[".env; *.pem; *.key; id_*; /etc/shadow; ~/.ssh/", "docker inspect", "env", "printenv"]},
             {"id":"cli-env-export", "examples":["vercel env pull/list", "vercel pull", "cf … tokens create/update/rotate", "cf … secrets get", "oci iam credentials; oci secrets secret-bundle get"]},
+            {"id":"github-repo-delete", "examples":["gh repo delete <owner/repo>", "gh api -X DELETE repos/<owner/repo>"]},
+            {"id":"github-default-force", "examples":["git push --force origin main", "git push --force origin"]},
+        ],
+        "alwaysDeny": [
+            {"id":"cli-account", "examples":["cf --account-id <other>", "vercel --scope <other>", "oci --profile <other>", "gh --hostname <other>"]},
+            {"id":"cli-scope", "examples":["cf deploy --name <out-of-scope>", "gh pr view -R <out-of-scope>", "vercel deploy --project <out-of-scope>"]},
+            {"id":"cli-identity", "examples":["cf auth login", "cf auth logout"]},
+            {"id":"runtime-protected", "examples":["rm ~/.cloudlink/guard/policy.json", "echo … > runtime.json", "taskkill /PID <CloudLink>"]},
         ],
     })
 }

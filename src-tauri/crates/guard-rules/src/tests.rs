@@ -246,3 +246,70 @@ fn conservative_parser_covers_control_prefixes_option_variants_and_critical_grou
         .allowed
     );
 }
+
+#[test]
+fn p16f_local_hook_asks_on_writes_and_credentials_but_denies_scope_and_runtime() {
+    let ro = fixture("confirm-changes");
+    assert!(local_hook_output(&evaluate_for(ExecutionChannel::LocalCli, &ro, "windows", "ssh hk-edge uptime")).is_none());
+
+    // Direct SSH credential command returns ask without echoing secrets.
+    let cred = evaluate_for(
+        ExecutionChannel::LocalCli,
+        &ro,
+        "windows",
+        "ssh hk-edge 'echo password=fixture-secret > .env'",
+    );
+    let ask = local_hook_output(&cred).unwrap();
+    assert_eq!(ask["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert!(!ask.to_string().contains("fixture-secret"));
+    assert!(!ask.to_string().contains("pause"));
+
+    // Direct SSH reboot returns ask.
+    let reboot = evaluate_for(ExecutionChannel::LocalCli, &ro, "windows", "ssh hk-edge reboot");
+    assert_eq!(
+        local_hook_output(&reboot).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "ask"
+    );
+
+    // Out-of-scope cloud / GitHub operations stay hard-denied.
+    let out_of_scope = evaluate_for(
+        ExecutionChannel::LocalCli,
+        &ro,
+        "windows",
+        "gh repo delete other-org/secret",
+    );
+    assert_eq!(out_of_scope[0].reason_id, Some("cli-scope"));
+    assert_eq!(
+        local_hook_output(&out_of_scope).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let wrong_account = evaluate_for(
+        ExecutionChannel::LocalCli,
+        &ro,
+        "windows",
+        "cf --account-id wrong workers secrets get TOKEN",
+    );
+    assert_eq!(wrong_account[0].reason_id, Some("cli-account"));
+    assert_eq!(
+        local_hook_output(&wrong_account).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    // In-scope GitHub repo delete becomes ask locally (still deny in RemoteMcp deny_output).
+    let in_scope_delete = evaluate_for(
+        ExecutionChannel::LocalCli,
+        &ro,
+        "windows",
+        "gh repo delete acme/app",
+    );
+    assert_eq!(in_scope_delete[0].reason_id, Some("github-repo-delete"));
+    assert_eq!(
+        local_hook_output(&in_scope_delete).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "ask"
+    );
+    assert_eq!(
+        deny_output(&in_scope_delete).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+}

@@ -35,8 +35,8 @@ describe("mock Skill renderer", () => {
     expect(anyRunner(skill.slice(skill.indexOf("## Shared memory and handoff")))).toBe(
       anyRunner(want.slice(want.indexOf("## Shared memory and handoff")))
     )
-    expect(skill).toContain("\n## Rules for every resource\n1. Never read or print credential files")
-    expect(skill).not.toMatch(/\| Mode \||\| Env \||full exit|While CloudLink runs|Production \|/)
+    expect(skill).toContain("\n## Rules for every resource\n1. Before accessing, inspecting, or migrating credential files")
+    expect(skill).not.toMatch(/\| Mode \||\| Env \||full exit|While CloudLink runs|Production \||consent-stdio|mcp__cloudlink__change/)
   })
 
   it("renders the graded execution reference exactly like the compiler", () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import type { Operation } from "@/bindings"
 import { copy } from "./copy"
-import { operationStatus } from "./operation-status"
+import { operationRiskReason, operationStatus } from "./operation-status"
 
 const operation = (fields: Partial<Operation> = {}): Operation => ({ id: "op", assetId: "asset", envId: "windows", at: "2026-11-15T00:00:00Z", sessionId: "", command: "uptime", cwd: "D:/fixture", decision: "allowed", ...fields })
 
@@ -27,5 +27,19 @@ describe("许可和执行结果分开", () => {
   })
   it("未受检不冒称护栏检查或成功", () => {
     expect(operationStatus(operation({ source: "runner", checked: false, executionState: "succeeded", exitCode: 0 }))).toEqual({ text: copy.execution.unchecked, tone: "warn" })
+  })
+  it("P16f 本机放行的高危或凭据记录保留执行成功并单独标出风险原因", () => {
+    const allowedCred = operation({
+      source: "runner",
+      checked: true,
+      decision: "allowed",
+      executionState: "succeeded",
+      exitCode: 0,
+      reasonId: "credential-read",
+    })
+    expect(operationStatus(allowedCred)).toEqual({ text: copy.execution.state.succeeded, tone: "ok" })
+    expect(operationRiskReason(allowedCred)).toBe("credential-read")
+    expect(operationRiskReason(operation({ decision: "denied", reasonId: "credential-read" }))).toBeNull()
+    expect(operationRiskReason(operation({ decision: "allowed" }))).toBeNull()
   })
 })
