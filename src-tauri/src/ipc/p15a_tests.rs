@@ -594,7 +594,14 @@ fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
         .unwrap()
         .put_server_monitor(&ServerMonitorStatus::disabled(&asset_id, crate::time::now_rfc3339()))
         .unwrap();
-    x64_transport.state.lock().unwrap().calls = 0;
+    {
+        let mut st = x64_transport.state.lock().unwrap();
+        st.env_stdout = st
+            .env_stdout
+            .replace("SYS_INFO=1 0 1", "SYS_INFO=0 0 0")
+            .replace("SYS_ACTIVE=1", "SYS_ACTIVE=0");
+        st.calls = 0;
+    }
     f.backend.set_monitor_harness(
         x64_transport.clone(),
         Arc::new(LocalDirArtifactSource::new(bad_bundle.path())),
@@ -639,6 +646,10 @@ fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
         .unwrap();
     {
         let mut st = x64_transport.state.lock().unwrap();
+        st.env_stdout = st
+            .env_stdout
+            .replace("SYS_INFO=0 0 0", "SYS_INFO=1 0 1")
+            .replace("SYS_ACTIVE=0", "SYS_ACTIVE=1");
         st.snapshot_fail = Some(ProbeErrorCode::SshUnavailable);
         st.calls = 0;
     }
