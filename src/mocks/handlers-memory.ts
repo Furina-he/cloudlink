@@ -511,7 +511,7 @@ function upsertMockLink(input: MemoryLinkInput, source: "user" | "agent", ts: st
   return next
 }
 
-function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGraphSnapshot {
+function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string, hops?: number): MemoryGraphSnapshot {
   const nowMs = Date.now()
   const prjMap = new Map(db.projects.map((p) => [p.id, p]))
   const astMap = new Map(db.assets.map((a) => [a.id, a]))
@@ -613,6 +613,42 @@ function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGra
     }
   }
 
+  // 资源自动关系（与 Rust wiki.rs relations::derive 对齐：DNS 指向与跳板机依赖）
+  if (astMap.has("ast_cloudflare") && astMap.has("ast_hk_edge") && !seenIds.has("rel:dns:ast_cloudflare:ast_hk_edge")) {
+    seenIds.add("rel:dns:ast_cloudflare:ast_hk_edge")
+    edges.push({
+      id: "rel:dns:ast_cloudflare:ast_hk_edge",
+      fromKey: nodeKey("asset", "ast_cloudflare"),
+      toKey: nodeKey("asset", "ast_hk_edge"),
+      fromKind: "asset",
+      fromId: "ast_cloudflare",
+      toKind: "asset",
+      toId: "ast_hk_edge",
+      relation: "relates-to",
+      meaning: "dns",
+      source: "asset-relation",
+      verification: "verified",
+      removable: false,
+    })
+  }
+  if (astMap.has("ast_sg_db") && astMap.has("ast_hk_edge") && !seenIds.has("rel:proxy:ast_sg_db:ast_hk_edge")) {
+    seenIds.add("rel:proxy:ast_sg_db:ast_hk_edge")
+    edges.push({
+      id: "rel:proxy:ast_sg_db:ast_hk_edge",
+      fromKey: nodeKey("asset", "ast_sg_db"),
+      toKey: nodeKey("asset", "ast_hk_edge"),
+      fromKind: "asset",
+      fromId: "ast_sg_db",
+      toKind: "asset",
+      toId: "ast_hk_edge",
+      relation: "depends-on",
+      meaning: "proxy-jump",
+      source: "asset-relation",
+      verification: "verified",
+      removable: false,
+    })
+  }
+
   for (const e of memMap.values()) {
     const mk = nodeKey("memory", e.id)
     const verification = e.kind === "inferred" ? "unverified" : "verified"
@@ -676,6 +712,7 @@ function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGra
       subtitle: dup ? `${base} · ${p.id}` : base,
       projectId: p.id,
       revision: p.revision,
+      createdAt: p.createdAt,
       updatedAt: p.updatedAt,
       recent: false,
       linkCount: 0,
@@ -693,6 +730,8 @@ function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGra
       assetType: a.type,
       provider: a.type === "cli" ? a.cliProvider : undefined,
       projectId: assetOwner.get(a.id),
+      assetId: a.id,
+      createdAt: a.createdAt,
       updatedAt: a.updatedAt,
       recent: false,
       linkCount: 0,
@@ -717,8 +756,10 @@ function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGra
       memoryKind: e.kind,
       memoryStatus: e.status,
       projectId: e.projectId ?? memOwner.get(e.id) ?? (e.assetId ? assetOwner.get(e.assetId) : undefined),
+      assetId: e.assetId && astMap.has(e.assetId) ? e.assetId : undefined,
       revision: e.revision,
       verifiedAt: e.verifiedAt,
+      createdAt: e.createdAt,
       updatedAt: e.updatedAt,
       recent: Number.isFinite(updatedMs) && nowMs - updatedMs <= 24 * 60 * 60 * 1000,
       linkCount: 0,
@@ -730,10 +771,14 @@ function buildMockGraph(focusKind?: MemoryNodeKind, focusId?: string): MemoryGra
   if (focusKind && focusId) {
     const center = nodeKey(focusKind, focusId)
     if (!allNodes.has(center)) fail("not-found", { id: focusId })
+    const depth = Math.max(1, Math.min(2, Math.round(hops ?? 1)))
     keptKeys = new Set([center])
-    for (const edge of edges) {
-      if (edge.fromKey === center) keptKeys.add(edge.toKey)
-      if (edge.toKey === center) keptKeys.add(edge.fromKey)
+    for (let step = 0; step < depth; step++) {
+      const frontier = new Set(keptKeys)
+      for (const edge of edges) {
+        if (frontier.has(edge.fromKey)) keptKeys.add(edge.toKey)
+        if (frontier.has(edge.toKey)) keptKeys.add(edge.fromKey)
+      }
     }
     keptEdges = edges.filter((e) => keptKeys!.has(e.fromKey) && keptKeys!.has(e.toKey))
   }
@@ -855,7 +900,12 @@ type Args = Record<string, unknown>
 export const memoryHandlers: Record<string, (a: Args) => unknown> = {
   get_memory_overview: () => getMemoryOverview(),
   list_memory_revisions: (a) => db.memoryRevisions[a.entryId as string] ?? [],
-  get_memory_graph: (a) => buildMockGraph(a.focusKind as MemoryNodeKind | undefined, a.focusId as string | undefined),
+  get_memory_graph: (a) =>
+    buildMockGraph(
+      a.focusKind as MemoryNodeKind | undefined,
+      a.focusId as string | undefined,
+      a.hops as number | undefined
+    ),
   search_memory: (a) => searchMemory((a.query as MemorySearchQuery | undefined) ?? {}),
   get_memory_detail: (a) => getMemoryDetail(a.entryId as string),
   save_memory_link: (a) => saveMemoryLink(a.input as MemoryLinkInput),

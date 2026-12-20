@@ -1900,3 +1900,94 @@ fn sync_after_reverting_a_deleted_link_restores_both_databases() {
     assert_eq!(batch[&entry.id].links[0].revision, Some(3));
     assert!(batch["mem_isolated_199"].links.is_empty());
 }
+
+#[test]
+fn p16e_graph_node_preserves_created_at_across_revisions_and_supports_two_hop_scoped_subgraphs() {
+    let (_dir, paths, db) = setup();
+    let hk = Asset::Vps(testkit::hk_edge());
+    let sg = Asset::Vps(testkit::sg_db());
+    let cf = Asset::Cli(testkit::cloudflare());
+    db.upsert_asset(&hk).unwrap();
+    db.upsert_asset(&sg).unwrap();
+    db.upsert_asset(&cf).unwrap();
+
+    let scope = VisibilityScope::desktop();
+    let t1 = 1_766_000_000;
+    let t2 = t1 + 3_600;
+    let t3 = t2 + 3_600;
+
+    let old_page = save_entry(
+        &paths,
+        &db,
+        base_entry_input(MemoryScope::Asset, Some(hk.id()), "HK Edge Rule", "Initial fact"),
+        MemorySource::User,
+        None,
+        &scope,
+        t1,
+    )
+    .unwrap();
+    let newer_page = save_entry(
+        &paths,
+        &db,
+        base_entry_input(MemoryScope::Asset, Some(sg.id()), "SG DB Rule", "Second fact"),
+        MemorySource::User,
+        None,
+        &scope,
+        t2,
+    )
+    .unwrap();
+    // Link old_page -> newer_page so 1-hop from hk reaches old_page, and 2-hop reaches newer_page.
+    save_link(
+        &paths,
+        &db,
+        MemoryLinkInput {
+            expected_revision: None,
+            id: None,
+            from_kind: Some(MemoryNodeKind::Memory),
+            from_id: Some(old_page.id.clone()),
+            to_kind: MemoryNodeKind::Memory,
+            to_id: newer_page.id.clone(),
+            relation: MemoryLinkRelation::RelatesTo,
+            meaning: Some("edge to db".into()),
+            verification: Some(MemoryLinkVerification::Verified),
+            evidence: None,
+        },
+        MemoryLinkSource::User,
+        None,
+        &scope,
+        t2 + 10,
+    )
+    .unwrap();
+
+    // Revise the older page at t3: updated_at advances, while created_at must remain fixed at t1.
+    let mut edit = base_entry_input(MemoryScope::Asset, Some(hk.id()), "HK Edge Rule", "Revised content");
+    edit.id = Some(old_page.id.clone());
+    edit.expected_revision = Some(1);
+    let revised = save_entry(&paths, &db, edit, MemorySource::User, None, &scope, t3).unwrap();
+    assert_eq!(revised.created_at, old_page.created_at);
+    assert_ne!(revised.updated_at, old_page.created_at);
+
+    let full = build_graph_hops(&db, &scope, None, 1, t3).unwrap();
+    let old_node = full.nodes.iter().find(|n| n.id == old_page.id).unwrap();
+    let newer_node = full.nodes.iter().find(|n| n.id == newer_page.id).unwrap();
+    assert_eq!(old_node.asset_id.as_deref(), Some(hk.id()));
+    assert_eq!(old_node.created_at.as_deref(), Some(old_page.created_at.as_str()));
+    assert!(old_node.created_at < newer_node.created_at);
+    assert!(old_node.updated_at > newer_node.updated_at);
+
+    // 1-hop from hk_edge includes old_page, not newer_page; 2-hop reaches newer_page.
+    let one_hop = build_graph_hops(&db, &scope, Some((MemoryNodeKind::Asset, hk.id())), 1, t3).unwrap();
+    assert!(one_hop.nodes.iter().any(|n| n.id == old_page.id));
+    assert!(!one_hop.nodes.iter().any(|n| n.id == newer_page.id));
+
+    let two_hop = build_graph_hops(&db, &scope, Some((MemoryNodeKind::Asset, hk.id())), 2, t3).unwrap();
+    assert!(two_hop.nodes.iter().any(|n| n.id == old_page.id));
+    assert!(two_hop.nodes.iter().any(|n| n.id == newer_page.id));
+
+    // Restricted scope allowing only hk_edge must not leak sg_db or newer_page even at 2-hop.
+    let hk_only = VisibilityScope::restricted([hk.id().to_string()]);
+    let scoped_two_hop = build_graph_hops(&db, &hk_only, Some((MemoryNodeKind::Asset, hk.id())), 2, t3).unwrap();
+    assert!(scoped_two_hop.nodes.iter().any(|n| n.id == old_page.id));
+    assert!(!scoped_two_hop.nodes.iter().any(|n| n.id == newer_page.id));
+    assert!(!scoped_two_hop.nodes.iter().any(|n| n.id == sg.id()));
+}

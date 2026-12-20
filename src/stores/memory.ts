@@ -37,6 +37,7 @@ interface MemoryState {
   layoutNodes: PositionedNode[]
   stablePositions: Map<string, Point>
   graphFocus: MemoryGraphFocus | null
+  graphHops: 1 | 2
   graphStatus: LoadStatus
   graphError: IpcError | null
   detailById: Record<string, MemoryEntryDetail>
@@ -45,7 +46,9 @@ interface MemoryState {
   maintaining: boolean
 
   load: () => Promise<void>
-  loadGraph: (focus?: MemoryGraphFocus | null) => Promise<MemoryGraphSnapshot | null>
+  loadGraph: (focus?: MemoryGraphFocus | null, hops?: 1 | 2) => Promise<MemoryGraphSnapshot | null>
+  setGraphPositions: (positions: ReadonlyMap<string, Point>) => void
+  resetGraphPositions: () => void
   refresh: (activeDetailId?: string) => Promise<void>
   loadDetail: (entryId: string) => Promise<MemoryEntryDetail>
   save: (input: MemoryEntryInput) => Promise<MemoryEntry>
@@ -74,6 +77,7 @@ function computeGraphLayout(
 
 // Keep the requested focus separate from the last rendered snapshot while IPC is in flight.
 let requestedFocus: MemoryGraphFocus | null = null
+let requestedHops: 1 | 2 = 1
 let graphRequest = 0
 let overviewRequest = 0
 const detailRequests = new Map<string, symbol>()
@@ -85,6 +89,7 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
   layoutNodes: [],
   stablePositions: new Map<string, Point>(),
   graphFocus: null,
+  graphHops: 1,
   graphStatus: "idle",
   graphError: null,
   detailById: {},
@@ -94,19 +99,30 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
 
   load: async () => {
     set({ status: "loading", error: null })
-    requestedFocus = useUIStore.getState().memoryLocalFocus
+    const ui = useUIStore.getState()
+    requestedFocus = ui.memoryLocalFocus
+    requestedHops = ui.memoryLocalHops
     await get().refresh()
   },
 
-  loadGraph: async (focus = null) => {
+  loadGraph: async (focus = null, hops) => {
     const request = ++graphRequest
+    const nextHops: 1 | 2 = focus ? (hops ?? useUIStore.getState().memoryLocalHops) : 1
     requestedFocus = focus
+    requestedHops = nextHops
     set({ graphStatus: "loading", graphError: null })
     try {
-      const graph = await ipc.getMemoryGraph(focus?.kind, focus?.id)
+      const graph = await ipc.getMemoryGraph(focus?.kind, focus?.id, focus ? nextHops : undefined)
       if (request !== graphRequest) return null
       const layout = computeGraphLayout(graph, get().stablePositions, focus)
-      set({ graph, ...layout, graphFocus: focus, graphStatus: "ready", graphError: null })
+      set({
+        graph,
+        ...layout,
+        graphFocus: focus,
+        graphHops: nextHops,
+        graphStatus: "ready",
+        graphError: null,
+      })
       return graph
     } catch (e) {
       if (request !== graphRequest) return null
@@ -116,16 +132,45 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
         if (ui.memoryLocalFocus?.id === focus.id && ui.memoryLocalFocus.kind === focus.kind) {
           ui.clearMemoryLocalGraph()
         }
-        return get().loadGraph(null)
+        return get().loadGraph(null, 1)
       }
       set({ graphStatus: "error", graphError: err })
       return null
     }
   },
 
+  setGraphPositions: (positions) => {
+    set((s) => {
+      if (s.layoutNodes.length === 0) return {}
+      const nextMap = new Map(s.stablePositions)
+      const nextNodes = s.layoutNodes.map((n) => {
+        const pt = positions.get(n.key)
+        if (!pt) return n
+        const rounded = { x: Math.round(pt.x), y: Math.round(pt.y) }
+        if (!s.graphFocus) nextMap.set(n.key, rounded)
+        return { ...n, x: rounded.x, y: rounded.y }
+      })
+      return { layoutNodes: nextNodes, stablePositions: nextMap }
+    })
+  },
+
+  resetGraphPositions: () => {
+    const { graph, graphFocus } = get()
+    if (!graph) {
+      set({ stablePositions: new Map() })
+      return
+    }
+    const localKey = graphFocus ? `${graphFocus.kind}:${graphFocus.id}` : null
+    const fresh = layoutGraph(graph.nodes, graph.edges, undefined, localKey)
+    set({
+      layoutNodes: fresh.nodes,
+      stablePositions: localKey ? new Map() : fresh.positions,
+    })
+  },
+
   refresh: async (activeDetailId) => {
     const request = ++overviewRequest
-    const graph = get().loadGraph(requestedFocus)
+    const graph = get().loadGraph(requestedFocus, requestedHops)
     try {
       const overview = await ipc.getMemoryOverview()
       if (request !== overviewRequest) return

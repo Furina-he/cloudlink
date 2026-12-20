@@ -1,4 +1,4 @@
-/* CloudLink P14 记忆图谱与独立知识详情（遵循 DESIGN.md「安静钢面」与信号青四处法则） */
+/* CloudLink P14 / P16e 记忆图谱与独立知识详情（遵循 DESIGN.md「安静钢面」与信号青四处法则，全令牌零硬编码颜色） */
 
 .mg-stage {
   position: relative;
@@ -8,20 +8,33 @@
   background-color: var(--background);
   background-image: radial-gradient(color-mix(in oklch, var(--faint) 42%, transparent) 1px, transparent 1px);
   background-size: 20px 20px;
+  touch-action: none;
   overflow: hidden;
   cursor: grab;
   user-select: none;
 }
 
-.mg-stage[data-panning="true"] {
+.mg-stage[data-panning="true"],
+.mg-stage[data-panning="true"] .mg-node {
   cursor: grabbing;
+}
+
+.mg-stage[data-motion="play"] .mg-node,
+.mg-stage[data-motion="play"] .mg-edge,
+.mg-stage[data-motion="enter"] .mg-node,
+.mg-stage[data-motion="enter"] .mg-edge {
+  transition: none;
+}
+
+.mg-stage[data-motion="drag"] .mg-node[data-kind="memory"]:not([data-hi="true"]) .mg-label,
+.mg-stage[data-motion="settle"] .mg-node[data-kind="memory"]:not([data-hi="true"]) .mg-label,
+.mg-stage[data-motion="layout"] .mg-node[data-kind="memory"] .mg-label {
+  visibility: hidden;
 }
 
 .mg-viewport {
   position: absolute;
   inset: 0;
-  transform-origin: 0 0;
-  will-change: transform;
 }
 
 .mg-edges {
@@ -35,7 +48,7 @@
 
 .mg-edge {
   stroke: color-mix(in oklch, var(--ctl-fg) 42%, var(--line));
-  stroke-width: 1.4;
+  stroke-width: 1.3;
   fill: none;
   transition: opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
     stroke 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
@@ -57,23 +70,28 @@
   opacity: 0.16;
 }
 
-.mg-edge-label {
-  font-family: var(--font-sans);
-  font-size: 11px;
-  fill: var(--fg-2);
-  text-anchor: middle;
+.mg-captions {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.mg-edge-caption {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 1px 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--fg-2);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  white-space: nowrap;
   pointer-events: none;
 }
 
-.mg-edge-label-bg {
-  fill: var(--card);
-  stroke: var(--line);
-  stroke-width: 1;
-  rx: 5;
-  ry: 5;
-}
-
-/* 图谱节点：全部为可聚焦原生 button，几何中心锚定在 (x, y) 以保证连线精确居中 */
+/* 图谱节点：全部为可聚焦原生 button，几何中心锚定在屏幕坐标 (px, py) 以保证连线精确居中且字号不随缩放失真 */
 .mg-node {
   position: absolute;
   transform: translate(-50%, -50%);
@@ -94,7 +112,11 @@
 }
 
 .mg-node[data-dim="true"] {
-  opacity: 0.24;
+  opacity: 0.22;
+}
+
+.mg-node[data-hi="true"] {
+  z-index: 2;
 }
 
 .mg-node[data-hi="true"] .mg-label {
@@ -102,10 +124,15 @@
   font-weight: 600;
 }
 
+.mg-node[data-no-label="true"] .mg-label,
+.mg-node[data-no-label="true"] .mg-sublabel {
+  visibility: hidden;
+}
+
 /* 项目：信号青大圆 */
 .mg-shape-project {
-  width: 46px;
-  height: 46px;
+  width: 44px;
+  height: 44px;
   border-radius: 9999px;
   background: var(--signal);
   color: var(--primary-foreground);
@@ -127,7 +154,7 @@
     0 0 0 4px var(--signal-soft);
 }
 
-/* 聚合簇（缩小时按项目聚合） */
+/* 聚合簇（缩小时先按项目聚合，无项目时按资源聚合） */
 .mg-shape-cluster {
   width: 56px;
   height: 56px;
@@ -151,7 +178,7 @@
 }
 
 .mg-shape-cluster span {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--fg-2);
   line-height: 1.1;
 }
@@ -177,7 +204,7 @@
   box-shadow: 0 0 0 3px var(--signal-soft);
 }
 
-/* 知识：小菱形 */
+/* 知识：保留 28px 命中区，视觉菱形精巧清晰 */
 .mg-shape-memory-wrap {
   width: 28px;
   height: 28px;
@@ -187,8 +214,8 @@
 }
 
 .mg-shape-memory {
-  width: 18px;
-  height: 18px;
+  width: 14px;
+  height: 14px;
   border-radius: 3px;
   transform: rotate(45deg);
   background: var(--card);
@@ -213,10 +240,10 @@
 .mg-node[data-recent="true"] .mg-shape-memory-wrap::after {
   content: "";
   position: absolute;
-  top: 0;
-  right: 0;
-  width: 7px;
-  height: 7px;
+  top: 1px;
+  right: 1px;
+  width: 6px;
+  height: 6px;
   border-radius: 9999px;
   background: var(--signal);
   box-shadow: 0 0 0 2px var(--background);
@@ -231,16 +258,18 @@
   box-shadow: 0 0 0 3px var(--signal-soft);
 }
 
+/* 屏幕空间碰撞避让后的节点标签（由 left/top 相对节点中心定位） */
 .mg-label {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(50% + 24px);
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate(-50%, -50%);
   font-size: 13px;
   font-weight: 500;
   color: var(--foreground);
   white-space: nowrap;
-  max-width: 156px;
+  width: max-content;
+  max-width: 168px;
   overflow: hidden;
   text-overflow: ellipsis;
   padding: 1px 6px;
@@ -251,7 +280,6 @@
 }
 
 .mg-node[data-kind="memory"] .mg-label {
-  top: calc(100% + 4px);
   font-size: 12px;
   font-weight: 400;
   color: var(--fg-2);
@@ -263,10 +291,10 @@
   top: calc(100% + 26px);
   left: 50%;
   transform: translateX(-50%);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--muted-foreground);
   white-space: nowrap;
-  max-width: 164px;
+  max-width: 168px;
   overflow: hidden;
   text-overflow: ellipsis;
   padding: 0 5px;

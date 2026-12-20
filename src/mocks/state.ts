@@ -334,6 +334,78 @@ if (scenario === "delivery-failed") {
 }
 const P14_GRAPH_SCENARIOS = new Set(["p14", "memory-dense", "memory-dup"])
 const P14D_SCENARIOS = new Set(["p14d", "p14d-changed"])
+if (scenario === "local" || scenario === "memory-local") {
+  // P16 本机情景：5 项资源、30 条资源记忆、零项目、零显式 Wiki 链接（对齐原型 assetMemoryExample）
+  const localIds = new Set(["ast_hk_edge", "ast_sg_db", "ast_cloudflare", "ast_github", "ast_dev_box"])
+  db.assets = db.assets.filter((a) => localIds.has(a.id))
+  db.projects = []
+  db.memoryLinks = []
+  const topicsByAsset: Record<string, string[]> = {
+    ast_hk_edge: [
+      "回源超时排查", "代理规则", "证书续期", "静态文件缓存", "上游健康检查",
+      "容器启动顺序", "日志位置", "部署后验证", "域名切换", "反向代理",
+      "流量峰值", "夜间备份", "端口约定", "回滚步骤", "旧版证书路径",
+    ],
+    ast_sg_db: ["连接上限", "数据库备份", "慢查询", "定时任务", "服务恢复", "数据库迁移", "告警排查"],
+    ast_cloudflare: ["DNS 切换", "缓存规则", "边缘证书", "站点回源", "重定向", "域名验证"],
+    ast_dev_box: ["开发环境", "磁盘扩容"],
+  }
+  const entries: MemoryEntry[] = []
+  const revisions: Record<string, MemoryRevision[]> = {}
+  db.assets.forEach((asset, assetIdx) => {
+    const list = topicsByAsset[asset.id] ?? []
+    list.forEach((title, idx) => {
+      const id = `mem_local_${asset.id.replace("ast_", "")}_${idx}`
+      const stale = title === "旧版证书路径"
+      const day = 3 + idx + assetIdx
+      const date = `2026-12-${String(day).padStart(2, "0")}`
+      const iso = `${date}T09:${String((idx * 7 + assetIdx * 3) % 60).padStart(2, "0")}:00Z`
+      const content = `${asset.name} · ${title}。${stale ? "沿用早期记录，最近一次迁移后尚待核实。" : "复查时先对照变更前的记录，再核对最近一次验证结果。"}`
+      const entry: MemoryEntry = {
+        id,
+        scope: "asset",
+        topic: `local-${idx + 1}`,
+        filePath: `assets/${asset.id.replace("ast_", "")}.md`,
+        assetId: asset.id,
+        assetIds: [asset.id],
+        title,
+        content,
+        kind: stale ? "inferred" : "experience",
+        status: stale ? "possibly-stale" : "active",
+        conflictIds: [],
+        source: "agent",
+        caller: { agent: idx % 2 === 0 ? "codex" : "claude-code", provenance: "self-reported" },
+        verificationEvidence: stale ? "迁移后尚待核实" : "本机巡检核实",
+        verifiedAt: stale ? undefined : iso,
+        writtenDate: date,
+        revision: 1,
+        createdAt: iso,
+        updatedAt: iso,
+      }
+      entries.push(entry)
+      revisions[id] = [
+        {
+          id: `mrev_${id}_1`,
+          entryId: id,
+          revision: 1,
+          title,
+          content,
+          kind: entry.kind,
+          status: entry.status,
+          assetIds: [asset.id],
+          source: "agent",
+          caller: entry.caller,
+          verificationEvidence: entry.verificationEvidence,
+          verifiedAt: entry.verifiedAt,
+          snapshotPath: `.revisions/${id}/rev_0001.md`,
+          createdAt: iso,
+        },
+      ]
+    })
+  })
+  db.memoryEntries = entries
+  db.memoryRevisions = revisions
+}
 if (scenario === "website" || scenario === "projects" || scenario === "p11c" || scenario === "p12" || scenario === "p13" || (scenario && (P14_GRAPH_SCENARIOS.has(scenario) || P14D_SCENARIOS.has(scenario)))) {
   const cf = db.assets.find((a): a is CliAsset => a.type === "cli" && a.cliProvider === "cloudflare")
   if (cf) {

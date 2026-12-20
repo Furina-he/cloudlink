@@ -8,7 +8,8 @@ pub mod tasks;
 pub mod wiki;
 
 pub use wiki::{
-    backlinks_for_node, build_graph, delete_link, entry_detail, read_entry_relations, save_link, search_entries,
+    backlinks_for_node, build_graph, build_graph_hops, delete_link, entry_detail, read_entry_relations, save_link,
+    search_entries,
 };
 
 #[cfg(test)]

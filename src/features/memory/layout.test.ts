@@ -3,10 +3,15 @@ import { describe, expect, it } from "vitest"
 import type { MemoryGraphEdge, MemoryGraphNode } from "@/bindings"
 import {
   buildClusterView,
+  buildSimNodes,
   computeFitTransform,
   findDirectionalNode,
   findNearestVisibleNode,
   layoutGraph,
+  placeScreenLabels,
+  runForceSettle,
+  sortMemoriesByFirstRecorded,
+  stepForceLayout,
   zoomAroundPoint,
 } from "./layout"
 
@@ -146,5 +151,94 @@ describe("memory graph layout", () => {
       mkNode("asset", "a1", "Cloudflare"),
     ]
     expect(findNearestVisibleNode("memory:m1", positions, edges, remaining)).toBe("project:p1")
+  })
+
+  it("clusters unprojected asset memories by resource while keeping isolated assets standalone", () => {
+    const nodes = [
+      mkNode("asset", "hk", "香港边缘节点", { assetId: "hk" }),
+      mkNode("asset", "gh", "GitHub", { assetId: "gh" }),
+      mkNode("memory", "m1", "回源超时排查", { assetId: "hk", createdAt: "2026-12-03T09:00:00Z" }),
+      mkNode("memory", "m2", "代理规则", { assetId: "hk", createdAt: "2026-12-04T09:00:00Z" }),
+      mkNode("memory", "m_global", "独立全局记忆"),
+    ]
+    const edges = [
+      { ...mkEdge("scope:1", "memory:m1", "asset:hk"), source: "memory-scope" as const },
+      { ...mkEdge("scope:2", "memory:m2", "asset:hk"), source: "memory-scope" as const },
+    ]
+    const laid = layoutGraph(nodes, edges)
+    const clustered = buildClusterView(
+      laid.nodes,
+      edges,
+      (a, m) => `${a} 项资源 · ${m} 篇知识`,
+      (m) => `${m} 篇知识`
+    )
+    expect(clustered.hasClusters).toBe(true)
+    const hkCluster = clustered.nodes.find((n) => n.key === "asset:hk")
+    expect(hkCluster?.kind).toBe("cluster")
+    expect(hkCluster?.clusterKind).toBe("asset")
+    expect(hkCluster?.count).toBe(2)
+    expect(hkCluster?.subtitle).toBe("2 篇知识")
+    expect(clustered.memberToCluster.get("memory:m1")).toBe("asset:hk")
+    // Zero-memory resource and standalone memory remain individual nodes
+    expect(clustered.nodes.find((n) => n.key === "asset:gh")?.kind).toBe("asset")
+    expect(clustered.nodes.find((n) => n.key === "memory:m_global")?.kind).toBe("memory")
+  })
+
+  it("pulls connected neighbors via force simulation and converges cleanly", () => {
+    const nodes = [
+      mkNode("asset", "hk", "香港边缘节点", { assetId: "hk" }),
+      mkNode("memory", "m1", "代理规则", { assetId: "hk" }),
+    ]
+    const edges = [mkEdge("e1", "memory:m1", "asset:hk")]
+    const laid = layoutGraph(nodes, edges)
+    const sim = buildSimNodes(laid.nodes, edges)
+    const hk = sim.find((s) => s.key === "asset:hk")!
+    const m1 = sim.find((s) => s.key === "memory:m1")!
+    const beforeX = m1.x
+    // Drag asset far to the right and pin it while stepping forces
+    hk.x += 260
+    for (let i = 0; i < 40; i++) {
+      stepForceLayout(sim, edges, { length: 1, repel: 1 }, "asset:hk")
+    }
+    expect(m1.x).toBeGreaterThan(beforeX + 40)
+    // Releasing settles smoothly
+    const finalSpeed = runForceSettle(sim, edges, { length: 1, repel: 1 }, 200)
+    expect(finalSpeed).toBeLessThan(0.1)
+  })
+
+  it("sorts memories strictly by first-recorded createdAt even after older pages are revised", () => {
+    const nodes = [
+      mkNode("asset", "hk", "香港边缘节点"),
+      mkNode("memory", "m_oldest", "最早记录", {
+        createdAt: "2026-12-01T08:00:00Z",
+        updatedAt: "2026-12-20T18:00:00Z", // revised later!
+      }),
+      mkNode("memory", "m_middle", "中间记录", {
+        createdAt: "2026-12-05T08:00:00Z",
+        updatedAt: "2026-12-05T08:00:00Z",
+      }),
+      mkNode("memory", "m_newest", "最新记录", {
+        createdAt: "2026-12-10T08:00:00Z",
+        updatedAt: "2026-12-10T08:00:00Z",
+      }),
+    ]
+    const ordered = sortMemoriesByFirstRecorded(nodes)
+    expect(ordered.map((n) => n.id)).toEqual(["m_oldest", "m_middle", "m_newest"])
+  })
+
+  it("applies label density controls and collision avoidance in screen space", () => {
+    const screen = [
+      { key: "asset:hk", kind: "asset" as const, title: "香港边缘节点", px: 400, py: 300, rank: 3 },
+      { key: "memory:m1", kind: "memory" as const, title: "代理规则", px: 460, py: 300, rank: 1, ownerKey: "hk" },
+      { key: "memory:m2", kind: "memory" as const, title: "证书续期", px: 465, py: 302, rank: 1, ownerKey: "hk" },
+    ]
+    const few = placeScreenLabels(screen, [], 1000, 680, 1, 1, 0, null, false)
+    expect(few.labels.get("asset:hk")?.visible).toBe(true)
+    expect(few.labels.get("memory:m1")?.visible).toBe(false)
+    expect(few.labels.get("memory:m2")?.visible).toBe(false)
+
+    const many = placeScreenLabels(screen, [], 1000, 680, 1, 1, 2, null, false)
+    expect(many.labels.get("asset:hk")?.visible).toBe(true)
+    expect(many.labels.get("memory:m1")?.visible).toBe(true)
   })
 })

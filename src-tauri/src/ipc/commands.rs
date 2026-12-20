@@ -513,8 +513,12 @@ pub async fn get_memory_graph(
     state: State<'_, Arc<Backend>>,
     focus_kind: Option<MemoryNodeKind>,
     focus_id: Option<String>,
+    hops: Option<u8>,
 ) -> Result<MemoryGraphSnapshot> {
-    blocking(state, move |backend| backend.get_memory_graph(focus_kind, focus_id)).await
+    blocking(state, move |backend| {
+        backend.get_memory_graph(focus_kind, focus_id, hops)
+    })
+    .await
 }
 
 #[tauri::command]

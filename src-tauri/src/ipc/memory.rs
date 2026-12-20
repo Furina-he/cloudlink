@@ -51,11 +51,12 @@ impl Backend {
         memory::list_visible_revisions(&db, &VisibilityScope::desktop(), entry_id)
     }
 
-    /// P14b/c：构建桌面端全量或单节点 1-hop 局部记忆图谱快照（实时解析最新标题与同名消歧）。
+    /// P14b/c & P16e：构建桌面端全量或单节点 1–2 跳局部记忆图谱快照（实时解析最新标题、首次记录时间与同名消歧）。
     pub fn get_memory_graph(
         &self,
         focus_kind: Option<MemoryNodeKind>,
         focus_id: Option<String>,
+        hops: Option<u8>,
     ) -> Result<MemoryGraphSnapshot> {
         let focus = match (focus_kind, focus_id.as_deref()) {
             (Some(k), Some(id)) if !id.trim().is_empty() => Some((k, id.trim())),
@@ -64,7 +65,7 @@ impl Backend {
         };
         let now = crate::time::now_secs();
         let db = self.database()?;
-        memory::build_graph(&db, &VisibilityScope::desktop(), focus, now)
+        memory::build_graph_hops(&db, &VisibilityScope::desktop(), focus, hops.unwrap_or(1), now)
     }
 
     /// P14b/c：按关键词、作用域、项目、资源、主题或邻接节点检索共享知识页。

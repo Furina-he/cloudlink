@@ -30,7 +30,7 @@ export type MemoryGraphEdge = { id: string, fromKey: string, toKey: string, from
 /**
  * 记忆图谱节点投影（含同名消歧副标题与最新更新标记）
  */
-export type MemoryGraphNode = { key: string, kind: MemoryNodeKind, id: string, title: string, subtitle?: string, assetType?: string, provider?: string, scope?: MemoryScope, memoryKind?: MemoryKind, memoryStatus?: MemoryStatus, projectId?: string, revision?: number, verifiedAt?: string, updatedAt?: string, recent: boolean, linkCount: number, };
+export type MemoryGraphNode = { key: string, kind: MemoryNodeKind, id: string, title: string, subtitle?: string, assetType?: string, provider?: string, scope?: MemoryScope, memoryKind?: MemoryKind, memoryStatus?: MemoryStatus, projectId?: string, assetId?: string, revision?: number, verifiedAt?: string, createdAt?: string, updatedAt?: string, recent: boolean, linkCount: number, };
 
 /**
  * 按授权范围计算的全量或局部记忆图谱快照

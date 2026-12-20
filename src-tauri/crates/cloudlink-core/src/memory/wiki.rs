@@ -63,8 +63,10 @@ struct NodeMeta {
     memory_kind: Option<MemoryKind>,
     memory_status: Option<MemoryStatus>,
     project_id: Option<String>,
+    asset_id: Option<String>,
     revision: Option<u64>,
     verified_at: Option<String>,
+    created_at: Option<String>,
     updated_at: Option<String>,
     recent: bool,
 }
@@ -214,8 +216,10 @@ impl<'a> VisibleUniverse<'a> {
                     memory_kind: None,
                     memory_status: None,
                     project_id: Some(p.id.clone()),
+                    asset_id: None,
                     revision: Some(p.revision),
                     verified_at: None,
+                    created_at: Some(p.created_at.clone()),
                     updated_at: Some(p.updated_at.clone()),
                     recent: false,
                 },
@@ -268,8 +272,13 @@ impl<'a> VisibleUniverse<'a> {
                     memory_kind: None,
                     memory_status: None,
                     project_id: asset_owner_project.get(a.id()).cloned(),
+                    asset_id: Some(a.id().to_string()),
                     revision: None,
                     verified_at: None,
+                    created_at: Some(match a {
+                        Asset::Vps(s) => s.created_at.clone(),
+                        Asset::Cli(c) => c.created_at.clone(),
+                    }),
                     updated_at: Some(match a {
                         Asset::Vps(s) => s.updated_at.clone(),
                         Asset::Cli(c) => c.updated_at.clone(),
@@ -385,8 +394,10 @@ impl<'a> VisibleUniverse<'a> {
                     memory_kind: Some(e.kind),
                     memory_status: Some(e.status),
                     project_id: owner_project,
+                    asset_id: e.asset_id.clone().filter(|aid| assets.contains_key(aid)),
                     revision: Some(e.revision),
                     verified_at: e.verified_at.clone(),
+                    created_at: Some(e.created_at.clone()),
                     updated_at: Some(e.updated_at.clone()),
                     recent,
                 },
@@ -921,11 +932,22 @@ pub fn delete_link(paths: &Paths, db: &Db, link_id: &str, scope: &VisibilityScop
     Ok(())
 }
 
-/// 按当前调用方权限构建全量或局部记忆图谱快照（所有节点、边与数量均在权限过滤后生成）。
+/// 按当前调用方权限构建全量或局部（1 跳）记忆图谱快照（所有节点、边与数量均在权限过滤后生成）。
 pub fn build_graph(
     db: &Db,
     scope: &VisibilityScope,
     focus: Option<(MemoryNodeKind, &str)>,
+    now_secs: i64,
+) -> Result<MemoryGraphSnapshot> {
+    build_graph_hops(db, scope, focus, 1, now_secs)
+}
+
+/// P16e：按当前调用方权限构建全量或 1–2 跳局部记忆图谱快照（返回首次记录时间 `created_at` 与归属资源 `asset_id`）。
+pub fn build_graph_hops(
+    db: &Db,
+    scope: &VisibilityScope,
+    focus: Option<(MemoryNodeKind, &str)>,
+    hops: u8,
     now_secs: i64,
 ) -> Result<MemoryGraphSnapshot> {
     let assets = db.list_assets()?;
@@ -938,12 +960,16 @@ pub fn build_graph(
     let (kept_keys, edges) = if let Some((kind, id)) = focus {
         universe.verify_node_access(db, kind, id)?;
         let center = node_key(kind, id);
-        let mut keep = BTreeSet::from([center.clone()]);
-        for edge in &universe.edges {
-            if edge.from_key == center {
-                keep.insert(edge.to_key.clone());
-            } else if edge.to_key == center {
-                keep.insert(edge.from_key.clone());
+        let depth = hops.clamp(1, 2);
+        let mut keep = BTreeSet::from([center]);
+        for _ in 0..depth {
+            let frontier = keep.clone();
+            for edge in &universe.edges {
+                if frontier.contains(&edge.from_key) {
+                    keep.insert(edge.to_key.clone());
+                } else if frontier.contains(&edge.to_key) {
+                    keep.insert(edge.from_key.clone());
+                }
             }
         }
         let filtered_edges: Vec<MemoryGraphEdge> = universe
@@ -979,8 +1005,10 @@ pub fn build_graph(
             memory_kind: m.memory_kind,
             memory_status: m.memory_status,
             project_id: m.project_id.clone(),
+            asset_id: m.asset_id.clone(),
             revision: m.revision,
             verified_at: m.verified_at.clone(),
+            created_at: m.created_at.clone(),
             updated_at: m.updated_at.clone(),
             recent: m.recent,
             link_count: link_counts.get(k.as_str()).copied().unwrap_or(0),

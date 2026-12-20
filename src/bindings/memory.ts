@@ -267,8 +267,10 @@ export interface MemoryGraphNode {
   memoryKind?: MemoryKind
   memoryStatus?: MemoryStatus
   projectId?: string
+  assetId?: string
   revision?: number
   verifiedAt?: string
+  createdAt?: string
   updatedAt?: string
   recent: boolean
   linkCount: number

@@ -260,8 +260,8 @@ export const ipc = {
   getMemoryOverview: () => invoke<MemoryOverview>("get_memory_overview"),
   listMemoryRevisions: (entryId: string) =>
     invoke<MemoryRevision[]>("list_memory_revisions", { entryId }),
-  getMemoryGraph: (focusKind?: MemoryNodeKind, focusId?: string) =>
-    invoke<MemoryGraphSnapshot>("get_memory_graph", { focusKind, focusId }),
+  getMemoryGraph: (focusKind?: MemoryNodeKind, focusId?: string, hops?: number) =>
+    invoke<MemoryGraphSnapshot>("get_memory_graph", { focusKind, focusId, hops }),
   searchMemory: (query: MemorySearchQuery) =>
     invoke<MemorySearchResult>("search_memory", { query }),
   getMemoryDetail: (entryId: string) =>

@@ -85,12 +85,26 @@ export interface MemoryViewportState {
   autoFit: boolean
 }
 
+/** P16e 记忆图谱力导向布局与标签密度设置 */
+export interface MemoryLayoutSettings {
+  length: number
+  repel: number
+  labels: 0 | 1 | 2
+}
+
+export const DEFAULT_MEMORY_LAYOUT: MemoryLayoutSettings = {
+  length: 1,
+  repel: 1,
+  labels: 1,
+}
+
 /** 从图谱进入独立详情前保存的完整上下文，用于连续访问关联后还原 */
 export interface MemoryReturnSnapshot {
   viewport: MemoryViewportState
   query: string
   focusKey: string | null
   localFocus: MemoryNodeRef | null
+  localHops: 1 | 2
 }
 
 /** P16d：从资源详情进入知识页前保存的上下文，返回时还原折叠、滚动位置与焦点 */
@@ -131,6 +145,10 @@ interface UIState {
   memoryNode: MemoryNodeRef | null
   /** P14：记忆图谱当前局部聚焦对象（null 表示全图） */
   memoryLocalFocus: MemoryNodeRef | null
+  /** P16e：局部图谱跳数（1 跳或 2 跳） */
+  memoryLocalHops: 1 | 2
+  /** P16e：图谱力导向连线长度、排斥力与标签密度 */
+  memoryLayout: MemoryLayoutSettings
   /** P14：记忆图谱当前画布视野 */
   memoryViewport: MemoryViewportState
   /** P14：记忆图谱搜索关键词 */
@@ -191,6 +209,12 @@ interface UIState {
   focusMemorySearch: () => void
   /** 从项目或资源进入记忆的局部图谱 */
   openMemoryLocalGraph: (focus: MemoryNodeRef) => void
+  /** P16e：切换局部图谱 1 跳 / 2 跳 */
+  setMemoryLocalHops: (hops: 1 | 2) => void
+  /** P16e：调整图谱力导向布局或标签密度 */
+  setMemoryLayout: (patch: Partial<MemoryLayoutSettings>) => void
+  /** P16e：恢复默认图谱布局设置 */
+  resetMemoryLayout: () => void
   /** 退出局部图谱回到全图 */
   clearMemoryLocalGraph: () => void
   /** 从图谱单击或回车进入节点详情，保存当前视野、搜索与焦点 */
@@ -246,6 +270,8 @@ export const useUIStore = create<UIState>()((set, get) => ({
       selectedTaskId: null,
       memoryNode: null,
       memoryLocalFocus: null,
+      memoryLocalHops: 1,
+      memoryLayout: { ...DEFAULT_MEMORY_LAYOUT },
       memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
       memorySearch: "",
       memoryFocusKey: null,
@@ -330,6 +356,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
             viewSwitches: st.view === "memory" ? st.viewSwitches : st.viewSwitches + 1,
             memoryNode: null,
             memoryLocalFocus: focus,
+            memoryLocalHops: 1,
             memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
             memorySearch: "",
             memoryFocusKey: null,
@@ -340,9 +367,22 @@ export const useUIStore = create<UIState>()((set, get) => ({
           }))
         )
       },
+      setMemoryLocalHops: (memoryLocalHops) =>
+        set({
+          memoryLocalHops,
+          memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
+        }),
+      setMemoryLayout: (patch) =>
+        set((s) => ({ memoryLayout: { ...s.memoryLayout, ...patch } })),
+      resetMemoryLayout: () =>
+        set({
+          memoryLayout: { ...DEFAULT_MEMORY_LAYOUT },
+          memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
+        }),
       clearMemoryLocalGraph: () =>
         set({
           memoryLocalFocus: null,
+          memoryLocalHops: 1,
           memoryViewport: { tx: 0, ty: 0, scale: 1, autoFit: true },
         }),
       openMemoryNodeFromGraph: (node) =>
@@ -355,6 +395,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
             query: s.memorySearch,
             focusKey: `${node.kind}:${node.id}`,
             localFocus: s.memoryLocalFocus,
+            localHops: s.memoryLocalHops,
           },
         })),
       traverseMemoryNode: (node) => {
@@ -372,6 +413,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
                     query: st.memorySearch,
                     focusKey: st.memoryFocusKey ?? `${node.kind}:${node.id}`,
                     localFocus: st.memoryLocalFocus,
+                    localHops: st.memoryLocalHops,
                   }),
             previewOpen: false,
             probeSheetAssetId: null,
@@ -427,6 +469,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
             memoryViewport: snap ? snap.viewport : s.memoryViewport,
             memorySearch: snap ? snap.query : s.memorySearch,
             memoryLocalFocus: snap ? snap.localFocus : s.memoryLocalFocus,
+            memoryLocalHops: snap ? snap.localHops : s.memoryLocalHops,
             memoryFocusKey: nextFocus,
             memoryRestorePending: true,
           }

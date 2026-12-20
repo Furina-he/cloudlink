@@ -355,3 +355,159 @@ for (const [width, height] of [[1000, 680], [760, 520]]) {
     }
   }
 }
+
+test.describe("P16e 可调动态图谱（本机情景、资源聚合、1/2 跳、拖动随动、布局调节与时间回放）", () => {
+  test("无项目本机情景资源聚合、孤立资源保留、1/2 跳局部图谱与拖动随动", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=local")
+    await openMemoryNav(page)
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    // 零项目时隐藏图例里的「项目」，保留 5 项资源与 30 条记忆
+    await expect(stage.locator('[data-mg-hud="bl"]')).not.toContainText("项目")
+    await expect(stage.locator('[data-mg-node="asset:ast_hk_edge"]')).toBeVisible()
+    await expect(stage.locator('[data-mg-node="asset:ast_github"]')).toBeVisible()
+    await expect(stage.locator('[data-mg-node^="memory:"]')).toHaveCount(30)
+
+    // 等待入场展开自然收敛，确认 rAF 已停止
+    await expect(stage).toHaveAttribute("data-motion", "")
+
+    // 1. 缩放至聚合阈值以下：按资源聚合（香港边缘节点 15 篇知识），零记忆的 GitHub 保持独立资源节点
+    const zoomOut = stage.getByRole("button", { name: "缩小" })
+    for (let i = 0; i < 3; i++) {
+      await zoomOut.click()
+    }
+    await expect(stage).toHaveAttribute("data-clustered", "true")
+    const hkCluster = stage.locator('[data-mg-node="asset:ast_hk_edge"][data-kind="cluster"][data-cluster-kind="asset"]')
+    await expect(hkCluster).toBeVisible()
+    await expect(hkCluster).toContainText("15")
+    await expect(stage.locator('[data-mg-node="asset:ast_github"][data-kind="asset"]')).toBeVisible()
+
+    // 点击资源聚合簇放大展开
+    await hkCluster.click()
+    await expect(stage).toHaveAttribute("data-clustered", "false")
+    await expect(stage.locator('[data-mg-node="asset:ast_hk_edge"][data-kind="asset"]')).toBeVisible()
+
+    // 2. 拖动节点超过 4px 带动位置变化但不误打开详情；短按进入详情且 Esc 返回还原视野
+    await stage.getByRole("button", { name: "适配全图" }).click()
+    const dragTarget = stage.locator('[data-mg-node="asset:ast_dev_box"]')
+    const boxBefore = (await dragTarget.boundingBox())!
+    await page.mouse.move(boxBefore.x + boxBefore.width / 2, boxBefore.y + boxBefore.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(boxBefore.x + boxBefore.width / 2 + 75, boxBefore.y + boxBefore.height / 2 + 40, { steps: 6 })
+    await page.mouse.up()
+    // 拖动不会进入详情页
+    await expect(stage).toBeVisible()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    const boxAfterDrag = (await dragTarget.boundingBox())!
+    expect(Math.hypot(boxAfterDrag.x - boxBefore.x, boxAfterDrag.y - boxBefore.y)).toBeGreaterThan(20)
+
+    // 短按同一节点进入资源详情，再按 Esc 返回图谱
+    await dragTarget.click()
+    await expect(page.locator("h2#detail-title")).toHaveText("开发机")
+    await page.keyboard.press("Escape")
+    await expect(stage).toBeVisible()
+    await expect(dragTarget).toBeFocused()
+
+    // 3. 从新加坡数据库进入局部图谱，验证 1 跳 → 2 跳扩展与回到全图
+    await page.locator('[data-mg-node="asset:ast_sg_db"]').click()
+    await expect(page.locator("h2#detail-title")).toHaveText("新加坡数据库")
+    await page.getByTestId("asset-local-graph-btn").click()
+    await expect(stage.getByText("局部：新加坡数据库")).toBeVisible()
+    // 1 跳包含 sg-db、其 7 条记忆与跳板机 hk-edge，不含 cloudflare
+    await expect(stage.locator('[data-mg-node="asset:ast_hk_edge"]')).toBeVisible()
+    await expect(stage.locator('[data-mg-node="asset:ast_cloudflare"]')).toHaveCount(0)
+    await stage.getByTestId("mg-hops-2").click()
+    // 2 跳经 hk-edge 扩展到 cloudflare 与 hk-edge 的记忆
+    await expect(stage.locator('[data-mg-node="asset:ast_cloudflare"]')).toBeVisible()
+    await stage.getByRole("button", { name: "回到全图" }).click()
+    await expect(stage.locator('[data-mg-node="asset:ast_github"]')).toBeVisible()
+    expect(errors).toEqual([])
+  })
+
+  test("布局设置调节与复位、按首次记录时间回放、修订旧页不改变顺序及 Esc 恢复", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=local")
+    await openMemoryNav(page)
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    await expect(stage).toHaveAttribute("data-motion", "")
+
+    // 1. 打开设置弹层调节标签密度（少 → 记忆标签隐藏；多 → 恢复显示）及连线长度/排斥力并恢复默认
+    await stage.getByTestId("mg-settings-btn").click()
+    const popover = page.getByTestId("mg-settings-popover")
+    await expect(popover).toBeVisible()
+    await popover.getByTestId("mg-labels-few").click()
+    const hiddenCount = await stage.locator('[data-mg-node^="memory:"][data-no-label="true"]').count()
+    expect(hiddenCount).toBe(30)
+
+    await popover.getByTestId("mg-labels-many").click()
+    const visibleAfterMany = await stage.locator('[data-mg-node^="memory:"][data-no-label="false"]').count()
+    expect(visibleAfterMany).toBeGreaterThan(0)
+
+    await popover.getByTestId("mg-len-long").click()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    await popover.getByTestId("mg-repel-strong").click()
+    await expect(stage).toHaveAttribute("data-motion", "")
+
+    await popover.getByTestId("mg-reset-layout-btn").click()
+    await expect(popover).toHaveCount(0)
+
+    // 2. 校验初始回放顺序，修订最早那篇旧页后 updatedAt 变新但回放顺序保持完全一致
+    const initialOrder = (await stage.getAttribute("data-replay-order")) ?? ""
+    const ids = initialOrder.split(",").filter(Boolean)
+    expect(ids.length).toBe(30)
+    const oldestId = ids[0]
+
+    await page.evaluate(async (id) => {
+      const { useMemoryStore } = await import("/src/stores/memory.ts")
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const detail = await useMemoryStore.getState().loadDetail(id)
+      await ipc.saveMemoryEntry({
+        ...detail.entry,
+        content: `${detail.entry.content}（已复核修订）`,
+        expectedRevision: detail.entry.revision,
+      })
+      await useMemoryStore.getState().refresh()
+    }, oldestId)
+
+    await expect(stage).toHaveAttribute("data-replay-order", initialOrder)
+
+    // 3. 点击回放启动动画，按 Esc 立即停止并恢复完整可见图谱
+    const replayBtn = stage.getByTestId("mg-replay-btn")
+    await expect(replayBtn).toBeEnabled()
+    await replayBtn.click()
+    await expect(stage).toHaveAttribute("data-motion", "play")
+    await page.keyboard.press("Escape")
+    await expect(stage).toHaveAttribute("data-motion", "")
+    await expect(stage.locator('[data-mg-node^="memory:"]')).toHaveCount(30)
+    expect(errors).toEqual([])
+  })
+
+  test("减少动态效果时禁用回放且布局调节即时静止", async ({ browser }) => {
+    const context = await browser.newContext({
+      reducedMotion: "reduce",
+      viewport: { width: 1000, height: 680 },
+    })
+    const page = await context.newPage()
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=local")
+    await openMemoryNav(page)
+
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    const replayBtn = stage.getByTestId("mg-replay-btn")
+    await expect(replayBtn).toBeDisabled()
+    await expect(replayBtn).toHaveAttribute("aria-label", "已启用减少动态效果")
+
+    // 减少动态效果下调整连线长度应同步收敛，不进入持续动画帧
+    await stage.getByTestId("mg-settings-btn").click()
+    await page.getByTestId("mg-len-short").click()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    expect(errors.filter((e) => !e.includes("reduced-motion-disabled"))).toEqual([])
+    await context.close()
+  })
+})

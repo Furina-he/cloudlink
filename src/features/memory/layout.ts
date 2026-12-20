@@ -1,13 +1,25 @@
-// P14 记忆图谱纯函数布局引擎：稳定确定性坐标、增量保留位置、缩放聚合与视口适配（无外部图库依赖）
+// P14 / P16e 记忆图谱纯函数布局与力导向引擎：确定性初始坐标、增量保留、项目/资源聚合、力导向迭代、屏幕标签避让与时间回放排序（无外部图库依赖）
 import type { MemoryGraphEdge, MemoryGraphNode, MemoryNodeKind } from "@/bindings"
 
 export const CLUSTER_SCALE_THRESHOLD = 0.72
-export const MIN_ZOOM = 0.42
-export const MAX_ZOOM = 2.0
+export const MIN_ZOOM = 0.24
+export const MAX_ZOOM = 2.6
 
 export interface Point {
   x: number
   y: number
+}
+
+export interface MemoryLayoutOptions {
+  length: number
+  repel: number
+  labels: 0 | 1 | 2
+}
+
+export const DEFAULT_LAYOUT_OPTIONS: MemoryLayoutOptions = {
+  length: 1,
+  repel: 1,
+  labels: 1,
 }
 
 export interface PositionedNode extends MemoryGraphNode {
@@ -15,17 +27,34 @@ export interface PositionedNode extends MemoryGraphNode {
   y: number
 }
 
+export interface SimNode {
+  key: string
+  kind: MemoryNodeKind
+  x: number
+  y: number
+  ax: number
+  ay: number
+  vx: number
+  vy: number
+  mass: number
+}
+
 export interface ClusterNode {
   key: string
   kind: "cluster" | MemoryNodeKind
+  clusterKind?: "project" | "asset"
   id: string
   title: string
   subtitle?: string
   count?: number
   assetType?: string
   provider?: string
+  assetId?: string
+  projectId?: string
   memoryKind?: MemoryGraphNode["memoryKind"]
   memoryStatus?: MemoryGraphNode["memoryStatus"]
+  createdAt?: string
+  updatedAt?: string
   recent: boolean
   x: number
   y: number
@@ -36,6 +65,7 @@ export interface ClusterEdge {
   fromKey: string
   toKey: string
   label?: string
+  source?: MemoryGraphEdge["source"]
   verification: MemoryGraphEdge["verification"]
 }
 
@@ -43,6 +73,7 @@ export interface ClusterView {
   nodes: ClusterNode[]
   edges: ClusterEdge[]
   nodeMap: Map<string, ClusterNode>
+  memberToCluster: Map<string, string>
   hasClusters: boolean
 }
 
@@ -50,6 +81,19 @@ export interface FitTransform {
   tx: number
   ty: number
   scale: number
+}
+
+export interface LabelPlacement {
+  visible: boolean
+  offsetX: number
+  offsetY: number
+}
+
+export interface EdgeCaption {
+  id: string
+  x: number
+  y: number
+  text: string
 }
 
 function hashSeed(input: string): number {
@@ -61,6 +105,13 @@ function hashSeed(input: string): number {
   return (h >>> 0) / 4294967295
 }
 
+export function nodeRadius(kind: ClusterNode["kind"]): number {
+  if (kind === "cluster") return 28
+  if (kind === "project") return 23
+  if (kind === "asset") return 18
+  return 10
+}
+
 /**
  * 为可见图谱计算确定性、无重叠的 2D 坐标。
  * 增量刷新时保留 `prevPositions` 里已有节点的坐标，只为新节点分配平滑初始位并局部排斥去重。
@@ -69,7 +120,8 @@ export function layoutGraph(
   nodes: MemoryGraphNode[],
   edges: MemoryGraphEdge[],
   prevPositions?: ReadonlyMap<string, Point>,
-  localCenterKey?: string | null
+  localCenterKey?: string | null,
+  options: Pick<MemoryLayoutOptions, "length" | "repel"> = DEFAULT_LAYOUT_OPTIONS
 ): { nodes: PositionedNode[]; positions: Map<string, Point> } {
   const pos = new Map<string, Point>()
   if (nodes.length === 0) return { nodes: [], positions: pos }
@@ -86,21 +138,73 @@ export function layoutGraph(
     neighbors.set(e.toKey, b)
   }
 
-  // 局部聚焦模式：中心节点居原点，1-hop 邻接节点按类型均匀环绕（不重叠）
+  // 局部聚焦模式：中心节点居原点，1-hop 均匀内环，2-hop 沿父节点外环舒展分布
   if (localCenterKey && byKey.has(localCenterKey)) {
     pos.set(localCenterKey, { x: 0, y: 0 })
-    const ring = nodes
-      .filter((n) => n.key !== localCenterKey)
+    const hop1Set = new Set(neighbors.get(localCenterKey) ?? [])
+    hop1Set.delete(localCenterKey)
+    const hop1 = nodes
+      .filter((n) => hop1Set.has(n.key))
       .sort((a, b) => kindOrder(a.kind) - kindOrder(b.kind) || a.title.localeCompare(b.title, "zh-CN") || a.key.localeCompare(b.key))
-    const total = ring.length
-    const radius = total <= 4 ? 195 : total <= 8 ? 225 : 260
-    ring.forEach((n, idx) => {
-      const angle = (idx / Math.max(1, total)) * Math.PI * 2 - Math.PI / 2
+    const hop2 = nodes
+      .filter((n) => n.key !== localCenterKey && !hop1Set.has(n.key))
+      .sort((a, b) => kindOrder(a.kind) - kindOrder(b.kind) || a.title.localeCompare(b.title, "zh-CN") || a.key.localeCompare(b.key))
+
+    const total1 = hop1.length
+    const radius1 = total1 <= 4 ? 195 : total1 <= 8 ? 225 : 255
+    const angleByKey = new Map<string, number>()
+    hop1.forEach((n, idx) => {
+      const angle = (idx / Math.max(1, total1)) * Math.PI * 2 - Math.PI / 2
+      angleByKey.set(n.key, angle)
       pos.set(n.key, {
-        x: Math.round(Math.cos(angle) * radius),
-        y: Math.round(Math.sin(angle) * radius * 0.84),
+        x: Math.round(Math.cos(angle) * radius1),
+        y: Math.round(Math.sin(angle) * radius1 * 0.84),
       })
     })
+
+    if (hop2.length > 0) {
+      const childrenByParent = new Map<string, MemoryGraphNode[]>()
+      const detached: MemoryGraphNode[] = []
+      for (const n of hop2) {
+        const parent = (neighbors.get(n.key) ?? []).find((k) => hop1Set.has(k))
+        if (parent) {
+          const list = childrenByParent.get(parent) ?? []
+          list.push(n)
+          childrenByParent.set(parent, list)
+        } else {
+          detached.push(n)
+        }
+      }
+      for (const [parentKey, list] of childrenByParent) {
+        const parentPos = pos.get(parentKey) ?? { x: 0, y: 0 }
+        const baseAngle = angleByKey.get(parentKey) ?? 0
+        const spread = Math.min(Math.PI * 0.85, Math.max(0.55, (list.length - 1) * 0.34))
+        list.forEach((child, idx) => {
+          const offset = list.length === 1 ? 0 : -spread / 2 + (idx / (list.length - 1)) * spread
+          const a = baseAngle + offset
+          const r = 135 + Math.floor(idx / 6) * 48
+          pos.set(child.key, {
+            x: Math.round(parentPos.x + Math.cos(a) * r),
+            y: Math.round(parentPos.y + Math.sin(a) * r * 0.86),
+          })
+        })
+      }
+      detached.forEach((n, idx) => {
+        const a = (idx / Math.max(1, detached.length)) * Math.PI * 2
+        pos.set(n.key, {
+          x: Math.round(Math.cos(a) * (radius1 + 150)),
+          y: Math.round(Math.sin(a) * (radius1 + 150) * 0.84),
+        })
+      })
+    }
+
+    if (options.length !== 1 || options.repel !== 1 || hop2.length > 0) {
+      const initial = finalizeLayout(nodes, pos)
+      const sim = buildSimNodes(initial.nodes, edges)
+      runForceSettle(sim, edges, options, hop2.length > 0 ? 110 : 80, localCenterKey)
+      const settled = new Map<string, Point>(sim.map((s) => [s.key, { x: s.x, y: s.y }]))
+      return finalizeLayout(nodes, settled)
+    }
     return finalizeLayout(nodes, pos)
   }
 
@@ -126,7 +230,7 @@ export function layoutGraph(
     }
   }
 
-  // 2. 项目中心位：水平/网格舒展分布，兼顾 1000×680 与 760×520 侧栏视口不裁切标签
+  // 2. 项目中心位
   const prjCols = Math.max(1, Math.min(3, Math.ceil(Math.sqrt(projects.length))))
   const prjSpanX = projects.length >= 3 ? 310 : 320
   const prjSpanY = 265
@@ -140,7 +244,7 @@ export function layoutGraph(
     pos.set(p.key, { x, y })
   })
 
-  // 3. 归属某个项目的资产绕项目下方弧线分布；无项目资产成排分布
+  // 3. 归属某个项目的资产绕项目下方弧线分布；无项目资产按星座展开
   const assetsByProject = new Map<string, MemoryGraphNode[]>()
   const looseAssets: MemoryGraphNode[] = []
   for (const a of assets) {
@@ -167,17 +271,31 @@ export function layoutGraph(
       })
     })
   }
+  const hasOnlyAssets = projects.length === 0 && looseAssets.length > 0
   const looseY = projects.length > 0 ? 142 : 0
-  looseAssets.forEach((a, idx) => {
-    const cols = Math.min(4, looseAssets.length)
-    const col = idx % cols
-    const row = Math.floor(idx / cols)
-    const rowCount = Math.min(cols, looseAssets.length - row * cols)
-    pos.set(a.key, {
-      x: (col - (rowCount - 1) / 2) * 155,
-      y: looseY + row * 110,
+  if (hasOnlyAssets && looseAssets.length >= 3) {
+    // 无项目时按均衡环形分布资源中心，给各资源的记忆簇留足呼吸空间
+    const rx = Math.max(230, 175 + looseAssets.length * 22)
+    const ry = Math.max(165, 130 + looseAssets.length * 14)
+    looseAssets.forEach((a, idx) => {
+      const angle = (idx / looseAssets.length) * Math.PI * 2 - Math.PI * 0.65
+      pos.set(a.key, {
+        x: Math.round(Math.cos(angle) * rx),
+        y: Math.round(Math.sin(angle) * ry),
+      })
     })
-  })
+  } else {
+    looseAssets.forEach((a, idx) => {
+      const cols = Math.min(4, looseAssets.length)
+      const col = idx % cols
+      const row = Math.floor(idx / cols)
+      const rowCount = Math.min(cols, looseAssets.length - row * cols)
+      pos.set(a.key, {
+        x: (col - (rowCount - 1) / 2) * 185,
+        y: looseY + row * 120,
+      })
+    })
+  }
 
   // 4. 知识节点：若有邻接锚点则取邻接质心外推，孤立知识整齐排在下方独立区
   const orphanMemories: MemoryGraphNode[] = []
@@ -186,11 +304,13 @@ export function layoutGraph(
     if (pos.has(m.key)) continue
     const adj = (neighbors.get(m.key) ?? []).filter((k) => pos.has(k))
     const projectAnchorKey = m.projectId && pos.has(`project:${m.projectId}`) ? `project:${m.projectId}` : null
-    if (adj.length === 0 && !projectAnchorKey) {
+    const assetAnchorKey = m.assetId && pos.has(`asset:${m.assetId}`) ? `asset:${m.assetId}` : null
+    if (adj.length === 0 && !projectAnchorKey && !assetAnchorKey) {
       orphanMemories.push(m)
       continue
     }
-    const anchorKeys = adj.length > 0 ? adj : [projectAnchorKey!]
+    const anchorKeys =
+      adj.length > 0 ? adj : assetAnchorKey ? [assetAnchorKey] : [projectAnchorKey!]
     let cx = 0
     let cy = 0
     for (const ak of anchorKeys) {
@@ -200,14 +320,14 @@ export function layoutGraph(
     }
     cx /= anchorKeys.length
     cy /= anchorKeys.length
-    const groupKey = projectAnchorKey ?? anchorKeys[0]
+    const groupKey = assetAnchorKey ?? projectAnchorKey ?? anchorKeys[0]
     const seq = placedPerAnchor.get(groupKey) ?? 0
     placedPerAnchor.set(groupKey, seq + 1)
-    const angle = ((seq * 2.399963) + hashSeed(m.key) * 0.8) - Math.PI * 0.6
-    const ring = 122 + Math.floor(seq / 6) * 58
+    const angle = seq * 2.399963 + hashSeed(m.key) * 0.8 - Math.PI * 0.6
+    const ring = (hasOnlyAssets ? 94 : 118) + Math.sqrt(seq) * (hasOnlyAssets ? 22 : 28)
     pos.set(m.key, {
       x: cx + Math.cos(angle) * ring,
-      y: cy + Math.sin(angle) * ring * 0.82,
+      y: cy + Math.sin(angle) * ring * 0.84,
     })
   }
 
@@ -227,19 +347,26 @@ export function layoutGraph(
     })
   }
 
-  // 5. 有限次确定性排斥与弱边拉近，确保无重叠、标签可读且立即收敛静止
+  // 5. 若全部为新布局（无固定历史节点），使用确定性力导向收敛；增量更新时只局部排斥新增节点以保持已有位置不变
+  if (fixedKeys.size === 0) {
+    const initial = finalizeLayout(nodes, pos)
+    const sim = buildSimNodes(initial.nodes, edges)
+    runForceSettle(sim, edges, options, 150)
+    const settled = new Map<string, Point>(sim.map((s) => [s.key, { x: s.x, y: s.y }]))
+    return finalizeLayout(nodes, settled)
+  }
+
   const mutableKeys = nodes.map((n) => n.key).filter((k) => !fixedKeys.has(k))
   const allKeys = nodes.map((n) => n.key)
-  const iterations = fixedKeys.size > 0 ? 28 : 55
-  const minSepX = 136
-  const minSepY = 86
+  const iterations = 28
+  const minSepX = 128
+  const minSepY = 82
 
   for (let step = 0; step < iterations; step++) {
     const cool = 1 - step / (iterations + 4)
     const disp = new Map<string, Point>()
     for (const k of mutableKeys) disp.set(k, { x: 0, y: 0 })
 
-    // 节点间椭圆排斥（横向给标签更多呼吸空间）
     for (let i = 0; i < allKeys.length; i++) {
       for (let j = i + 1; j < allKeys.length; j++) {
         const ka = allKeys[i]
@@ -277,7 +404,6 @@ export function layoutGraph(
       }
     }
 
-    // 温和边拉力，使关联节点保持视觉聚拢
     for (const e of edges) {
       const pa = pos.get(e.fromKey)
       const pb = pos.get(e.toKey)
@@ -288,7 +414,7 @@ export function layoutGraph(
       const dx = pb.x - pa.x
       const dy = pb.y - pa.y
       const dist = Math.hypot(dx, dy)
-      const target = 185
+      const target = 165 * options.length
       if (dist > target) {
         const pull = Math.min(18, (dist - target) * 0.055) * cool
         const fx = (dx / dist) * pull
@@ -317,6 +443,126 @@ export function layoutGraph(
   return finalizeLayout(nodes, pos)
 }
 
+/** 根据已定位节点与边构造力导向模拟状态 */
+export function buildSimNodes(
+  nodes: ReadonlyArray<PositionedNode>,
+  edges: ReadonlyArray<{ fromKey: string; toKey: string }>,
+  anchors?: ReadonlyMap<string, Point>
+): SimNode[] {
+  const degree = new Map<string, number>()
+  for (const e of edges) {
+    degree.set(e.fromKey, (degree.get(e.fromKey) ?? 0) + 1)
+    degree.set(e.toKey, (degree.get(e.toKey) ?? 0) + 1)
+  }
+  return nodes.map((n) => {
+    const anchor = anchors?.get(n.key) ?? { x: n.x, y: n.y }
+    return {
+      key: n.key,
+      kind: n.kind,
+      x: n.x,
+      y: n.y,
+      ax: anchor.x,
+      ay: anchor.y,
+      vx: 0,
+      vy: 0,
+      mass: 1 + (degree.get(n.key) ?? 0) * 0.12,
+    }
+  })
+}
+
+/**
+ * 执行单步力导向迭代（参考 Obsidian 弹簧 + 排斥 + 弱锚点约束 + 质量阻尼）。
+ * 返回本步最大节点速度，供动画帧判断收敛停止。
+ */
+export function stepForceLayout(
+  nodes: SimNode[],
+  edges: ReadonlyArray<{ fromKey: string; toKey: string }>,
+  options: Pick<MemoryLayoutOptions, "length" | "repel">,
+  fixedKey?: string | null
+): number {
+  const byKey = new Map(nodes.map((n) => [n.key, n]))
+  const lenScale = Math.max(0.4, Math.min(2.2, options.length))
+  const repelScale = Math.max(0.2, Math.min(3, options.repel))
+
+  for (const edge of edges) {
+    const a = byKey.get(edge.fromKey)
+    const b = byKey.get(edge.toKey)
+    if (!a || !b) continue
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const dist = Math.max(1, Math.hypot(dx, dy))
+    const baseLen = a.kind === "memory" || b.kind === "memory" ? 96 : 196
+    const force = (0.034 * (dist - baseLen * lenScale)) / dist
+    a.vx += dx * force
+    a.vy += dy * force
+    b.vx -= dx * force
+    b.vy -= dy * force
+  }
+
+  for (let i = 0; i < nodes.length; i++) {
+    const a = nodes[i]
+    for (let j = i + 1; j < nodes.length; j++) {
+      const b = nodes[j]
+      let dx = a.x - b.x
+      let dy = a.y - b.y
+      if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+        dx = 0.01
+        dy = 0.01
+      }
+      const dist = Math.max(1, Math.hypot(dx, dy))
+      const minGap = (a.kind === "memory" ? 26 : 52) + (b.kind === "memory" ? 26 : 52)
+      const push =
+        Math.min(12, (6400 * repelScale) / (dist * dist)) +
+        0.15 * Math.max(0, minGap - dist)
+      const fx = (dx / dist) * push
+      const fy = (dy / dist) * push
+      a.vx += fx
+      a.vy += fy
+      b.vx -= fx
+      b.vy -= fy
+    }
+  }
+
+  let speed = 0
+  for (const n of nodes) {
+    if (n.key === fixedKey) {
+      n.vx = 0
+      n.vy = 0
+      continue
+    }
+    const bias = n.kind === "memory" ? 0.004 : 0.018
+    const damping = 0.78 / Math.sqrt(Math.max(1, n.mass))
+    n.vx = (n.vx + bias * (n.ax - n.x)) * damping
+    n.vy = (n.vy + bias * (n.ay - n.y)) * damping
+    n.x += n.vx
+    n.y += n.vy
+    speed = Math.max(speed, Math.abs(n.vx), Math.abs(n.vy))
+  }
+  return speed
+}
+
+/** 同步迭代直至收敛或达到上限（用于初始稳定布局与减少动态效果下的即时重排） */
+export function runForceSettle(
+  nodes: SimNode[],
+  edges: ReadonlyArray<{ fromKey: string; toKey: string }>,
+  options: Pick<MemoryLayoutOptions, "length" | "repel">,
+  maxIterations = 150,
+  fixedKey?: string | null
+): number {
+  let still = 0
+  let lastSpeed = 0
+  for (let i = 0; i < maxIterations; i++) {
+    lastSpeed = stepForceLayout(nodes, edges, options, fixedKey)
+    still = lastSpeed < 0.045 ? still + 1 : 0
+    if (still >= 5) break
+  }
+  for (const n of nodes) {
+    n.vx = 0
+    n.vy = 0
+  }
+  return lastSpeed
+}
+
 function kindOrder(k: MemoryNodeKind): number {
   return k === "project" ? 0 : k === "asset" ? 1 : 2
 }
@@ -336,20 +582,25 @@ function finalizeLayout(
 }
 
 /**
- * 缩小时按项目聚合：每个拥有至少 1 个归属成员的项目收敛成「项目簇」，
- * 跨项目边与未归属节点照常保留。
+ * 缩小时聚合（P14 + P16e）：
+ * 1. 先按项目聚合：拥有至少 1 个归属成员的项目收敛成「项目簇」；
+ * 2. 未归入项目的记忆按资源聚合：拥有至少 1 篇未归属项目知识的资源收敛成「资源簇」；
+ * 3. 零记忆的孤立资源与独立知识节点照常保留，跨簇边去重保留。
  */
 export function buildClusterView(
   nodes: PositionedNode[],
   edges: MemoryGraphEdge[],
-  formatSubtitle: (assets: number, memories: number) => string
+  formatProjectSubtitle: (assets: number, memories: number) => string,
+  formatAssetSubtitle: (memories: number) => string = (m) => `${m} 篇知识`
 ): ClusterView {
   const projects = nodes.filter((n) => n.kind === "project")
   const assigned = new Set<string>()
   const clusterNodes: ClusterNode[] = []
   const clusterMap = new Map<string, ClusterNode>()
+  const memberToCluster = new Map<string, string>()
   let hasClusters = false
 
+  // 1. 先按项目聚合
   for (const p of projects) {
     const members = nodes.filter((n) => n.key !== p.key && n.projectId === p.id)
     if (members.length === 0) continue
@@ -361,19 +612,73 @@ export function buildClusterView(
     const cn: ClusterNode = {
       key: p.key,
       kind: "cluster",
+      clusterKind: "project",
       id: p.id,
       title: p.title,
-      subtitle: formatSubtitle(assetCount, memCount),
+      subtitle: formatProjectSubtitle(assetCount, memCount),
       count: members.length + 1,
+      projectId: p.id,
       recent: members.some((m) => m.recent),
       x: p.x,
       y: p.y,
     }
     clusterNodes.push(cn)
     clusterMap.set(p.key, cn)
-    for (const m of members) clusterMap.set(m.key, cn)
+    memberToCluster.set(p.key, cn.key)
+    for (const m of members) {
+      clusterMap.set(m.key, cn)
+      memberToCluster.set(m.key, cn.key)
+    }
   }
 
+  // 预先索引 memory-scope 归属边，支持未设 assetId 的旧快照仍可归入对应资源
+  const scopeAssetOfMemory = new Map<string, string>()
+  for (const e of edges) {
+    if (e.source !== "memory-scope") continue
+    if (e.fromKind === "memory" && e.toKind === "asset" && !scopeAssetOfMemory.has(e.fromKey)) {
+      scopeAssetOfMemory.set(e.fromKey, e.toId)
+    } else if (e.toKind === "memory" && e.fromKind === "asset" && !scopeAssetOfMemory.has(e.toKey)) {
+      scopeAssetOfMemory.set(e.toKey, e.fromId)
+    }
+  }
+
+  // 2. 未归入项目的记忆按资源聚合
+  const unassignedAssets = nodes.filter((n) => n.kind === "asset" && !assigned.has(n.key))
+  for (const a of unassignedAssets) {
+    const members = nodes.filter((n) => {
+      if (n.kind !== "memory" || assigned.has(n.key)) return false
+      const ownerAsset = n.assetId ?? scopeAssetOfMemory.get(n.key)
+      return ownerAsset === a.id
+    })
+    if (members.length === 0) continue
+    hasClusters = true
+    assigned.add(a.key)
+    for (const m of members) assigned.add(m.key)
+    const cn: ClusterNode = {
+      key: a.key,
+      kind: "cluster",
+      clusterKind: "asset",
+      id: a.id,
+      title: a.title,
+      subtitle: formatAssetSubtitle(members.length),
+      count: members.length,
+      assetType: a.assetType,
+      provider: a.provider,
+      assetId: a.id,
+      recent: members.some((m) => m.recent),
+      x: a.x,
+      y: a.y,
+    }
+    clusterNodes.push(cn)
+    clusterMap.set(a.key, cn)
+    memberToCluster.set(a.key, cn.key)
+    for (const m of members) {
+      clusterMap.set(m.key, cn)
+      memberToCluster.set(m.key, cn.key)
+    }
+  }
+
+  // 3. 保留孤立节点（无记忆的资源、全局知识等）
   for (const n of nodes) {
     if (assigned.has(n.key)) continue
     const cn: ClusterNode = {
@@ -384,14 +689,19 @@ export function buildClusterView(
       subtitle: n.subtitle,
       assetType: n.assetType,
       provider: n.provider,
+      assetId: n.assetId,
+      projectId: n.projectId,
       memoryKind: n.memoryKind,
       memoryStatus: n.memoryStatus,
+      createdAt: n.createdAt,
+      updatedAt: n.updatedAt,
       recent: n.recent,
       x: n.x,
       y: n.y,
     }
     clusterNodes.push(cn)
     clusterMap.set(n.key, cn)
+    memberToCluster.set(n.key, cn.key)
   }
 
   const seen = new Set<string>()
@@ -408,6 +718,7 @@ export function buildClusterView(
       fromKey: a.key,
       toKey: b.key,
       label: e.meaning,
+      source: e.source,
       verification: e.verification,
     })
   }
@@ -416,8 +727,169 @@ export function buildClusterView(
     nodes: clusterNodes,
     edges: clusterEdges,
     nodeMap: new Map(clusterNodes.map((n) => [n.key, n])),
+    memberToCluster,
     hasClusters,
   }
+}
+
+/** P16e：按首次记录时间 `createdAt` 升序排列可见记忆（修订旧页只改 updatedAt，不影响回放顺序） */
+export function sortMemoriesByFirstRecorded<
+  T extends Pick<MemoryGraphNode, "key" | "id" | "kind" | "createdAt" | "updatedAt">,
+>(nodes: ReadonlyArray<T>): T[] {
+  return nodes
+    .filter((n) => n.kind === "memory")
+    .slice()
+    .sort((a, b) => {
+      const ta = a.createdAt ?? a.updatedAt ?? ""
+      const tb = b.createdAt ?? b.updatedAt ?? ""
+      return ta.localeCompare(tb) || a.id.localeCompare(b.id)
+    })
+}
+
+/** 估算节点标签在屏幕上的像素宽度（用于无 DOM 抖动的标签避让） */
+export function estimateNodeLabelWidth(text: string, isMemory: boolean): number {
+  let units = 0
+  for (const ch of text) units += ch.charCodeAt(0) > 127 ? 1.85 : 1
+  const charPx = isMemory ? 6.5 : 7.1
+  return Math.min(168, Math.max(40, Math.round(units * charPx + 14)))
+}
+
+interface Box {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+function boxesOverlap(a: Box, b: Box): boolean {
+  return Math.abs(a.x - b.x) * 2 < a.w + b.w + 6 && Math.abs(a.y - b.y) * 2 < a.h + b.h + 4
+}
+
+export interface ScreenNodeForLabels {
+  key: string
+  kind: ClusterNode["kind"]
+  title: string
+  px: number
+  py: number
+  rank: number
+  ownerKey?: string
+  width?: number
+}
+
+/**
+ * 屏幕空间标签碰撞避让与密度控制（对齐原型 memory.js labels()）：
+ * - 先为每个节点图形保留禁区；
+ * - 按优先级（高亮/命中 > 邻接 > 项目/资源 > 近期/待核实记忆 > 普通记忆）依次尝试下方/上方/左右候选位；
+ * - 密度 0（少）隐藏非激活记忆标签；密度 1（中）在高密缩放时按归属限流；密度 2（多）尽可能展示全部不重叠标签；
+ * - 返回不与节点及标签重叠的当前激活边说明胶囊。
+ */
+export function placeScreenLabels(
+  nodes: ReadonlyArray<ScreenNodeForLabels>,
+  edges: ReadonlyArray<{
+    id: string
+    fromKey: string
+    toKey: string
+    label?: string
+    source?: MemoryGraphEdge["source"]
+  }>,
+  stageW: number,
+  stageH: number,
+  scale: number,
+  fitScale: number,
+  density: 0 | 1 | 2,
+  activeKey: string | null,
+  showEdgeCaptions: boolean
+): { labels: Map<string, LabelPlacement>; captions: EdgeCaption[] } {
+  const labels = new Map<string, LabelPlacement>()
+  const captions: EdgeCaption[] = []
+  if (stageW <= 0 || stageH <= 0 || nodes.length === 0) return { labels, captions }
+
+  const busy: Box[] = nodes.map((n) => {
+    const r = nodeRadius(n.kind)
+    return { x: n.px, y: n.py, w: r * 2, h: r * 2 }
+  })
+  const byKey = new Map(nodes.map((n) => [n.key, n]))
+  const order = [...nodes].sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))
+  const sparse = nodes.length > 16 && scale < fitScale * 1.35
+  const budget = sparse ? Math.max(4, Math.round(stageW / 160)) : 18
+  const perOwner = new Map<string, number>()
+  let shownMemory = 0
+
+  for (const n of order) {
+    const isMemory = n.kind === "memory"
+    const r = nodeRadius(n.kind)
+    const width = n.width && n.width > 0 ? Math.min(168, n.width) : estimateNodeLabelWidth(n.title, isMemory)
+    const owner = n.ownerKey ?? "__free__"
+    const crowded = sparse && (perOwner.get(owner) ?? 0) >= 2
+    const hideByDensity =
+      isMemory &&
+      n.rank < 4 &&
+      (density === 0 || (density === 1 && (crowded || shownMemory >= budget)))
+
+    const dy = r + (n.kind === "cluster" ? 18 : 15)
+    const dx = width / 2 + r + 6
+    const offsets: [number, number][] = [
+      [0, dy],
+      [0, -dy],
+      [dx, 0],
+      [-dx, 0],
+    ]
+    if (!isMemory) {
+      offsets.push([0, dy + 16], [0, -dy - 16], [dx, dy], [-dx, dy])
+    }
+    const candidates: Box[] = offsets.map(([ox, oy]) => ({
+      x: n.px + ox,
+      y: n.py + oy,
+      w: width,
+      h: 20,
+    }))
+    const available = candidates.filter(
+      (b) => b.x > width / 2 + 4 && b.x + width / 2 < stageW - 4 && b.y > 46 && b.y < stageH - 48
+    )
+    let box = available.find((c) => !busy.some((other) => boxesOverlap(c, other)))
+    if (!box && (n.key === activeKey || !isMemory)) {
+      box = available[0] ?? candidates[0]
+    }
+
+    if (hideByDensity || !box) {
+      labels.set(n.key, { visible: false, offsetX: 0, offsetY: dy })
+      continue
+    }
+
+    labels.set(n.key, {
+      visible: true,
+      offsetX: Math.round(box.x - n.px),
+      offsetY: Math.round(box.y - n.py),
+    })
+    busy.push(box)
+    if (isMemory) {
+      shownMemory += 1
+      perOwner.set(owner, (perOwner.get(owner) ?? 0) + 1)
+    }
+  }
+
+  if (showEdgeCaptions && activeKey) {
+    const activeNode = byKey.get(activeKey)
+    for (const edge of edges) {
+      if (!edge.label) continue
+      if (edge.fromKey !== activeKey && edge.toKey !== activeKey) continue
+      if (edge.source === "memory-scope" && activeNode?.kind !== "memory") continue
+      const a = byKey.get(edge.fromKey)
+      const b = byKey.get(edge.toKey)
+      if (!a || !b) continue
+      const rect: Box = {
+        x: Math.round((a.px + b.px) / 2),
+        y: Math.round((a.py + b.py) / 2),
+        w: measureEdgeLabelWidth(edge.label),
+        h: 20,
+      }
+      if (busy.some((other) => boxesOverlap(rect, other))) continue
+      busy.push(rect)
+      captions.push({ id: edge.id, x: rect.x, y: rect.y, text: edge.label })
+    }
+  }
+
+  return { labels, captions }
 }
 
 /** 计算适配所有可见节点的变换（为四角 HUD 留出安全边距） */
@@ -431,9 +903,9 @@ export function computeFitTransform(
     return { tx: Math.round(stageW / 2), ty: Math.round(stageH / 2), scale: 1 }
   }
   const compact = stageW < 640 || stageH < 460
-  const padX = compact ? 36 : 84
+  const padX = compact ? 42 : 84
   const padTop = compact ? 58 : 74
-  const padBottom = compact ? 66 : 82
+  const padBottom = compact ? 66 : 84
   let minX = Infinity
   let maxX = -Infinity
   let minY = Infinity
@@ -444,12 +916,12 @@ export function computeFitTransform(
     if (n.y < minY) minY = n.y
     if (n.y > maxY) maxY = n.y
   }
-  const spanW = Math.max(200, maxX - minX + 190)
-  const spanH = Math.max(150, maxY - minY + 115)
+  const spanW = Math.max(200, maxX - minX + 160)
+  const spanH = Math.max(150, maxY - minY + 110)
   const availW = Math.max(180, stageW - padX * 2)
   const availH = Math.max(140, stageH - padTop - padBottom)
   const rawScale = Math.min(availW / spanW, availH / spanH)
-  const minAutoScale = compact ? 0.62 : 0.74
+  const minAutoScale = nodes.length > 16 ? (compact ? 0.34 : 0.42) : compact ? 0.62 : 0.74
   const scale =
     forceScale !== undefined
       ? clampZoom(forceScale)
@@ -550,14 +1022,14 @@ export function findNearestVisibleNode(
   return best
 }
 
-/** 截断过长的画布边标签，避免 SVG 文字超出圆角背景框 */
+/** 截断过长的画布边标签，避免文字超出圆角背景框 */
 export function formatEdgeCanvasLabel(text: string): string {
   const clean = text.trim()
   if ([...clean].length <= 14) return clean
   return `${[...clean].slice(0, 13).join("")}…`
 }
 
-/** 估算 SVG 边标签胶囊宽度 */
+/** 估算边标签胶囊宽度 */
 export function measureEdgeLabelWidth(text: string): number {
   let units = 0
   for (const ch of text) units += ch.charCodeAt(0) > 127 ? 1.85 : 1
