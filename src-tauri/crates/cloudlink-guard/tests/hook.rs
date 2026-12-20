@@ -388,7 +388,7 @@ fn p16f_preflight_failure_still_audits_and_execution_failure_preserves_risk_reas
     assert_eq!(fail_out.status.code(), Some(125));
     let fail_report: Value = serde_json::from_slice(&fail_out.stderr).unwrap();
     assert_eq!(fail_report["state"], "failed");
-    assert_eq!(fail_report["reasonId"], "execution-unavailable");
+    assert_eq!(fail_report["reasonId"], "execution-program-unavailable");
     assert_eq!(fail_report["riskReasonId"], "credential-read");
     let fail_records = broken_fixture.records();
     assert!(
