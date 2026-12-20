@@ -211,13 +211,13 @@ test.describe("键盘焦点（P6 无障碍复查）", () => {
     await page.keyboard.press("Enter")
     await expect(detailTitle(page)).toBeFocused()
     await expect(page.getByRole("tab")).toHaveCount(0)
-    // 标题中的快捷改名可聚焦；之后才是「测试连接」「⋯」和 Agent 权限设置。
+    // 标题中的快捷改名可聚焦；之后依次是「测试连接」「⋯」和 Agent 权限设置（P16b 已将静态探测移入「服务与目录」）。
     await page.keyboard.press("Tab")
     await expect(page.getByRole("button", { name: "重命名 香港边缘节点" })).toBeFocused()
     await page.keyboard.press("Tab")
     await expect(page.getByRole("button", { name: "测试连接", exact: true })).toBeFocused()
     await page.keyboard.press("Tab")
-    await page.keyboard.press("Tab")
+    await expect(page.getByRole("button", { name: "更多操作", exact: true })).toBeFocused()
     await page.keyboard.press("Tab")
     await expect(page.getByRole("button", { name: "确认变更", exact: true })).toBeFocused()
   })

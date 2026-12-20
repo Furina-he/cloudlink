@@ -561,7 +561,7 @@ fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
         let mut st = x64_transport.state.lock().unwrap();
         st.env_stdout = st
             .env_stdout
-            .replace("SYS_INFO=0 0 0", "SYS_INFO=1 1 1")
+            .replace("SYS_INFO=0 0 0", "SYS_INFO=1 0 1")
             .replace("SYS_ACTIVE=0", "SYS_ACTIVE=1");
         st.calls = 0;
     }

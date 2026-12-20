@@ -137,8 +137,10 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     origNx: number
     origNy: number
     dragged: boolean
+    pausedMotion: MotionMode
   } | null>(null)
   const suppressClickRef = useRef(false)
+  const lastPaintedRef = useRef<Map<string, Point>>(new Map())
 
   // 力导向与动画帧可变状态（高频 60fps 帧内直接写 DOM，收敛后回写 store）
   const frameRef = useRef<number | null>(null)
@@ -368,6 +370,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     const screen = new Map<string, Point>()
     for (const n of nodes) {
       const pt = coords.get(n.key) ?? { x: n.x, y: n.y }
+      lastPaintedRef.current.set(n.key, pt)
       const px = Math.round(pt.x * vp.scale + vp.tx)
       const py = Math.round(pt.y * vp.scale + vp.ty)
       screen.set(n.key, { x: px, y: py })
@@ -752,6 +755,10 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
           key: s.node.key,
           kind: s.node.kind,
           title: s.node.title,
+          subtitle:
+            s.node.kind === "cluster" && s.node.clusterKind !== "asset"
+              ? s.node.subtitle
+              : undefined,
           px: s.px,
           py: s.py,
           rank: s.rank,
@@ -879,12 +886,25 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     if (e.button !== 0) return
     const target = e.target as HTMLElement
     if (target.closest("[data-mg-hud]")) return
-    if (motionModeRef.current) {
-      finishMotion(motionModeRef.current === "layout" || motionModeRef.current === "settle")
-    }
     const nodeBtn = target.closest<HTMLButtonElement>("[data-mg-node]")
     const nodeKey = nodeBtn?.dataset.mgNode ?? null
     const node = nodeKey ? displayNodeMap.get(nodeKey) : undefined
+    let pausedMotion: MotionMode = ""
+    if (motionModeRef.current) {
+      if (node) {
+        // 按下节点时原地暂停当前帧，避免节点在 pointerup/click 之前跳走导致点击落空
+        pausedMotion = motionModeRef.current
+        if (frameRef.current !== null) {
+          cancelAnimationFrame(frameRef.current)
+          frameRef.current = null
+        }
+      } else {
+        finishMotion(motionModeRef.current === "layout" || motionModeRef.current === "settle")
+      }
+    }
+    const origPt = node
+      ? (pausedMotion ? lastPaintedRef.current.get(node.key) : undefined) ?? { x: node.x, y: node.y }
+      : { x: 0, y: 0 }
     const cur = useUIStore.getState().memoryViewport
     dragRef.current = {
       pointerId: e.pointerId,
@@ -893,9 +913,10 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
       startY: e.clientY,
       origTx: cur.tx,
       origTy: cur.ty,
-      origNx: node?.x ?? 0,
-      origNy: node?.y ?? 0,
+      origNx: origPt.x,
+      origNy: origPt.y,
       dragged: false,
+      pausedMotion,
     }
     suppressClickRef.current = false
     setSearchOpen(false)
@@ -914,6 +935,25 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     if (!drag.dragged) {
       drag.dragged = true
       suppressClickRef.current = true
+      if (drag.pausedMotion) {
+        for (const btn of nodeElsRef.current.values()) {
+          btn.style.removeProperty("opacity")
+          btn.disabled = false
+        }
+        for (const line of lineElsRef.current.values()) {
+          line.style.removeProperty("opacity")
+        }
+        if (drag.nodeKey && !clustered) {
+          const painted = lastPaintedRef.current
+          simRef.current = buildSimNodes(layoutNodes, rawEdges, simAnchorRef.current).map((s) => {
+            const pt = painted.get(s.key)
+            return pt ? { ...s, x: pt.x, y: pt.y } : s
+          })
+        } else {
+          finishMotion(drag.pausedMotion === "layout" || drag.pausedMotion === "settle")
+        }
+        drag.pausedMotion = ""
+      }
       if (!e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.setPointerCapture(e.pointerId)
       }
@@ -957,6 +997,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     if (!drag || drag.pointerId !== e.pointerId) return
     const movedNode = Boolean(drag.nodeKey && !clustered && drag.dragged)
     const clickedBlank = !drag.nodeKey && !drag.dragged
+    const pausedMotion = drag.pausedMotion
     dragRef.current = null
     setPanning(false)
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -982,6 +1023,13 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
           startMotion("settle")
         }
       }
+    } else if (pausedMotion) {
+      // 等待 click 优先触发 handleActivateNode；若未触发点击（例如取消按下），再安全收尾
+      window.setTimeout(() => {
+        if (motionModeRef.current === pausedMotion) {
+          finishMotion(pausedMotion === "layout" || pausedMotion === "settle")
+        }
+      }, 0)
     }
   }
 
@@ -1234,18 +1282,34 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
               onKeyDown={(e) => onNodeKeyDown(node, e)}
             >
               <NodeShape node={node} />
-              <span
-                className="mg-label"
-                style={{
-                  left: `calc(50% + ${offsetX}px)`,
-                  top: `calc(50% + ${offsetY}px)`,
-                }}
-              >
-                {node.title}
-              </span>
-              {node.kind === "cluster" && node.subtitle && (
-                <span className="mg-sublabel">{node.subtitle}</span>
-              )}
+              {(() => {
+                const showSub =
+                  node.kind === "cluster" && node.clusterKind !== "asset" && Boolean(node.subtitle)
+                return (
+                  <>
+                    <span
+                      className="mg-label"
+                      style={{
+                        left: `calc(50% + ${offsetX}px)`,
+                        top: `calc(50% + ${showSub ? offsetY - 8 : offsetY}px)`,
+                      }}
+                    >
+                      {node.title}
+                    </span>
+                    {showSub && (
+                      <span
+                        className="mg-sublabel"
+                        style={{
+                          left: `calc(50% + ${offsetX}px)`,
+                          top: `calc(50% + ${offsetY + 9}px)`,
+                        }}
+                      >
+                        {node.subtitle}
+                      </span>
+                    )}
+                  </>
+                )
+              })()}
             </button>
           )
         })}

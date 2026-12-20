@@ -769,6 +769,7 @@ export interface ScreenNodeForLabels {
   key: string
   kind: ClusterNode["kind"]
   title: string
+  subtitle?: string
   px: number
   py: number
   rank: number
@@ -817,8 +818,13 @@ export function placeScreenLabels(
 
   for (const n of order) {
     const isMemory = n.kind === "memory"
+    const hasSubtitle = Boolean(n.subtitle)
     const r = nodeRadius(n.kind)
-    const width = n.width && n.width > 0 ? Math.min(168, n.width) : estimateNodeLabelWidth(n.title, isMemory)
+    const titleWidth =
+      n.width && n.width > 0 ? Math.min(168, n.width) : estimateNodeLabelWidth(n.title, isMemory)
+    const subWidth = n.subtitle ? estimateNodeLabelWidth(n.subtitle, true) : 0
+    const width = Math.min(168, Math.max(titleWidth, subWidth))
+    const labelH = hasSubtitle ? 36 : 20
     const owner = n.ownerKey ?? "__free__"
     const crowded = sparse && (perOwner.get(owner) ?? 0) >= 2
     const hideByDensity =
@@ -826,7 +832,7 @@ export function placeScreenLabels(
       n.rank < 4 &&
       (density === 0 || (density === 1 && (crowded || shownMemory >= budget)))
 
-    const dy = r + (n.kind === "cluster" ? 18 : 15)
+    const dy = r + (n.kind === "cluster" ? (hasSubtitle ? 26 : 18) : 15)
     const dx = width / 2 + r + 6
     const offsets: [number, number][] = [
       [0, dy],
@@ -841,7 +847,7 @@ export function placeScreenLabels(
       x: n.px + ox,
       y: n.py + oy,
       w: width,
-      h: 20,
+      h: labelH,
     }))
     const available = candidates.filter(
       (b) => b.x > width / 2 + 4 && b.x + width / 2 < stageW - 4 && b.y > 46 && b.y < stageH - 48
