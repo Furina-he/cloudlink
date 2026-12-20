@@ -829,7 +829,7 @@ mod tests {
             duration_ms: 42,
             ..Default::default()
         };
-        audit(&root, &input, "req_1", "fixture-epoch", &output, "allowed", None);
+        audit(&root, &input, "req_1", "fixture-epoch", &output, "allowed", None, None);
         let directory = root.join("guard/log");
         let log = fs::read_dir(&directory)
             .unwrap()
