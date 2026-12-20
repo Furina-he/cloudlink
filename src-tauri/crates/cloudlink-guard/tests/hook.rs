@@ -77,6 +77,7 @@ impl Fixture {
     fn run(&self, input: &[u8], args: &[&str]) -> Output {
         let mut child = Command::new(&self.exe)
             .args(args)
+            .current_dir(&self.root)
             .env("HOME", self.root.join("unused-home"))
             .env("USERPROFILE", self.root.join("unused-profile"))
             .env("APPDATA", self.root.join("unused-appdata"))
