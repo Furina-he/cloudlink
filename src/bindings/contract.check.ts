@@ -324,6 +324,7 @@ export type ContractCheck = [
   Assert<Same<H.MonitorHistoryResponse, GMonitor.MonitorHistoryResponse>>,
   Assert<Same<H.MonitorHubSyncConfig, GMonitor.MonitorHubSyncConfig>>,
   Assert<Same<H.MonitorLocateEvent, GMonitor.MonitorLocateEvent>>,
+  Assert<Same<H.MonitorProgressEvent, GMonitor.MonitorProgressEvent>>,
   Assert<Same<H.MonitorStepRecord, GMonitor.MonitorStepRecord>>,
   Assert<Same<H.MonitorSyncMode, GMonitor.MonitorSyncMode>>,
   Assert<Same<H.ProbeArch, GMonitor.ProbeArch>>,

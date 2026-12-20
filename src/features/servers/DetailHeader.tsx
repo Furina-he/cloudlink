@@ -1,19 +1,16 @@
 // 服务器详情的标题行、状态行和问题行（PRD 6.4）
-import { CopyIcon, EllipsisIcon, FolderOpenIcon, PackageIcon, PencilIcon, RadarIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react"
+import { CopyIcon, EllipsisIcon, FolderOpenIcon, PackageIcon, PencilIcon, RadarIcon, ServerIcon, Trash2Icon } from "lucide-react"
 import type { RefObject } from "react"
 
 import type { ServerAsset } from "@/bindings"
-import { CONN_STATE, StateText, TONE_TEXT, PROBE_STATE } from "@/components/app/StateBadge"
+import { CONN_STATE, StateText } from "@/components/app/StateBadge"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { useMinuteTick } from "@/hooks/use-minute-tick"
 import { copy } from "@/lib/copy"
-import { formatRelative } from "@/lib/format"
 import { detailFileOf } from "@/lib/paths"
-import { cn } from "@/lib/utils"
 import { connState, selectCanDistribute } from "@/stores/assets"
 import { isProbing, useProbeStore } from "@/stores/probe"
 import { useTargetStore } from "@/stores/targets"
@@ -28,15 +25,6 @@ import { ResourceName } from "./ResourceName"
 function factsSummary(f: ServerAsset["facts"]): string[] {
   const size = [f.cpuCores ? copy.detail.cores(f.cpuCores) : "", f.memoryTotalMiB ? copy.detail.memory(Math.round(f.memoryTotalMiB / 1024)) : ""].filter(Boolean)
   return [f.os ?? "", size.join("/")].filter(Boolean)
-}
-
-function probeText(asset: ServerAsset, probing: boolean, now: number): string {
-  if (probing) return copy.probing
-  const { status, lastSuccessAt } = asset.probe
-  if (status === "never") return copy.detail.neverProbed
-  if (status === "failed") return copy.detail.probeFailed
-  if (!lastSuccessAt) return copy.probeState[status]
-  return (status === "stale" ? copy.detail.staleAt : copy.detail.probedAt)(formatRelative(lastSuccessAt, now))
 }
 
 /** 打开连接编辑并定位到某个字段 */
@@ -114,12 +102,10 @@ export function DetailHeader({
   onEditProfile: () => void
 }) {
   const probing = useProbeStore((s) => isProbing(s, asset.id))
-  const now = useMinuteTick()
   const alias = asset.connection.sshAlias
   const state = connState(asset)
   const { tone, icon } = CONN_STATE[state]
   const facts = factsSummary(asset.facts)
-  const probeTone = probing ? "neutral" : PROBE_STATE[asset.probe.status].tone
   const running = conn.test?.status === "running" || conn.test?.status === "host-key"
   const probe = () => (probing ? serverActions.cancelProbe(asset) : serverActions.probe(asset))
 
@@ -190,17 +176,6 @@ export function DetailHeader({
               <span>{facts.join(" · ")}</span>
             </>
           )}
-          {sep}
-          <span className={cn("flex items-center gap-1", TONE_TEXT[probeTone])}>
-            {probing && <Spinner className="size-3.5" aria-hidden />}
-            {probeText(asset, probing, now)}
-          </span>
-          <Tooltip>
-            <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={probing ? copy.detail.cancelProbe : copy.detail.refreshProbe} onClick={probe} />}>
-              <RefreshCwIcon />
-            </TooltipTrigger>
-            <TooltipContent>{probing ? copy.detail.cancelProbe : copy.detail.refreshProbe}</TooltipContent>
-          </Tooltip>
         </>
       }
     />

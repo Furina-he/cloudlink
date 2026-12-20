@@ -124,6 +124,9 @@ pub fn run() {
             let events = Arc::new(ipc::TauriEvents(app.handle().clone()));
             let isolated = paths.isolated;
             let backend = ipc::Backend::open_with_runtime(paths, events, early_runtime)?;
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                backend.set_monitor_bundled_dir(resource_dir.join("probe"));
+            }
             backend.start_updates(
                 &app.package_info().version.to_string(),
                 Arc::new(update::PluginSource::new(app.handle().clone(), isolated)),

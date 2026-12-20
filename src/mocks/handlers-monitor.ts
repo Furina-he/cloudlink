@@ -39,7 +39,37 @@ import type {
   WatchedServiceEntry,
 } from "@/bindings"
 import { version as probeVersion } from "../../package.json"
-import { db, fail, logActivity, now, serverById } from "./state"
+import { db, fail, logActivity, now, serverById, sleep } from "./state"
+
+const installAttemptCounts = new Map<string, number>()
+
+const INSTALL_PROGRESS_STAGES = [
+  "inspect-remote",
+  "verify-artifact",
+  "transfer-binary",
+  "activate-service",
+] as const
+
+function emitMonitorProgress(assetId: string, stepIndex: number) {
+  const stage = INSTALL_PROGRESS_STAGES[Math.min(stepIndex, INSTALL_PROGRESS_STAGES.length - 1)]
+  void emit("monitor://progress", {
+    assetId,
+    stage,
+    stepIndex,
+    totalSteps: INSTALL_PROGRESS_STAGES.length,
+    steps: [...INSTALL_PROGRESS_STAGES],
+  })
+}
+
+function formatStepTrace(steps: Array<{ step: string; ok: boolean; code?: ProbeErrorCode; ms: number }>): string {
+  return steps
+    .map((s) => `${s.step}: ${s.ok ? "ok" : `error=${s.code ?? "failed"}`} (${s.ms}ms)`)
+    .join("\n")
+}
+
+function isRetryableCode(code: ProbeErrorCode): boolean {
+  return code === "ssh-unavailable" || code === "transfer-truncated" || code === "health-check-failed" || code === "readback-failed"
+}
 
 let monitorRevision = 1
 let mockAlertPrefs: MonitorAlertPrefs = {
@@ -73,8 +103,132 @@ function catalogLink(assetId: string, cliAssetId: string, instanceId: string, co
 function ensureHealthShowcaseSeed() {
   const scen = monitorScenario()
   if (mockHealthSeeded) return
-  if (scen !== "health-showcase" && scen !== "os-notify-disabled") return
+  if (
+    scen !== "health-showcase" &&
+    scen !== "os-notify-disabled" &&
+    scen !== "sync-timeout" &&
+    scen !== "identity-mismatch" &&
+    scen !== "unverified-switch"
+  ) {
+    return
+  }
   mockHealthSeeded = true
+
+  const ts = now()
+  const nowMs = Date.parse(ts)
+  const hk = db.assets.find((a) => a.type === "vps" && a.connection.sshAlias === "hk-edge")
+  const sg = db.assets.find((a) => a.type === "vps" && a.connection.sshAlias === "sg-db")
+
+  if (scen === "sync-timeout" && hk) {
+    const staleMs = nowMs - 45 * 60_000
+    const staleTs = new Date(staleMs).toISOString()
+    const cov = buildMockCoverage(hk.id, 30, 128 * 1024 * 1024, 3_200_000, false)
+    const sample = { ...mockSample("probe", 3_200_000), collectedAt: staleTs, collectedAtMs: staleMs }
+    db.serverMonitors.set(hk.id, {
+      assetId: hk.id,
+      enabled: true,
+      state: "unverified",
+      serviceScope: "system",
+      persistence: "guaranteed",
+      installedVersion: probeVersion,
+      targetVersion: probeVersion,
+      arch: "x86_64",
+      runningUser: "cloudlink-probe",
+      lastVerifiedAt: staleTs,
+      lastSampleAt: staleTs,
+      lastSample: sample,
+      storageBytes: 3_200_000,
+      budgetBytes: 128 * 1024 * 1024,
+      retentionDays: 30,
+      historyPreserved: false,
+      hostFingerprint: `mock-host-id:${hk.id}`,
+      sourceDbId: cov.sourceDbId,
+      coverage: cov,
+      lastSyncedAt: staleTs,
+      dockerEventsEnabled: false,
+      hubSyncEnabled: false,
+      lastError: {
+        code: "ssh-unavailable",
+        at: ts,
+        rolledBack: false,
+        step: "sync-monitor",
+        retryable: true,
+        durationMs: 30_012,
+      },
+      updatedAt: ts,
+    })
+    db.monitorHistoryCache.set(hk.id, buildMockHistory(hk.id, cov, false))
+    return
+  }
+
+  if (scen === "identity-mismatch" && hk) {
+    const cov = buildMockCoverage(hk.id, 30, 128 * 1024 * 1024, 3_200_000, false)
+    const sample = mockSample("probe", 3_200_000)
+    db.serverMonitors.set(hk.id, {
+      assetId: hk.id,
+      enabled: true,
+      state: "unverified",
+      serviceScope: "system",
+      persistence: "guaranteed",
+      installedVersion: probeVersion,
+      targetVersion: probeVersion,
+      arch: "x86_64",
+      runningUser: "cloudlink-probe",
+      lastVerifiedAt: ts,
+      lastSampleAt: ts,
+      lastSample: sample,
+      storageBytes: 3_200_000,
+      budgetBytes: 128 * 1024 * 1024,
+      retentionDays: 30,
+      historyPreserved: false,
+      hostFingerprint: `mock-host-id:${hk.id}`,
+      sourceDbId: cov.sourceDbId,
+      coverage: cov,
+      lastSyncedAt: ts,
+      dockerEventsEnabled: false,
+      hubSyncEnabled: false,
+      lastError: {
+        code: "server-identity-mismatch",
+        at: ts,
+        rolledBack: false,
+        step: "inspect-remote",
+        retryable: false,
+        durationMs: 88,
+      },
+      updatedAt: ts,
+    })
+    db.monitorHistoryCache.set(hk.id, buildMockHistory(hk.id, cov, false))
+    return
+  }
+
+  if (scen === "unverified-switch" && hk) {
+    db.serverMonitors.set(hk.id, {
+      assetId: hk.id,
+      enabled: true,
+      state: "unverified",
+      serviceScope: "system",
+      persistence: "guaranteed",
+      targetVersion: probeVersion,
+      arch: "x86_64",
+      runningUser: "cloudlink-probe",
+      budgetBytes: 128 * 1024 * 1024,
+      retentionDays: 30,
+      historyPreserved: false,
+      hostFingerprint: `mock-host-id:${hk.id}`,
+      dockerEventsEnabled: false,
+      hubSyncEnabled: false,
+      lastError: {
+        code: "ssh-unavailable",
+        at: ts,
+        rolledBack: false,
+        step: "activate-service",
+        retryable: true,
+        durationMs: 640,
+      },
+      updatedAt: ts,
+    })
+    return
+  }
 
   if (scen === "os-notify-disabled") {
     mockAlertPrefs = {
@@ -83,11 +237,6 @@ function ensureHealthShowcaseSeed() {
       lastOsError: "windows-notifications-disabled",
     }
   }
-
-  const ts = now()
-  const nowMs = Date.parse(ts)
-  const hk = db.assets.find((a) => a.type === "vps" && a.connection.sshAlias === "hk-edge")
-  const sg = db.assets.find((a) => a.type === "vps" && a.connection.sshAlias === "sg-db")
 
   if (hk) {
     const cov = buildMockCoverage(hk.id, 30, 128 * 1024 * 1024, 3_620_000, false)
@@ -582,7 +731,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     return getOrDefault(server.id)
   },
 
-  install_server_monitor: ({ req }) => {
+  install_server_monitor: async ({ req }) => {
     const r = req as InstallMonitorRequest
     const server = serverById(r.assetId)
     if (!server.connection.verified?.ok) {
@@ -591,12 +740,73 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     const prev = getOrDefault(server.id)
     const scen = monitorScenario()
     const ts = now()
+    const attempt = (installAttemptCounts.get(server.id) ?? 0) + 1
+    installAttemptCounts.set(server.id, attempt)
 
-    const failWith = (code: ProbeErrorCode, rolledBack = false): MonitorActionResult => {
+    const slow = scen === "install-slow"
+    emitMonitorProgress(server.id, 0)
+    if (slow) await sleep(180)
+    emitMonitorProgress(server.id, 1)
+    if (slow) await sleep(180)
+
+    const failWith = (
+      code: ProbeErrorCode,
+      failedStep: string,
+      rolledBack = false,
+      forceUnverified = false
+    ): MonitorActionResult => {
+      const steps: Array<{ step: string; ok: boolean; code?: ProbeErrorCode; ms: number }> = [
+        {
+          step: "inspect-remote",
+          ok: failedStep !== "inspect-remote",
+          code: failedStep === "inspect-remote" ? code : undefined,
+          ms: 42,
+        },
+        ...(failedStep !== "inspect-remote"
+          ? [
+              {
+                step: "verify-artifact",
+                ok: failedStep !== "verify-artifact",
+                code: failedStep === "verify-artifact" ? code : undefined,
+                ms: 19,
+              },
+            ]
+          : []),
+        ...(failedStep === "transfer-binary" || failedStep === "activate-service"
+          ? [
+              {
+                step: "transfer-binary",
+                ok: failedStep !== "transfer-binary",
+                code: failedStep === "transfer-binary" ? code : undefined,
+                ms: failedStep === "transfer-binary" ? 360 : 95,
+              },
+            ]
+          : []),
+        ...(failedStep === "activate-service"
+          ? [{ step: "activate-service", ok: false, code, ms: 128 }]
+          : []),
+      ]
+      const durationMs = steps.reduce((sum, s) => sum + s.ms, 0)
+      const isUnverified = forceUnverified || (failedStep === "activate-service" && code === "ssh-unavailable")
       const next: ServerMonitorStatus = {
         ...prev,
-        state: rolledBack ? "running" : code === "ssh-unavailable" ? "unverified" : "failed",
-        lastError: { code, at: ts, rolledBack },
+        enabled: isUnverified ? true : prev.enabled,
+        state: rolledBack ? "running" : isUnverified ? "unverified" : "failed",
+        arch: prev.arch ?? (server.connection.sshAlias.includes("arm") ? "arm64" : "x86_64"),
+        serviceScope: isUnverified
+          ? r.servicePreference === "user-only"
+            ? "user"
+            : "system"
+          : prev.serviceScope,
+        hostFingerprint: prev.hostFingerprint ?? `mock-host-id:${server.id}`,
+        lastError: {
+          code,
+          at: ts,
+          rolledBack,
+          step: failedStep,
+          retryable: isRetryableCode(code),
+          durationMs,
+        },
         updatedAt: ts,
       }
       saveAndEmit(next)
@@ -605,27 +815,36 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
         messageId: rolledBack ? "monitor-rolled-back" : "monitor-install-failed",
         ok: false,
         assetId: server.id,
-        params: { name: server.name, version: prev.installedVersion ?? probeVersion },
+        durationMs,
+        detail: formatStepTrace(steps),
+        params: {
+          name: server.name,
+          version: prev.installedVersion ?? probeVersion,
+          stage: failedStep,
+          errorCode: code,
+        },
       })
-      return {
-        status: next,
-        steps: [
-          {
-            step: "inspect-remote",
-            ok: code !== "ssh-unavailable",
-            code: code === "ssh-unavailable" ? code : undefined,
-            ms: 42,
-          },
-          { step: "activate-service", ok: false, code, ms: 128 },
-        ],
-      }
+      return { status: next, steps }
     }
 
-    if (scen === "signature-invalid") return failWith("signature-invalid")
-    if (scen === "unmanaged-conflict") return failWith("unmanaged-conflict")
-    if (scen === "permission-denied" && r.servicePreference !== "user-only") return failWith("permission-denied")
-    if (scen === "rollback" && prev.installedVersion) return failWith("rollback-succeeded", true)
-    if (scen === "install-fail") return failWith("health-check-failed")
+    if (scen === "signature-invalid") return failWith("signature-invalid", "verify-artifact")
+    if (scen === "unmanaged-conflict") return failWith("unmanaged-conflict", "inspect-remote")
+    if (scen === "permission-denied" && r.servicePreference !== "user-only") {
+      return failWith("permission-denied", "activate-service")
+    }
+    if (scen === "rollback" && prev.installedVersion) {
+      return failWith("rollback-succeeded", "activate-service", true)
+    }
+    if (scen === "install-fail") return failWith("health-check-failed", "activate-service")
+    if (scen === "transfer-fail-once" && attempt === 1) {
+      emitMonitorProgress(server.id, 2)
+      return failWith("transfer-truncated", "transfer-binary")
+    }
+
+    emitMonitorProgress(server.id, 2)
+    if (slow) await sleep(180)
+    emitMonitorProgress(server.id, 3)
+    if (slow) await sleep(180)
 
     const isUser = r.servicePreference === "user-only" || scen === "user-session-only" || scen === "user-linger"
     const scope: ProbeServiceScope = isUser ? "user" : "system"
@@ -683,23 +902,27 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     if (scen === "nocturnal-incident" || trimmedByBudget) {
       db.monitorHistoryCache.set(server.id, buildMockHistory(server.id, coverage, scen === "nocturnal-incident"))
     }
+    const okSteps = [
+      { step: "inspect-remote", ok: true, ms: 38 },
+      { step: "select-scope", ok: true, ms: 2 },
+      { step: "verify-artifact", ok: true, ms: 18 },
+      { step: "transfer-binary", ok: true, ms: 95 },
+      { step: "activate-service", ok: true, ms: 160 },
+      { step: "verify-readback", ok: true, ms: 44 },
+    ]
+    const totalMs = okSteps.reduce((sum, s) => sum + s.ms, 0)
     logActivity({
       kind: "monitor",
       messageId: wasUpgrade ? "monitor-upgraded" : "monitor-installed",
       ok: true,
       assetId: server.id,
+      durationMs: totalMs,
+      detail: formatStepTrace(okSteps),
       params: { name: server.name, version: probeVersion },
     })
     return {
       status: next,
-      steps: [
-        { step: "inspect-remote", ok: true, ms: 38 },
-        { step: "select-scope", ok: true, ms: 2 },
-        { step: "verify-artifact", ok: true, ms: 18 },
-        { step: "transfer-binary", ok: true, ms: 95 },
-        { step: "activate-service", ok: true, ms: 160 },
-        { step: "verify-readback", ok: true, ms: 44 },
-      ],
+      steps: okSteps,
     } satisfies MonitorActionResult
   },
 
@@ -709,10 +932,18 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     const prev = getOrDefault(server.id)
     const ts = now()
     if (monitorScenario() === "unverified") {
+      const steps = [{ step: "inspect-remote", ok: false, code: "ssh-unavailable" as const, ms: 55 }]
       const next: ServerMonitorStatus = {
         ...prev,
         state: "unverified",
-        lastError: { code: "ssh-unavailable", at: ts, rolledBack: false },
+        lastError: {
+          code: "ssh-unavailable",
+          at: ts,
+          rolledBack: false,
+          step: "inspect-remote",
+          retryable: true,
+          durationMs: 55,
+        },
         updatedAt: ts,
       }
       saveAndEmit(next)
@@ -721,17 +952,29 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
         messageId: "monitor-verified",
         ok: false,
         assetId: server.id,
-        params: { name: server.name },
+        durationMs: 55,
+        detail: formatStepTrace(steps),
+        params: { name: server.name, errorCode: "ssh-unavailable" },
       })
       return {
         status: next,
-        steps: [{ step: "inspect-remote", ok: false, code: "ssh-unavailable", ms: 55 }],
+        steps,
       } satisfies MonitorActionResult
     }
-    const sample = prev.installedVersion && prev.state !== "stopped" ? mockSample("probe", prev.storageBytes ?? 2_480_000) : prev.lastSample
+    const hasRemoteProbe = Boolean(prev.installedVersion || (prev.state === "unverified" && prev.serviceScope !== "none"))
+    const sample = hasRemoteProbe && prev.state !== "stopped" ? mockSample("probe", prev.storageBytes ?? 2_480_000) : prev.lastSample
+    const coverage =
+      hasRemoteProbe && !prev.coverage
+        ? buildMockCoverage(server.id, prev.retentionDays || 30, prev.budgetBytes || 128 * 1024 * 1024, prev.storageBytes ?? 2_480_000, false)
+        : prev.coverage
     const next: ServerMonitorStatus = {
       ...prev,
-      state: prev.installedVersion ? (prev.state === "stopped" ? "stopped" : "running") : "disabled",
+      enabled: hasRemoteProbe ? true : prev.enabled,
+      installedVersion: hasRemoteProbe ? (prev.installedVersion ?? probeVersion) : prev.installedVersion,
+      targetVersion: hasRemoteProbe ? (prev.targetVersion ?? probeVersion) : prev.targetVersion,
+      state: hasRemoteProbe ? (prev.state === "stopped" ? "stopped" : "running") : "disabled",
+      coverage,
+      sourceDbId: coverage?.sourceDbId ?? prev.sourceDbId,
       lastVerifiedAt: ts,
       lastSampleAt: sample?.collectedAt ?? prev.lastSampleAt,
       lastSample: sample,
@@ -739,19 +982,22 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       updatedAt: ts,
     }
     saveAndEmit(next)
+    const okSteps = [
+      { step: "inspect-remote", ok: true, ms: 35 },
+      { step: "verify-readback", ok: true, ms: 40 },
+    ]
     logActivity({
       kind: "monitor",
       messageId: "monitor-verified",
       ok: true,
       assetId: server.id,
+      durationMs: 75,
+      detail: formatStepTrace(okSteps),
       params: { name: server.name },
     })
     return {
       status: next,
-      steps: [
-        { step: "inspect-remote", ok: true, ms: 35 },
-        { step: "verify-readback", ok: true, ms: 40 },
-      ],
+      steps: okSteps,
     } satisfies MonitorActionResult
   },
 
@@ -761,6 +1007,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
     if (!server.connection.verified?.ok) fail("monitor-not-verified")
     const prev = getOrDefault(server.id)
     if (!prev.enabled || !prev.installedVersion || prev.serviceScope === "none") return fail("monitor-failed")
+    if (prev.lastError?.code === "server-identity-mismatch") return fail("monitor-failed")
     const scen = monitorScenario()
     const ts = now()
     if (prev.state === "stopped") {
@@ -781,11 +1028,20 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       trimmedByBudget
     )
     const sample = mockSample("probe", storageBytes)
-    const history = buildMockHistory(server.id, coverage, scen === "nocturnal-incident" || mockAlerts.some((a) => a.assetId === server.id))
+    const freshHistory = buildMockHistory(server.id, coverage, scen === "nocturnal-incident" || mockAlerts.some((a) => a.assetId === server.id))
+    const existingHistory = db.monitorHistoryCache.get(server.id)
+    const mergedSeriesMap = new Map<number, TieredHostPoint>()
+    for (const pt of existingHistory?.hostSeries ?? []) mergedSeriesMap.set(pt.bucketStartMs, pt)
+    for (const pt of freshHistory.hostSeries) mergedSeriesMap.set(pt.bucketStartMs, pt)
+    const history: MonitorHistoryResponse = {
+      ...freshHistory,
+      hostSeries: Array.from(mergedSeriesMap.values()).sort((a, b) => a.bucketStartMs - b.bucketStartMs),
+    }
     db.monitorHistoryCache.set(server.id, history)
 
     const next: ServerMonitorStatus = {
       ...prev,
+      state: "running",
       lastSampleAt: sample.collectedAt,
       lastSample: sample,
       lastVerifiedAt: ts,
@@ -803,6 +1059,7 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       messageId: "monitor-synced",
       ok: true,
       assetId: server.id,
+      durationMs: 84,
       params: { name: server.name, records: recordsApplied },
     })
     return {

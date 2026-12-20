@@ -325,7 +325,7 @@ function DangerGroup() {
 }
 
 /** 设置 → 数据 →「活动日志」（DESIGN.md Activity Log Sheet）：560px 宽，标题行里两个筛选；只有 CloudLink 自己的活动（6.8） */
-function ActivityLogSheet() {
+export function ActivityLogSheet() {
   const open = useUIStore((s) => s.activityLogOpen)
   return (
     <Sheet open={open} onOpenChange={(o) => useUIStore.getState().setActivityLogOpen(o)}>
@@ -382,7 +382,6 @@ export function SettingsView({ focusTitle }: { focusTitle: boolean }) {
         <DangerGroup />
         <SettingsGate>{(s) => <AdvancedGroup settings={s} />}</SettingsGate>
       </div>
-      <ActivityLogSheet />
     </ScrollArea>
   )
 }

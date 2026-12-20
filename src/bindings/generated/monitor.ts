@@ -64,6 +64,8 @@ export type MonitorHubSyncConfig = { assetId: string, hubSyncEnabled: boolean, l
 
 export type MonitorLocateEvent = { assetId: string, eventId: string, observedAtMs: number, };
 
+export type MonitorProgressEvent = { assetId: string, stage: string, stepIndex: number, totalSteps: number, steps: Array<MonitorStepRecord>, };
+
 export type MonitorStepRecord = { step: string, ok: boolean, code?: ProbeErrorCode, ms: number, };
 
 export type MonitorSyncMode = "snapshot-only" | "incremental" | "full-backfill";
@@ -80,7 +82,7 @@ export type ProbeCapabilityAvailability = "available" | "unavailable" | "permiss
 
 export type ProbeErrorCode = "manifest-fetch-failed" | "signature-missing" | "signature-invalid" | "version-mismatch" | "arch-unsupported" | "arch-mismatch" | "artifact-checksum-mismatch" | "cache-corrupted" | "server-identity-mismatch" | "transfer-truncated" | "unmanaged-conflict" | "permission-denied" | "systemd-unavailable" | "concurrent-operation" | "health-check-failed" | "rollback-succeeded" | "rollback-failed" | "ssh-unavailable" | "readback-failed" | "sample-empty" | "database-error" | "internal";
 
-export type ProbeErrorInfo = { code: ProbeErrorCode, detail?: string, at: string, rolledBack: boolean, };
+export type ProbeErrorInfo = { code: ProbeErrorCode, step?: string, retryable?: boolean, durationMs?: number, detail?: string, at: string, rolledBack: boolean, };
 
 export type ProbeHealthReport = { ok: boolean, version: string, protocolVersion: number, platform: string, arch: ProbeArch, dbSchemaVersion: number, dbBytes: number, sampleCount: number, latestSample?: HostSample, capabilities: ProbeCapabilities, checkedAt: string, sourceDbId?: string, hostIdentity?: string, rollupRevision?: number, coverage?: MonitorCoverageInfo, };
 

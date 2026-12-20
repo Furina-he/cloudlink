@@ -16,6 +16,8 @@ import type {
   MonitorHistoryQuery,
   MonitorHistoryResponse,
   MonitorHubSyncConfig,
+  MonitorProgressEvent,
+  ProbeServicePreference,
   SaveMonitorEndpointRequest,
   ServerMonitorStatus,
   ServiceHealthSnapshot,
@@ -47,11 +49,19 @@ export type MonitorBusyAction =
   | "docker-events"
   | "hub-sync"
 
+export interface MonitorDialogRequest {
+  assetId: string
+  mode: "install" | "settings"
+  servicePreference?: ProbeServicePreference
+}
+
 interface MonitorState {
   byAssetId: Record<string, ServerMonitorStatus>
   historyByAssetId: Record<string, MonitorHistoryResponse>
   servicesByAssetId: Record<string, ServiceHealthSnapshot[]>
   busyByAssetId: Record<string, MonitorBusyAction | undefined>
+  progressByAssetId: Record<string, MonitorProgressEvent | undefined>
+  dialog: MonitorDialogRequest | null
   alerts: MonitorAlert[]
   alertPrefs: MonitorAlertPrefs
   watchedServices: WatchedServiceEntry[]
@@ -61,10 +71,17 @@ interface MonitorState {
   status: LoadStatus
   error: IpcError | null
 
+  openInstallDialog: (
+    assetId: string,
+    mode?: "install" | "settings",
+    servicePreference?: ProbeServicePreference
+  ) => void
+  closeInstallDialog: () => void
   load: () => Promise<void>
   refreshOne: (assetId: string) => Promise<ServerMonitorStatus>
   install: (req: InstallMonitorRequest) => Promise<MonitorActionResult>
   verify: (assetId: string) => Promise<MonitorActionResult>
+  verifyAndRecover: (assetId: string) => Promise<{ verified: MonitorActionResult; synced?: SyncMonitorResult }>
   sync: (req: SyncMonitorRequest) => Promise<SyncMonitorResult>
   loadHistory: (query: MonitorHistoryQuery) => Promise<MonitorHistoryResponse>
   updatePolicy: (req: UpdateMonitorPolicyRequest) => Promise<MonitorActionResult>
@@ -96,6 +113,7 @@ interface MonitorState {
   removeCloudLink: (assetId: string) => Promise<void>
   getEventContext: (assetId: string, eventId: string, observedAtMs: number) => Promise<MonitorEventRelatedContext>
   _onChanged: (status: ServerMonitorStatus) => void
+  _onProgress: (event: MonitorProgressEvent) => void
   _onAlerts: (alerts: MonitorAlert[]) => void
 }
 
@@ -142,6 +160,8 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
     historyByAssetId: {},
     servicesByAssetId: {},
     busyByAssetId: {},
+    progressByAssetId: {},
+    dialog: null,
     alerts: [],
     alertPrefs: DEFAULT_ALERT_PREFS,
     watchedServices: [],
@@ -150,6 +170,11 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
     hubSyncByAssetId: {},
     status: "idle",
     error: null,
+
+    openInstallDialog: (assetId, mode = "install", servicePreference) =>
+      set({ dialog: { assetId, mode, servicePreference } }),
+
+    closeInstallDialog: () => set({ dialog: null }),
 
     load: async () => {
       set({ status: "loading", error: null })
@@ -203,12 +228,36 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
       return status
     },
 
-    install: (req) =>
-      runBusy(req.assetId, "install", async () => {
-        const res = await ipc.installServerMonitor(req)
-        set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: res.status } }))
-        return res
-      }),
+    install: (req) => {
+      if (get().busyByAssetId[req.assetId]) {
+        return Promise.reject({ id: "monitor-busy", params: { assetId: req.assetId } } satisfies IpcError)
+      }
+      return runBusy(req.assetId, "install", async () => {
+        set((s) => ({
+          progressByAssetId: {
+            ...s.progressByAssetId,
+            [req.assetId]: {
+              assetId: req.assetId,
+              stage: "inspect-remote",
+              stepIndex: 0,
+              totalSteps: 4,
+              steps: [],
+            },
+          },
+        }))
+        try {
+          const res = await ipc.installServerMonitor(req)
+          set((s) => ({ byAssetId: { ...s.byAssetId, [req.assetId]: res.status } }))
+          return res
+        } finally {
+          set((s) => {
+            const next = { ...s.progressByAssetId }
+            delete next[req.assetId]
+            return { progressByAssetId: next }
+          })
+        }
+      })
+    },
 
     verify: (assetId) =>
       runBusy(assetId, "verify", async () => {
@@ -216,6 +265,20 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
         set((s) => ({ byAssetId: { ...s.byAssetId, [assetId]: res.status } }))
         return res
       }),
+
+    verifyAndRecover: async (assetId) => {
+      const verified = await get().verify(assetId)
+      if (
+        verified.status.state === "running" &&
+        verified.status.enabled &&
+        verified.status.installedVersion &&
+        verified.status.serviceScope !== "none"
+      ) {
+        const synced = await get().sync({ assetId, mode: "incremental" })
+        return { verified, synced }
+      }
+      return { verified }
+    },
 
     sync: (req) =>
       runBusy(req.assetId, "sync", async () => {
@@ -425,6 +488,10 @@ export const useMonitorStore = create<MonitorState>()((set, get) => {
 
     _onChanged: (status) => {
       set((s) => ({ byAssetId: { ...s.byAssetId, [status.assetId]: status } }))
+    },
+
+    _onProgress: (event) => {
+      set((s) => ({ progressByAssetId: { ...s.progressByAssetId, [event.assetId]: event } }))
     },
 
     _onAlerts: (incoming) => {

@@ -94,6 +94,20 @@ const MODE_LABEL: Record<Mode, string> = {
   "confirm-changes": "确认变更",
   "auto-ops": "自动运维",
 }
+const MONITOR_STAGE_LABEL: Record<string, string> = {
+  "inspect-remote": "核对 SSH 连接与 Linux 架构",
+  "verify-host-identity": "核对服务器主机身份",
+  "select-scope": "检查服务权限与受管归属",
+  "verify-artifact": "验证内置探针签名与文件摘要",
+  "transfer-binary": "上传探针并验证服务器端文件",
+  "activate-service": "启动服务并检查健康状态",
+  "verify-readback": "回读探针首条样本",
+  "sync-monitor": "增量同步运行历史",
+  "connection-changed": "连接目标已变更",
+  "update-policy": "更新保留期策略",
+  "stop-service": "停止探针服务",
+  "uninstall-probe": "卸载探针",
+}
 const AGENT_LABEL: Record<AgentId, string> = {
   "claude-code": "Claude Code",
   universal: "通用目录",
@@ -2259,14 +2273,31 @@ export const copy = {
     "remote-executor-registered": (p) => `登记了远程执行端「${v(p, "name")}」（待核验）`,
     "remote-executor-verified": (p) => `核验了远程执行端「${v(p, "name")}」`,
     "monitor-installed": (p) => `已在 ${v(p, "name")} 安装并核实持续监测探针（${v(p, "version")}）`,
-    "monitor-install-failed": (p) => `在 ${v(p, "name")} 安装持续监测探针失败`,
+    "monitor-install-failed": (p) => {
+      const stage = p?.stage ? (MONITOR_STAGE_LABEL[String(p.stage)] ?? String(p.stage)) : ""
+      const code = p?.errorCode ? String(p.errorCode) : ""
+      const retry = p?.retryable === "true" ? "可重试" : p?.retryable === "false" ? "需先处理问题" : ""
+      const suffix = [stage && `阶段：${stage}`, code, retry].filter(Boolean).join(" · ")
+      return suffix ? `在 ${v(p, "name")} 安装持续监测探针失败（${suffix}）` : `在 ${v(p, "name")} 安装持续监测探针失败`
+    },
     "monitor-upgraded": (p) => `已将 ${v(p, "name")} 的持续监测探针升级到 ${v(p, "version")}`,
-    "monitor-rolled-back": (p) => `${v(p, "name")} 的探针升级未通过健康检查，已自动回退到 ${v(p, "version")}`,
+    "monitor-rolled-back": (p) => {
+      const code = p?.errorCode ? `（${String(p.errorCode)}）` : ""
+      return `${v(p, "name")} 的探针升级未通过健康检查，已自动回退到 ${v(p, "version")}${code}`
+    },
     "monitor-stopped": (p) => `已停止 ${v(p, "name")} 的持续监测探针`,
     "monitor-uninstalled": (p) => `已卸载 ${v(p, "name")} 的持续监测探针（保留历史数据）`,
     "monitor-history-purged": (p) => `已清除 ${v(p, "name")} 的探针本地历史数据`,
-    "monitor-verified": (p) => `核实了 ${v(p, "name")} 的持续监测探针状态`,
-    "monitor-synced": (p) => `从 ${v(p, "name")} 同步了持续监测历史（${v(p, "records")} 条记录）`,
+    "monitor-verified": (p) => {
+      const code = p?.errorCode ? String(p.errorCode) : ""
+      return code ? `核实 ${v(p, "name")} 持续监测探针未确认（${code}）` : `核实了 ${v(p, "name")} 的持续监测探针状态`
+    },
+    "monitor-synced": (p) => {
+      const code = p?.errorCode ? String(p.errorCode) : ""
+      return code
+        ? `同步 ${v(p, "name")} 持续监测历史失败（${code}）`
+        : `从 ${v(p, "name")} 同步了持续监测历史（${v(p, "records")} 条记录）`
+    },
     "monitor-policy-updated": (p) => `已将 ${v(p, "name")} 的持续监测本地保留期更新为 ${v(p, "days")} 天`,
     "monitor-endpoint-saved": (p) => `保存了网站检查目标「${v(p, "name")}」`,
     "monitor-endpoint-deleted": (p) => `删除了网站检查目标「${v(p, "name")}」`,
@@ -3422,14 +3453,14 @@ export const copy = {
     } satisfies Record<UpdateTask, (name: string) => string>,
   },
 
-  /** P15a 持续监测探针（PRD §6.2.1、§8.9） */
+  /** P15a / P16a–b 持续监测探针（PRD §6.2.1、§8.9） */
   monitor: {
     groupTitle: "持续监测",
     toggleLabel: "开启持续监测",
-    toggleHint: "通过已有 SSH 安装低权限 Rust 探针，在服务器本地保留 30 天运行历史，默认无公网监听。",
+    toggleHint: "通过已有 SSH 安装安装包内置的签名 Rust 探针，在服务器本地保留 30 天运行历史，默认无公网监听。",
     createSwitchLabel: "添加后开启持续监测",
-    createSwitchHint: "默认关闭。开启后将在连接完成时安装低权限探针并在服务器本地保存 30 天历史；安装失败不影响服务器使用。",
-    createInstallFailed: (name: string) => `${spaced(name)}已添加，但持续监测探针安装失败，可在服务器详情中重试。`,
+    createSwitchHint: "默认关闭。勾选后在服务器连接成功时打开安装确认窗，确认后安装内置探针并保留 30 天历史；取消或失败不影响服务器使用。",
+    createInstallFailed: (name: string) => `${spaced(name)}已添加，但持续监测探针安装失败，可在服务器详情或运行状况中重试。`,
     createInstallOk: (name: string) => `${spaced(name)}的持续监测探针已安装并核实样本回读。`,
     needVerifyHint: "先完成这台服务器的连接测试，才能安装持续监测探针或读取当前快照。",
     stateLabel: {
@@ -3440,6 +3471,48 @@ export const copy = {
       failed: "安装失败",
       unverified: "状态待核实",
     } satisfies Record<ProbeLifecycleState, string>,
+    stageLabel: MONITOR_STAGE_LABEL,
+    installSteps: [
+      { id: "inspect-remote", label: "核对 SSH 连接与 Linux 架构" },
+      { id: "verify-artifact", label: "验证内置探针签名与文件摘要" },
+      { id: "transfer-binary", label: "上传探针并验证服务器端文件" },
+      { id: "activate-service", label: "启动服务并回读首条样本" },
+    ] as const,
+    dialog: {
+      installTitle: "开启持续监测",
+      retryTitle: "重试安装探针",
+      settingsTitle: "监测设置",
+      installingTitle: (name: string) => `正在安装 · ${name}`,
+      closeBackgroundAria: "转入后台",
+      backgroundBtn: "在后台继续安装",
+      cancel: "取消",
+      confirmInstall: "安装并开启",
+      confirmRetry: "重试安装",
+      confirmSettings: "保存设置",
+      installDescription: "通过已有 SSH 安装安装包内置的签名 Linux（x86_64 / ARM64）探针。探针以低权限服务运行，电脑关机后仍独立采集。",
+      settingsDescription: (scopeText: string, observedText: string) => `${scopeText} · ${observedText}`,
+      samplingTitle: "采样与本地存储",
+      samplingDesc: "每 15 秒采样，最长 60 秒批量提交。每台服务器本地历史磁盘预算默认 128 MiB。",
+      retentionTitle: "历史保留期",
+      retentionDesc: "达到磁盘预算时优先保留近期主机与异常事件记录",
+      scopeTitle: "安装方式",
+      scopeDesc: "优先系统级服务（开机自启）；无无密码 sudo 时可选用户级服务",
+      scopeSystem: "优先系统服务",
+      scopeUser: "仅用户级服务",
+      lastAttemptLabel: (stage: string) => `上次尝试失败 · ${stage}`,
+      viewActivityLog: "查看活动日志",
+      progressText: (step: number, total: number) => `安装中 ${step}/${total}`,
+      verifyingText: "核实中…",
+      viewProgress: "查看进度",
+    },
+    syncDelayedTitle: "同步延迟",
+    syncDelayedHint: (syncedRel?: string) =>
+      syncedRel
+        ? `SSH 同步超时，当前保留本地缓存 · 上次成功同步于 ${syncedRel}。请点击「立即核实」检查探针并按游标补齐历史。`
+        : "SSH 同步超时，当前保留本地缓存。请点击「立即核实」检查探针状态并补齐历史。",
+    identityMismatchTitle: "服务器身份不匹配",
+    identityMismatchHint: "当前服务器主机身份或连接目标与此前记录不一致，已暂停监测同步与写入操作。请先核对连接后再重新核实。",
+    unverifiedSwitchHint: "安装或版本切换期间连接中断，尚未确认远端探针是否已生效。请先点击「立即核实」回读服务状态与首条样本。",
     scopeLabel: {
       system: "系统服务（专用低权限账号）",
       user: "用户级服务（systemd --user）",
@@ -3463,12 +3536,15 @@ export const copy = {
       history: "本地历史数据",
     },
     actions: {
-      enable: "安装探针",
+      enable: "开启持续监测",
       installUser: "改用用户级服务安装",
       retry: "重试安装",
-      verify: "核实状态",
+      verify: "立即核实",
+      settings: "监测设置",
+      reverifyConnection: "核对连接",
+      testConnection: "测试连接",
       sync: "同步历史",
-      refreshSnapshot: "按需读取当前快照",
+      refreshSnapshot: "读取快照",
       stop: "停止",
       resume: "重新启用",
       uninstall: "卸载探针",
@@ -3531,6 +3607,10 @@ export const copy = {
       uninstalled: (name: string) => `已卸载 ${name} 的持续监测探针，本地历史已保留`,
       purged: (name: string) => `已清除 ${name} 的探针历史数据`,
       verified: (name: string) => `已核实 ${name} 的持续监测状态`,
+      verifiedRecovered: (name: string, records: number) =>
+        records > 0
+          ? `已核实 ${name} 探针运行正常，并补齐 ${records} 条历史记录`
+          : `已核实 ${name} 探针运行正常`,
       synced: (name: string, records: number) =>
         records > 0
           ? `已从 ${name} 增量同步 ${records} 条历史记录`
@@ -3540,16 +3620,16 @@ export const copy = {
       rolledBack: (name: string) => `${spaced(name)}升级健康检查未通过，已自动回退到上一可用版本`,
     },
     error: {
-      "manifest-fetch-failed": "无法下载探针发行清单或产物，请检查网络后重试。",
-      "signature-missing": "缺少探针清单签名文件，已拒绝安装。",
-      "signature-invalid": "探针清单 minisign 签名校验未通过，已丢弃未验证产物。",
-      "version-mismatch": "清单版本号与签名或预期版本不匹配，已拒绝安装。",
+      "manifest-fetch-failed": "安装目录缺少同版探针文件或清单，无法继续安装。请重新安装或修复 CloudLink 安装包。",
+      "signature-missing": "安装目录缺少探针清单签名文件，已拒绝安装。",
+      "signature-invalid": "内置探针清单 minisign 签名校验未通过，已丢弃未验证产物。",
+      "version-mismatch": "内置探针清单版本号与当前应用或签名不匹配，已拒绝安装。",
       "arch-unsupported": "服务器系统或 CPU 架构暂不受支持（支持 Linux x86_64 与 ARM64）。",
-      "arch-mismatch": "探针产物架构与目标服务器不匹配，已拒绝激活。",
-      "artifact-checksum-mismatch": "探针文件 SHA-256 校验失败，已丢弃损坏产物。",
-      "cache-corrupted": "本机缓存的探针产物校验失败，请重试重新下载校验。",
-      "server-identity-mismatch": "服务器主机身份与此前记录不一致，传输前已中止。",
-      "transfer-truncated": "探针传输至服务器时被截断或远端校验不匹配，未激活。",
+      "arch-mismatch": "内置探针架构与目标服务器不匹配，已拒绝传输。",
+      "artifact-checksum-mismatch": "内置探针文件长度或 SHA-256 校验失败，已丢弃损坏产物。",
+      "cache-corrupted": "本机缓存的探针产物校验失败，请重试以从安装包内置探针重新校验。",
+      "server-identity-mismatch": "服务器主机身份与此前记录不一致，操作已暂停，请先核对连接目标。",
+      "transfer-truncated": "探针上传至服务器中断或远端校验不匹配，未激活。",
       "unmanaged-conflict": "服务器上已存在同名非 CloudLink 托管的文件或服务，已中止以保护现有配置。",
       "permission-denied": "当前 SSH 账号没有无密码 sudo 权限，无法安装系统服务。可改用用户级服务，或继续使用按需快照。",
       "systemd-unavailable": "服务器未检测到可用的 systemd 服务管理器，保留 SSH 按需快照能力。",
@@ -3557,15 +3637,15 @@ export const copy = {
       "health-check-failed": "探针启动后未通过采集与健康检查，已清理未验证文件。",
       "rollback-succeeded": "新版本未通过健康检查，已自动回退至上一可用版本，原有历史可读。",
       "rollback-failed": "新版本未通过健康检查且自动回退未能确认完成，已标记状态待核实。",
-      "ssh-unavailable": "无法通过 SSH 连接服务器，当前状态已标记为待核实。",
-      "readback-failed": "探针已安装，但通过 SSH 回读本地样本失败，状态标记为待核实。",
+      "ssh-unavailable": "SSH 连接超时或暂时不可达，已保留本地缓存，请稍后核实。",
+      "readback-failed": "探针切换后通过 SSH 回读样本失败，已标记状态待核实，请先核实服务状态。",
       "sample-empty": "探针库中尚未读到有效样本，状态标记为待核实。",
       "database-error": "探针本地数据库读写失败，请核实磁盘空间与权限。",
       internal: "探针操作发生内部错误，请查看活动日志后重试。",
     } satisfies Record<ProbeErrorCode, string>,
   },
 
-  /** P15c–g 运行状况总览、联动曲线、通知、服务只读详情、网站检查与云平台去重（PRD §6.2.1、§8.9） */
+  /** P15c–g / P16b 运行状况总览、联动曲线、通知、服务只读详情、网站检查与云平台去重（PRD §6.2.1、§8.9） */
   health: {
     pageTitle: "运行状况",
     emptyTitle: "还没有可观察的服务器",
@@ -3574,7 +3654,7 @@ export const copy = {
     backToOverview: "运行状况",
     manageInResources: "在资源中管理",
     refreshAll: "全部刷新",
-    firstReading: "读取快照可查看当前负载。要追溯历史，请在「资源」的服务器详情中开启持续监测。",
+    firstReading: "可按需读取一次 SSH 快照查看当前负载，或直接开启持续监测追溯历史。",
     timeRange: "时间范围",
     platformTitle: "云平台",
     platformReady: "已就绪",
@@ -3599,10 +3679,13 @@ export const copy = {
     },
     status: {
       running: "运行中",
+      installing: "正在安装",
       stale: "数据可能过期",
+      delayed: "同步延迟",
       unreachable: "SSH 失联",
+      identityMismatch: "主机身份变化",
       stopped: "探针已停止",
-      failed: "探针异常",
+      failed: "安装失败",
       unverified: "状态待核实",
       disabled: "未开启持续监测",
       partial: "部分指标不可用",
@@ -3610,7 +3693,7 @@ export const copy = {
     sourceLabel: {
       probe: "来源：探针本地库",
       "ssh-snapshot": "来源：SSH 按需快照",
-      "cached-probe": "来源：本地缓存",
+      "cached-probe": "来源：探针缓存",
       hub: "来源：自托管 Hub",
       none: "尚未采集",
     },
@@ -3620,7 +3703,7 @@ export const copy = {
       peak: "峰值",
       noTrend: "此时段暂无 CPU 趋势",
       snapshot: "读取快照",
-      snapshotHint: "快照只记录当前读数。在资源中开启持续监测后可查看历史趋势。",
+      snapshotHint: "快照只记录当前读数。点击「开启持续监测」后可查看历史趋势。",
       verify: "请先验证 SSH 连接",
       download: "下行",
       upload: "上行",

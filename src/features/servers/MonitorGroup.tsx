@@ -1,4 +1,4 @@
-// P15a / P15b 服务器详情内的持续监测探针管理分组（PRD §6.2.1、§8.9，DESIGN.md）
+// P15a / P15b / P16b 服务器详情内的持续监测探针管理分组（PRD §6.2.1、§8.9，DESIGN.md）
 import {
   ActivityIcon,
   AlertTriangleIcon,
@@ -10,7 +10,7 @@ import {
 } from "lucide-react"
 import { useEffect, useState } from "react"
 
-import type { ProbeLifecycleState, ProbeServicePreference, ServerAsset, ServerMonitorStatus } from "@/bindings"
+import type { ProbeServicePreference, ServerAsset, ServerMonitorStatus } from "@/bindings"
 import { ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
 import { StatusDot, type DotTone } from "@/components/app/StatusDot"
 import {
@@ -27,20 +27,24 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
-import { sampleSummary } from "@/features/health/formatters"
+import { classifyMonitorState, sampleSummary, type MonitorDisplayKind } from "@/features/health/formatters"
 import { copy } from "@/lib/copy"
-import { formatBytes, formatRelative } from "@/lib/format"
+import { formatBytes, formatDuration, formatRelative } from "@/lib/format"
 import { useMonitorStore } from "@/stores/monitor"
+import { useUIStore } from "@/stores/ui"
 import { toastError } from "./actions"
 
-function stateTone(state: ProbeLifecycleState): DotTone {
-  switch (state) {
+function kindTone(kind: MonitorDisplayKind): DotTone {
+  switch (kind) {
     case "running":
       return "ok"
-    case "unverified":
     case "installing":
+    case "sync-delayed":
+    case "unverified-switch":
+    case "stale":
       return "warn"
     case "failed":
+    case "identity-mismatch":
       return "err"
     case "stopped":
     case "disabled":
@@ -70,6 +74,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
   const stored = useMonitorStore((s) => s.byAssetId[asset.id])
   const history = useMonitorStore((s) => s.historyByAssetId[asset.id])
   const busy = useMonitorStore((s) => s.busyByAssetId[asset.id])
+  const progress = useMonitorStore((s) => s.progressByAssetId[asset.id])
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [confirmPurge, setConfirmPurge] = useState(false)
 
@@ -93,6 +98,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
 
   const monitor = stored ?? defaultStatus(asset.id)
   const verified = Boolean(asset.connection.verified?.ok)
+  const kind: MonitorDisplayKind = busy === "install" ? "installing" : classifyMonitorState(monitor)
   const isBusy = Boolean(busy) || monitor.state === "installing"
   const m = copy.monitor
 
@@ -111,30 +117,31 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
       .catch(() => undefined)
   }
 
-  const runInstall = async (servicePreference: ProbeServicePreference = "system-preferred") => {
-    try {
-      const res = await useMonitorStore.getState().install({
-        assetId: asset.id,
-        servicePreference,
-        retentionDays: monitor.retentionDays || 30,
-        budgetMib: Math.max(32, Math.round((monitor.budgetBytes || 128 * 1024 * 1024) / (1024 * 1024))),
-      })
-      if (res.status.state === "running" && !res.status.lastError) {
-        toast.add({ title: m.toast.installed(asset.name), type: "success" })
-        void refreshCachedHistory()
-      } else if (res.status.lastError?.rolledBack) {
-        toast.add({ title: m.toast.rolledBack(asset.name), type: "warning" })
-      }
-    } catch (e) {
-      toastError(e)
-    }
+  const openInstall = (servicePreference?: ProbeServicePreference) => {
+    useMonitorStore.getState().openInstallDialog(asset.id, "install", servicePreference)
   }
 
-  const runVerify = async () => {
+  const runVerify = async (withRecover = false) => {
     try {
-      const res = await useMonitorStore.getState().verify(asset.id)
-      if (res.status.state !== "unverified") {
-        toast.add({ title: m.toast.verified(asset.name), type: "success" })
+      if (withRecover) {
+        const { verified: res, synced } = await useMonitorStore.getState().verifyAndRecover(asset.id)
+        if (res.status.state === "running") {
+          await refreshCachedHistory()
+          toast.add({
+            title: m.toast.verifiedRecovered(asset.name, synced?.recordsApplied ?? 0),
+            type: "success",
+          })
+        } else if (res.status.state !== "unverified") {
+          toast.add({ title: m.toast.verified(asset.name), type: "success" })
+        }
+      } else {
+        const res = await useMonitorStore.getState().verify(asset.id)
+        if (res.status.state === "running") {
+          await refreshCachedHistory()
+          toast.add({ title: m.toast.verified(asset.name), type: "success" })
+        } else if (res.status.state !== "unverified") {
+          toast.add({ title: m.toast.verified(asset.name), type: "success" })
+        }
       }
     } catch (e) {
       toastError(e)
@@ -237,7 +244,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
       variant="ghost"
       size="sm"
       disabled={isBusy}
-      onClick={() => void (monitor.installedVersion ? runVerify() : runSnapshot())}
+      onClick={() => void (monitor.installedVersion ? runVerify(kind === "sync-delayed") : runSnapshot())}
       data-testid="monitor-header-action"
     >
       {busy === "verify" || busy === "snapshot" ? (
@@ -251,45 +258,74 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
 
   const retentionStr = String(monitor.retentionDays || 30)
 
+  const statusText =
+    kind === "installing"
+      ? progress
+        ? `${m.stateLabel.installing} ${progress.stepIndex + 1}/${progress.totalSteps}`
+        : m.stateLabel.installing
+      : kind === "identity-mismatch"
+        ? m.identityMismatchTitle
+        : kind === "sync-delayed"
+          ? m.syncDelayedTitle
+          : m.stateLabel[monitor.state]
+
+  const statusHint =
+    !verified
+      ? m.needVerifyHint
+      : kind === "installing"
+        ? (progress ? (m.stageLabel[progress.stage] ?? progress.stage) : m.dialog.installDescription)
+        : kind === "identity-mismatch"
+          ? m.identityMismatchHint
+          : kind === "sync-delayed"
+            ? m.syncDelayedHint(monitor.lastSyncedAt ? formatRelative(monitor.lastSyncedAt) : undefined)
+            : kind === "unverified-switch"
+              ? m.unverifiedSwitchHint
+              : monitor.state === "disabled"
+                ? m.toggleHint
+                : monitor.lastVerifiedAt
+                  ? `最近核实于 ${formatRelative(monitor.lastVerifiedAt)}`
+                  : undefined
+
+  const errStage = monitor.lastError?.step
+    ? (m.stageLabel[monitor.lastError.step] ?? monitor.lastError.step)
+    : undefined
+
   return (
     <>
       <ListGroup id="detail-monitor" title={m.groupTitle} action={headerAction}>
         <PrefRow
           label={
             <span className="inline-flex items-center gap-1.5" data-testid="monitor-status-label">
-              <StatusDot tone={stateTone(monitor.state)} />
-              <span>{m.stateLabel[monitor.state]}</span>
+              <StatusDot tone={kindTone(kind)} />
+              <span>{statusText}</span>
             </span>
           }
-          hint={
-            !verified
-              ? m.needVerifyHint
-              : monitor.state === "disabled"
-                ? m.toggleHint
-                : monitor.state === "unverified"
-                  ? m.unverifiedHint
-                  : monitor.lastVerifiedAt
-                    ? `最近核实于 ${formatRelative(monitor.lastVerifiedAt)}`
-                    : undefined
-          }
+          hint={statusHint}
         >
           <div className="flex flex-wrap items-center justify-end gap-1.5">
-            {monitor.state === "disabled" && (
+            {kind === "installing" && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => openInstall()}
+                data-testid="monitor-progress-btn"
+              >
+                <Spinner data-icon="inline-start" aria-hidden />
+                {m.dialog.viewProgress}
+              </Button>
+            )}
+            {kind === "disabled" && (
               <Button
                 size="sm"
                 disabled={!verified || isBusy}
-                onClick={() => void runInstall("system-preferred")}
+                onClick={() => openInstall("system-preferred")}
                 data-testid="monitor-install-btn"
               >
-                {busy === "install" ? (
-                  <Spinner data-icon="inline-start" aria-hidden />
-                ) : (
-                  <ActivityIcon data-icon="inline-start" />
-                )}
+                <ActivityIcon data-icon="inline-start" />
                 {m.actions.enable}
               </Button>
             )}
-            {monitor.state === "running" && (
+            {(kind === "running" || kind === "stale") && (
               <>
                 <Button
                   variant="secondary"
@@ -326,15 +362,14 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
                 </Button>
               </>
             )}
-            {monitor.state === "stopped" && (
+            {kind === "stopped" && (
               <>
                 <Button
                   size="sm"
                   disabled={!verified || isBusy}
-                  onClick={() => void runInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
+                  onClick={() => openInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
                   data-testid="monitor-resume-btn"
                 >
-                  {busy === "install" && <Spinner data-icon="inline-start" aria-hidden />}
                   {m.actions.resume}
                 </Button>
                 <Button
@@ -348,20 +383,45 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
                 </Button>
               </>
             )}
-            {(monitor.state === "failed" || monitor.state === "unverified") && (
+            {kind === "identity-mismatch" && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!verified || isBusy}
+                onClick={() => void runVerify(false)}
+                data-testid="monitor-verify-btn"
+              >
+                {busy === "verify" && <Spinner data-icon="inline-start" aria-hidden />}
+                {m.actions.reverifyConnection}
+              </Button>
+            )}
+            {(kind === "sync-delayed" || kind === "unverified-switch") && (
               <>
                 <Button
                   size="sm"
                   disabled={!verified || isBusy}
-                  onClick={() => void runInstall("system-preferred")}
+                  onClick={() => void runVerify(true)}
+                  data-testid="monitor-verify-btn"
+                >
+                  {busy === "verify" || busy === "sync" ? (
+                    <Spinner data-icon="inline-start" aria-hidden />
+                  ) : (
+                    <RefreshCwIcon data-icon="inline-start" />
+                  )}
+                  {m.actions.verify}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!verified || isBusy}
+                  onClick={() => openInstall("system-preferred")}
                   data-testid="monitor-retry-btn"
                 >
-                  {busy === "install" && <Spinner data-icon="inline-start" aria-hidden />}
                   {m.actions.retry}
                 </Button>
                 {monitor.installedVersion && (
                   <Button
-                    variant="secondary"
+                    variant="ghost"
                     size="sm"
                     disabled={!verified || isBusy}
                     onClick={() => void runSnapshot()}
@@ -373,6 +433,28 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
                 )}
               </>
             )}
+            {kind === "failed" && (
+              <>
+                <Button
+                  size="sm"
+                  disabled={!verified || isBusy}
+                  onClick={() => openInstall("system-preferred")}
+                  data-testid="monitor-retry-btn"
+                >
+                  {m.actions.retry}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!verified || isBusy}
+                  onClick={() => void runSnapshot()}
+                  data-testid="monitor-snapshot-fallback-btn"
+                >
+                  {busy === "snapshot" && <Spinner data-icon="inline-start" aria-hidden />}
+                  {m.actions.refreshSnapshot}
+                </Button>
+              </>
+            )}
           </div>
         </PrefRow>
 
@@ -382,22 +464,46 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
             label={
               <span className="inline-flex items-center gap-1.5" data-testid="monitor-error-row">
                 <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
-                <span>{m.error[monitor.lastError.code]}</span>
+                <span>
+                  {errStage ? `${errStage}：${m.error[monitor.lastError.code]}` : m.error[monitor.lastError.code]}
+                </span>
               </span>
             }
-            hint={monitor.lastError.detail}
+            hint={
+              <span className="flex flex-col gap-0.5">
+                {monitor.lastError.detail && <span>{monitor.lastError.detail}</span>}
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {[
+                    monitor.lastError.code,
+                    monitor.lastError.durationMs != null && formatDuration(monitor.lastError.durationMs),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              </span>
+            }
           >
-            {monitor.lastError.code === "permission-denied" && verified && (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {monitor.lastError.code === "permission-denied" && verified && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={isBusy}
+                  onClick={() => openInstall("user-only")}
+                  data-testid="monitor-install-user-btn"
+                >
+                  {m.actions.installUser}
+                </Button>
+              )}
               <Button
-                variant="secondary"
+                variant="ghost"
                 size="sm"
-                disabled={isBusy}
-                onClick={() => void runInstall("user-only")}
-                data-testid="monitor-install-user-btn"
+                onClick={() => useUIStore.getState().setActivityLogOpen(true)}
+                data-testid="monitor-open-log-btn"
               >
-                {m.actions.installUser}
+                {m.dialog.viewActivityLog}
               </Button>
-            )}
+            </div>
           </PrefRow>
         )}
 

@@ -88,6 +88,9 @@ export interface ProbeCapabilities {
 
 export interface ProbeErrorInfo {
   code: ProbeErrorCode
+  step?: string
+  retryable?: boolean
+  durationMs?: number
   detail?: string
   at: string
   rolledBack: boolean
@@ -350,6 +353,14 @@ export interface MonitorChangedEvent {
   assetId: string
   status: ServerMonitorStatus
   revision: number
+}
+
+export interface MonitorProgressEvent {
+  assetId: string
+  stage: string
+  stepIndex: number
+  totalSteps: number
+  steps: MonitorStepRecord[]
 }
 
 export interface SyncMonitorRequest {

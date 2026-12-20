@@ -1,0 +1,326 @@
+// P16b 共用持续监测安装确认、进度与设置弹窗（PRD §6.2.1、§6.5，DESIGN.md）
+// 新建服务器、资源详情、运行状况卡片和主机详情四个入口共用此弹窗，关闭弹窗后安装可在后台继续。
+import { CheckIcon, CircleIcon, ShieldAlertIcon } from "lucide-react"
+import { useState } from "react"
+
+import type { ProbeServicePreference, ServerAsset } from "@/bindings"
+import { PrefRow } from "@/components/app/SettingsList"
+import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Spinner } from "@/components/ui/spinner"
+import { toast } from "@/components/ui/toast"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { toastError } from "@/features/servers/actions"
+import { copy } from "@/lib/copy"
+import { formatDuration, formatRelative } from "@/lib/format"
+import { cn } from "@/lib/utils"
+import { useAssetStore } from "@/stores/assets"
+import { useMonitorStore } from "@/stores/monitor"
+import { useUIStore } from "@/stores/ui"
+import { rangeWindowMs } from "./formatters"
+
+const DIALOG_RETENTION_DAYS = [7, 30, 90] as const
+
+export function MonitorInstallDialog() {
+  const dialog = useMonitorStore((s) => s.dialog)
+  const asset = useAssetStore((s) => (dialog ? s.byId[dialog.assetId] : undefined))
+  const server = asset?.type === "vps" ? (asset as ServerAsset) : undefined
+  const monitor = useMonitorStore((s) => (dialog ? s.byAssetId[dialog.assetId] : undefined))
+  const busy = useMonitorStore((s) => (dialog ? s.busyByAssetId[dialog.assetId] : undefined))
+  const progress = useMonitorStore((s) => (dialog ? s.progressByAssetId[dialog.assetId] : undefined))
+
+  const dialogKey = dialog ? `${dialog.assetId}:${dialog.mode}:${dialog.servicePreference ?? ""}` : ""
+  const defaultDays =
+    monitor?.retentionDays && (DIALOG_RETENTION_DAYS as readonly number[]).includes(monitor.retentionDays)
+      ? monitor.retentionDays
+      : 30
+  const defaultPref: ProbeServicePreference =
+    dialog?.servicePreference ?? (monitor?.serviceScope === "user" ? "user-only" : "system-preferred")
+
+  const [draft, setDraft] = useState<{
+    key: string
+    retentionDays: number
+    servicePreference: ProbeServicePreference
+  } | null>(null)
+
+  const retentionDays = draft?.key === dialogKey ? draft.retentionDays : defaultDays
+  const servicePreference = draft?.key === dialogKey ? draft.servicePreference : defaultPref
+
+  const setRetentionDays = (nextDays: number) =>
+    setDraft({ key: dialogKey, retentionDays: nextDays, servicePreference })
+  const setServicePreference = (nextPref: ProbeServicePreference) =>
+    setDraft({ key: dialogKey, retentionDays, servicePreference: nextPref })
+
+  const open = Boolean(dialog && server)
+  const installing = busy === "install" || monitor?.state === "installing"
+  const savingPolicy = busy === "policy"
+  const isSettings = dialog?.mode === "settings" && monitor?.state === "running"
+  const isRetry = !isSettings && monitor?.state === "failed"
+  const d = copy.monitor.dialog
+  const m = copy.monitor
+
+  const title = !server
+    ? d.installTitle
+    : installing
+      ? d.installingTitle(server.name)
+      : isSettings
+        ? d.settingsTitle
+        : isRetry
+          ? d.retryTitle
+          : d.installTitle
+
+  const close = () => useMonitorStore.getState().closeInstallDialog()
+
+  const refreshHistoryFor = (assetId: string) => {
+    const range = useUIStore.getState().healthRange
+    return useMonitorStore
+      .getState()
+      .loadHistory({
+        assetId,
+        ...rangeWindowMs(range),
+        includeContainers: true,
+        includeServices: true,
+        includeEvents: true,
+      })
+      .catch(() => undefined)
+  }
+
+  const handleConfirm = async () => {
+    if (!dialog || !server) return
+    const assetId = server.id
+    const serverName = server.name
+    if (isSettings) {
+      try {
+        const res = await useMonitorStore.getState().updatePolicy({
+          assetId,
+          retentionDays,
+        })
+        if (!res.status.lastError) {
+          void refreshHistoryFor(assetId)
+          toast.add({ title: m.toast.policyUpdated(serverName, res.status.retentionDays), type: "success" })
+          if (useMonitorStore.getState().dialog?.assetId === assetId) close()
+        }
+      } catch (e) {
+        toastError(e)
+      }
+      return
+    }
+
+    try {
+      const res = await useMonitorStore.getState().install({
+        assetId,
+        servicePreference,
+        retentionDays,
+        budgetMib: Math.max(32, Math.round((monitor?.budgetBytes || 128 * 1024 * 1024) / (1024 * 1024))),
+      })
+      const stillOpen = useMonitorStore.getState().dialog?.assetId === assetId
+      if (res.status.state === "running" && !res.status.lastError) {
+        void refreshHistoryFor(assetId)
+        toast.add({ title: m.toast.installed(serverName), type: "success" })
+        if (stillOpen) close()
+      } else if (res.status.lastError?.rolledBack) {
+        toast.add({ title: m.toast.rolledBack(serverName), type: "warning" })
+        if (stillOpen) close()
+      } else if (res.status.lastError) {
+        const stageText = res.status.lastError.step
+          ? (m.stageLabel[res.status.lastError.step] ?? res.status.lastError.step)
+          : undefined
+        toast.add({
+          title: stageText ? `${m.stateLabel[res.status.state]} · ${stageText}` : m.stateLabel[res.status.state],
+          description: m.error[res.status.lastError.code],
+          type: "warning",
+        })
+      }
+    } catch (e) {
+      toastError(e)
+    }
+  }
+
+  const activeIdx = progress?.stepIndex ?? 0
+  const lastErr = monitor?.lastError
+  const failedStageText = lastErr?.step ? (m.stageLabel[lastErr.step] ?? lastErr.step) : undefined
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && close()}>
+      <DialogContent
+        className="w-[min(540px,calc(100vw-2rem))] max-w-none gap-0 overflow-hidden rounded-dialog bg-card p-0"
+        data-testid="monitor-install-dialog"
+      >
+        <DialogHeader className="border-b border-line-2 px-5 py-3.5">
+          <DialogTitle className="text-[14px] font-semibold">{title}</DialogTitle>
+        </DialogHeader>
+
+        <div className="p-4">
+          {installing ? (
+            <div
+              className="divide-y divide-line-2 rounded-list border border-line bg-card"
+              role="status"
+              data-testid="monitor-install-steps"
+            >
+              {m.installSteps.map((step, index) => {
+                const done = index < activeIdx
+                const current = index === activeIdx
+                return (
+                  <div
+                    key={step.id}
+                    className={cn(
+                      "flex items-center gap-2.5 px-3.5 py-2.5 text-[13px]",
+                      done && "text-foreground",
+                      current && "font-medium text-foreground",
+                      !done && !current && "text-muted-foreground"
+                    )}
+                    data-testid={`monitor-step-${step.id}`}
+                    data-step-state={done ? "done" : current ? "active" : "pending"}
+                  >
+                    <span className="grid size-4 shrink-0 place-items-center">
+                      {done ? (
+                        <CheckIcon className="size-3.5 text-success" aria-hidden />
+                      ) : current ? (
+                        <Spinner className="size-3.5" aria-hidden />
+                      ) : (
+                        <CircleIcon className="size-2.5 text-faint" aria-hidden />
+                      )}
+                    </span>
+                    <span>{step.label}</span>
+                  </div>
+                )
+              })}
+            </div>
+          ) : server ? (
+            <div className="divide-y divide-line-2 rounded-list border border-line bg-card">
+              <PrefRow
+                label={server.name}
+                hint={
+                  isSettings
+                    ? d.settingsDescription(
+                        m.scopeLabel[monitor?.serviceScope ?? "none"],
+                        monitor?.lastSampleAt
+                          ? copy.health.card.observed(formatRelative(monitor.lastSampleAt))
+                          : copy.health.sourceLabel.none
+                      )
+                    : d.installDescription
+                }
+              />
+              <PrefRow label={d.samplingTitle} hint={d.samplingDesc} />
+              <PrefRow label={d.retentionTitle} hint={d.retentionDesc}>
+                <ToggleGroup
+                  variant="nav"
+                  size="nav"
+                  spacing={0}
+                  aria-label={d.retentionTitle}
+                  value={[String(retentionDays)]}
+                  onValueChange={(next) => {
+                    if (next[0]) setRetentionDays(Number(next[0]))
+                  }}
+                  data-testid="monitor-dialog-retention"
+                >
+                  {DIALOG_RETENTION_DAYS.map((days) => (
+                    <ToggleGroupItem
+                      key={days}
+                      value={String(days)}
+                      className="rounded-control! px-2.5 text-xs"
+                      data-testid={`monitor-dialog-days-${days}`}
+                    >
+                      {m.retentionDaysLabel(days)}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+              </PrefRow>
+              {!isSettings && (
+                <PrefRow label={d.scopeTitle} hint={d.scopeDesc}>
+                  <ToggleGroup
+                    variant="nav"
+                    size="nav"
+                    spacing={0}
+                    aria-label={d.scopeTitle}
+                    value={[servicePreference]}
+                    onValueChange={(next) => {
+                      if (next[0]) setServicePreference(next[0] as ProbeServicePreference)
+                    }}
+                    data-testid="monitor-dialog-scope"
+                  >
+                    <ToggleGroupItem
+                      value="system-preferred"
+                      className="rounded-control! px-2.5 text-xs"
+                      data-testid="monitor-dialog-scope-system"
+                    >
+                      {d.scopeSystem}
+                    </ToggleGroupItem>
+                    <ToggleGroupItem
+                      value="user-only"
+                      className="rounded-control! px-2.5 text-xs"
+                      data-testid="monitor-dialog-scope-user"
+                    >
+                      {d.scopeUser}
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                </PrefRow>
+              )}
+              {lastErr && (
+                <PrefRow
+                  warn
+                  label={
+                    <span className="inline-flex items-center gap-1.5" data-testid="monitor-dialog-error">
+                      <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
+                      <span>{failedStageText ? d.lastAttemptLabel(failedStageText) : m.stateLabel[monitor?.state ?? "failed"]}</span>
+                    </span>
+                  }
+                  hint={
+                    <span className="flex flex-col gap-1">
+                      <span>{m.error[lastErr.code]}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {[lastErr.code, lastErr.durationMs != null && formatDuration(lastErr.durationMs)]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </span>
+                  }
+                >
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      close()
+                      useUIStore.getState().setActivityLogOpen(true)
+                    }}
+                    data-testid="monitor-dialog-open-log"
+                  >
+                    {d.viewActivityLog}
+                  </Button>
+                </PrefRow>
+              )}
+            </div>
+          ) : null}
+        </div>
+
+        <DialogFooter className="border-t border-line-2 px-5 py-3">
+          {installing ? (
+            <Button onClick={close} data-testid="monitor-dialog-background-btn">
+              {d.backgroundBtn}
+            </Button>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={close} disabled={savingPolicy} data-testid="monitor-dialog-cancel-btn">
+                {d.cancel}
+              </Button>
+              <Button
+                onClick={() => void handleConfirm()}
+                disabled={savingPolicy || !server?.connection.verified?.ok}
+                data-testid="monitor-dialog-confirm-btn"
+              >
+                {savingPolicy && <Spinner data-icon="inline-start" aria-hidden />}
+                {isSettings ? d.confirmSettings : isRetry ? d.confirmRetry : d.confirmInstall}
+              </Button>
+            </>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   ChevronRightIcon,
@@ -7,6 +8,7 @@ import {
   MemoryStickIcon,
   RefreshCwIcon,
   ServerIcon,
+  Settings2Icon,
 } from "lucide-react"
 
 import { useEffect } from "react"
@@ -14,6 +16,7 @@ import { useEffect } from "react"
 import type {
   MonitorCloudLink,
   MonitorHistoryResponse,
+  MonitorProgressEvent,
   ServerAsset,
   ServerMonitorStatus,
 } from "@/bindings"
@@ -25,8 +28,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { copy } from "@/lib/copy"
 import { formatBytes, formatRelative } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { useMonitorStore } from "@/stores/monitor"
+import { useMonitorStore, type MonitorBusyAction } from "@/stores/monitor"
 import type { HealthTimeRange } from "@/stores/ui"
+import { useUIStore } from "@/stores/ui"
 import {
   deriveServerHealthStatus,
   formatRate,
@@ -90,18 +94,22 @@ export function ServerHealthCard({
   history,
   range,
   cloudLink,
-  busy,
+  busyAction,
+  progress,
   onOpen,
   onRefreshOne,
+  onVerifyOne,
 }: {
   asset: ServerAsset
   monitor?: ServerMonitorStatus
   history?: MonitorHistoryResponse
   range: HealthTimeRange
   cloudLink?: MonitorCloudLink
-  busy?: boolean
+  busyAction?: MonitorBusyAction
+  progress?: MonitorProgressEvent
   onOpen: () => void
   onRefreshOne: () => void
+  onVerifyOne: () => void
 }) {
   useEffect(() => {
     void useMonitorStore.getState().loadHistory({
@@ -116,13 +124,13 @@ export function ServerHealthCard({
   const st = deriveServerHealthStatus(monitor)
   const sample = monitor?.lastSample
   const c = copy.health.card
+  const m = copy.monitor
   const hasHistory = Boolean(history?.hostSeries.length)
   const compact = !sample && !hasHistory
-  const verified = asset.connection.verified?.ok
-  const refreshLabel =
-    monitor?.enabled && monitor.installedVersion
-      ? copy.health.syncNow
-      : c.snapshot
+  const verified = Boolean(asset.connection.verified?.ok)
+  const busy = Boolean(busyAction)
+  const installing = busyAction === "install" || st.kind === "installing"
+  const verifying = busyAction === "verify"
   const cpu = sample?.cpuUsagePct
   const peak = history?.hostSeries.reduce(
     (max, p) => Math.max(max, p.cpuMaxPct ?? p.cpuAvgPct ?? -1),
@@ -131,6 +139,20 @@ export function ServerHealthCard({
   const linkedState = cloudLink?.lifecycleState ?? c.unknown
   const source = sourceDisplayText(monitor, history?.sourceCacheUpdatedAt)
   const observedAt = monitor?.lastSampleAt ?? sample?.collectedAt
+
+  const openInstall = (mode: "install" | "settings" = "install") =>
+    useMonitorStore.getState().openInstallDialog(asset.id, mode)
+
+  const subtitleExtra =
+    !verified
+      ? c.verify
+      : st.kind === "sync-delayed" && monitor?.lastSyncedAt
+        ? m.coverageSyncedAt(formatRelative(monitor.lastSyncedAt))
+        : st.kind === "failed" && monitor?.lastError?.step
+          ? (m.stageLabel[monitor.lastError.step] ?? monitor.lastError.step)
+          : sample
+            ? c.uptime(formatUptime(sample.uptimeSecs))
+            : undefined
 
   return (
     <div
@@ -151,7 +173,7 @@ export function ServerHealthCard({
         compact && "col-span-full py-2.5"
       )}
     >
-      <div className="flex items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-2.5">
         <div
           className={cn(
             "grid size-8 shrink-0 place-items-center rounded-tile",
@@ -165,33 +187,113 @@ export function ServerHealthCard({
           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
             <StatusDot tone={st.tone} />
             <span>{st.label}</span>
-            {sample && (
-              <span>· {c.uptime(formatUptime(sample.uptimeSecs))}</span>
-            )}
-            {compact && !verified && <span>· {c.verify}</span>}
+            {subtitleExtra && <span>· {subtitleExtra}</span>}
           </div>
         </div>
-        {verified && (
-          <Button
-            variant={compact ? "secondary" : "toolbar"}
-            size={compact ? "xs" : "icon-sm"}
-            disabled={busy}
-            aria-label={refreshLabel + " " + asset.name}
-            title={refreshLabel}
-            data-testid={`health-refresh-one-${asset.id}`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onRefreshOne()
-            }}
-          >
-            {busy ? (
-              <Spinner className="size-3.5" aria-hidden />
-            ) : (
-              <RefreshCwIcon className="size-3.5" />
-            )}
-            {compact && refreshLabel}
-          </Button>
-        )}
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {!verified ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              data-testid={`health-card-test-${asset.id}`}
+              onClick={() => useUIStore.getState().openAssetDetail(asset.id)}
+            >
+              {m.actions.testConnection}
+            </Button>
+          ) : installing ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              data-testid={`health-card-progress-${asset.id}`}
+              onClick={() => openInstall("install")}
+            >
+              <Spinner className="size-3" aria-hidden />
+              {m.dialog.progressText((progress?.stepIndex ?? 0) + 1, progress?.totalSteps ?? 4)}
+            </Button>
+          ) : st.kind === "identity-mismatch" ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              data-testid={`health-card-reverify-${asset.id}`}
+              onClick={() => useUIStore.getState().openAssetEditor(asset.id, "connection")}
+            >
+              {m.actions.reverifyConnection}
+            </Button>
+          ) : st.kind === "sync-delayed" || st.kind === "unverified-switch" ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              data-testid={`health-card-verify-${asset.id}`}
+              onClick={onVerifyOne}
+            >
+              {verifying ? <Spinner className="size-3" aria-hidden /> : <RefreshCwIcon className="size-3" />}
+              {verifying ? m.dialog.verifyingText : m.actions.verify}
+            </Button>
+          ) : st.kind === "running" || st.kind === "stale" ? (
+            <>
+              <Button
+                variant="toolbar"
+                size="icon-sm"
+                disabled={busy}
+                aria-label={`${copy.health.syncNow} ${asset.name}`}
+                title={copy.health.syncNow}
+                data-testid={`health-refresh-one-${asset.id}`}
+                onClick={onRefreshOne}
+              >
+                {busyAction === "sync" ? (
+                  <Spinner className="size-3.5" aria-hidden />
+                ) : (
+                  <RefreshCwIcon className="size-3.5" />
+                )}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={busy}
+                data-testid={`health-card-settings-${asset.id}`}
+                onClick={() => openInstall("settings")}
+              >
+                <Settings2Icon className="size-3" aria-hidden />
+                {m.actions.settings}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={busy}
+                aria-label={`${c.snapshot} ${asset.name}`}
+                data-testid={`health-refresh-one-${asset.id}`}
+                onClick={onRefreshOne}
+              >
+                {busyAction === "snapshot" ? (
+                  <Spinner className="size-3" aria-hidden />
+                ) : (
+                  <RefreshCwIcon className="size-3" aria-hidden />
+                )}
+                {c.snapshot}
+              </Button>
+              <Button
+                size="xs"
+                disabled={busy}
+                data-testid={`health-card-install-${asset.id}`}
+                onClick={() => openInstall("install")}
+              >
+                <ActivityIcon className="size-3" aria-hidden />
+                {st.kind === "failed"
+                  ? m.actions.retry
+                  : st.kind === "stopped"
+                    ? m.actions.resume
+                    : m.actions.enable}
+              </Button>
+            </>
+          )}
+        </div>
         <ChevronRightIcon className="size-4 shrink-0 text-faint" aria-hidden />
       </div>
 
@@ -264,7 +366,7 @@ export function ServerHealthCard({
               {formatRate(sample.netRxBytesPerSec)}
             </span>
             <span className="inline-flex items-center gap-1">
-              <ArrowUpIcon className="size-3.5" aria-hidden />
+              <ArrowUpIcon className="size-3.5 text-signal" aria-hidden />
               <span className="sr-only">{c.upload}</span>
               {formatRate(sample.netTxBytesPerSec)}
             </span>

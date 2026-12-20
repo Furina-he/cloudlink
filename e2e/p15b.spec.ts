@@ -9,6 +9,7 @@ test.describe("P15b 运行采集、保留期调整、空间预算裁切与夜间
 
     await openServer(page, "hk-edge", "香港边缘节点")
     await page.getByTestId("monitor-install-btn").click()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("运行中")
 
     // 增量同步历史，验证实际可回溯范围与夜间异常/采样缺口摘要
@@ -46,6 +47,7 @@ test.describe("P15b 运行采集、保留期调整、空间预算裁切与夜间
 
     await openServer(page, "hk-edge", "香港边缘节点")
     await page.getByTestId("monitor-install-btn").click()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("运行中")
     await expect(page.getByTestId("monitor-budget-trimmed-row")).toBeVisible()
     await expect(page.getByTestId("monitor-budget-trimmed-row")).toContainText("128 MiB 空间预算上限")

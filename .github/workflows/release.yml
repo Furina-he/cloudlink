@@ -21,21 +21,19 @@ defaults:
     working-directory: .
 
 jobs:
-  check:
-    name: CI
-    uses: ./.github/workflows/ci.yml
-
-  # 拿得到签名私钥的只有这个 job，它没有写仓库的权限，也不用缓存：依赖全部按锁文件重新获取
-  build:
-    name: 构建并签名
-    runs-on: windows-latest
-    timeout-minutes: 60
+  version:
+    name: 核对版本号
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - name: 核对版本号
         id: version
         run: |
@@ -55,51 +53,23 @@ jobs:
             fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - name: 启用 pnpm 10.12.3
-        run: |
-          corepack enable pnpm
-          corepack install -g pnpm@10.12.3
-      - run: pnpm install --frozen-lockfile
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - name: 构建安装包并签名
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --ci -- --locked
-      # 按已安装的 CloudLink 的方式校验签名（公钥、内容、版本号），通过后才写 latest.json
-      - name: 校验签名并生成 latest.json
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          NOTES="docs/releases/v$VERSION.md"
-          if [ -s "$NOTES" ]; then
-            node scripts/release-manifest.mjs --notes-file "$NOTES"
-          else
-            node scripts/release-manifest.mjs --notes "试运行构建，不发布。"
-          fi
-      - uses: actions/upload-artifact@v7
-        with:
-          name: cloudlink-${{ steps.version.outputs.version }}
-          path: |
-            src-tauri/target/release/bundle/nsis/CloudLink_${{ steps.version.outputs.version }}_x64-setup.exe
-            src-tauri/target/release/bundle/nsis/CloudLink_${{ steps.version.outputs.version }}_x64-setup.exe.sig
-            src-tauri/target/release/bundle/nsis/latest.json
-          if-no-files-found: error
-          retention-days: 7
+
+  check:
+    name: CI
+    uses: ./.github/workflows/ci.yml
 
   hub:
+    needs: [version]
     uses: ./.github/workflows/hub-artifacts.yml
 
   probe:
+    needs: [version]
     uses: ./.github/workflows/probe-artifacts.yml
 
-  # P15a：仅在受保护的签名任务中为双架构探针清单生成 minisign 签名（无写权限、无缓存，沿用发布密钥）
+  # P16a：先构建双架构探针并签名清单，再把已签名双架构探针打进 Windows 安装包，同时保留独立发行附件
   sign-probe:
     name: 探针清单签名
-    needs: [build, probe]
+    needs: [version, probe]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -123,7 +93,7 @@ jobs:
           path: dist-probe
       - name: 生成并签名 probe-manifest.json
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
@@ -132,16 +102,94 @@ jobs:
           node scripts/probe-manifest.mjs --dist-dir dist-probe --version "$VERSION" --out dist-probe/probe-manifest.json --verify-sig dist-probe/probe-manifest.json.sig
       - uses: actions/upload-artifact@v7
         with:
-          name: cloudlink-probe-manifest-${{ needs.build.outputs.version }}
+          name: cloudlink-probe-manifest-${{ needs.version.outputs.version }}
           path: |
             dist-probe/probe-manifest.json
             dist-probe/probe-manifest.json.sig
           if-no-files-found: error
           retention-days: 7
 
+  # 拿得到签名私钥的只有这个 job 和 sign-probe，均无写仓库权限且不用缓存：依赖全部按锁文件重新获取
+  build:
+    name: 构建并签名
+    needs: [version, probe, sign-probe]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: 启用 pnpm 10.12.3
+        run: |
+          corepack enable pnpm
+          corepack install -g pnpm@10.12.3
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cloudlink-probe-linux-*
+          merge-multiple: true
+          path: src-tauri/resources/probe
+      - uses: actions/download-artifact@v8
+        with:
+          name: cloudlink-probe-manifest-${{ needs.version.outputs.version }}
+          path: src-tauri/resources/probe
+      - name: 核验随包内置双架构探针与签名清单
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          rm -f src-tauri/resources/probe/*.sha256
+          node scripts/probe-manifest.mjs \
+            --dist-dir src-tauri/resources/probe \
+            --version "$VERSION" \
+            --out src-tauri/resources/probe/probe-manifest.json \
+            --verify-sig src-tauri/resources/probe/probe-manifest.json.sig
+          ls -lh src-tauri/resources/probe
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: 构建安装包并签名
+        env:
+          CLOUDLINK_REQUIRE_BUNDLED_PROBES: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --ci -- --locked
+      - name: 核验目标目录已包含内置探针并记录安装包体积
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node scripts/probe-manifest.mjs \
+            --dist-dir src-tauri/target/release/probe \
+            --version "$VERSION" \
+            --out src-tauri/target/release/probe/probe-manifest.json \
+            --verify-sig src-tauri/target/release/probe/probe-manifest.json.sig
+          ls -lh "src-tauri/target/release/bundle/nsis/CloudLink_${VERSION}_x64-setup.exe" src-tauri/target/release/probe
+      # 按已安装的 CloudLink 的方式校验签名（公钥、内容、版本号），通过后才写 latest.json
+      - name: 校验签名并生成 latest.json
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          NOTES="docs/releases/v$VERSION.md"
+          if [ -s "$NOTES" ]; then
+            node scripts/release-manifest.mjs --notes-file "$NOTES"
+          else
+            node scripts/release-manifest.mjs --notes "试运行构建，不发布。"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cloudlink-${{ needs.version.outputs.version }}
+          path: |
+            src-tauri/target/release/bundle/nsis/CloudLink_${{ needs.version.outputs.version }}_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/CloudLink_${{ needs.version.outputs.version }}_x64-setup.exe.sig
+            src-tauri/target/release/bundle/nsis/latest.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: 草稿 Release
-    needs: [check, build, hub, sign-probe]
+    needs: [check, version, build, hub, sign-probe]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -157,7 +205,7 @@ jobs:
           sparse-checkout: docs/releases
       - uses: actions/download-artifact@v8
         with:
-          name: cloudlink-${{ needs.build.outputs.version }}
+          name: cloudlink-${{ needs.version.outputs.version }}
           path: bundle
       - uses: actions/download-artifact@v8
         with:
@@ -171,13 +219,13 @@ jobs:
           path: bundle
       - uses: actions/download-artifact@v8
         with:
-          name: cloudlink-probe-manifest-${{ needs.build.outputs.version }}
+          name: cloudlink-probe-manifest-${{ needs.version.outputs.version }}
           path: bundle
       - name: 创建草稿 Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           files=(
             "bundle/CloudLink_${VERSION}_x64-setup.exe"

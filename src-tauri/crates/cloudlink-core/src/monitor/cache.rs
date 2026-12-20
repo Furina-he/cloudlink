@@ -117,7 +117,7 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, ProbeErrorCode> {
     })
 }
 
-/// Reads signed probe manifests and binaries from a local directory (used in tests and Linux CI E2E).
+/// Reads signed probe manifests and binaries from a local directory (bundled installer resources, tests, and Linux CI E2E).
 pub struct LocalDirArtifactSource {
     dir: PathBuf,
 }
@@ -126,22 +126,48 @@ impl LocalDirArtifactSource {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
+
+    fn read_plain_file(path: &Path, missing_code: ProbeErrorCode) -> Result<Vec<u8>, ProbeErrorCode> {
+        let meta = fs::symlink_metadata(path).map_err(|_| missing_code)?;
+        if !meta.is_file() || fsx::is_link(&meta) {
+            return Err(missing_code);
+        }
+        let bytes = fs::read(path).map_err(|_| missing_code)?;
+        if bytes.is_empty() {
+            return Err(missing_code);
+        }
+        Ok(bytes)
+    }
+
+    fn check_dir(&self) -> Result<(), ProbeErrorCode> {
+        let meta = fs::symlink_metadata(&self.dir).map_err(|_| ProbeErrorCode::ManifestFetchFailed)?;
+        if !meta.is_dir() || fsx::is_link(&meta) {
+            return Err(ProbeErrorCode::ManifestFetchFailed);
+        }
+        Ok(())
+    }
 }
 
 impl ProbeArtifactSource for LocalDirArtifactSource {
     fn fetch_manifest(&self, _version: &str) -> Result<(Vec<u8>, String), ProbeErrorCode> {
+        self.check_dir()?;
         let manifest_path = self.dir.join("probe-manifest.json");
         let sig_path = self.dir.join("probe-manifest.json.sig");
-        let manifest = fs::read(&manifest_path).map_err(|_| ProbeErrorCode::ManifestFetchFailed)?;
-        let sig = fs::read_to_string(&sig_path).map_err(|_| ProbeErrorCode::SignatureMissing)?;
+        let manifest = Self::read_plain_file(&manifest_path, ProbeErrorCode::ManifestFetchFailed)?;
+        let sig_bytes = Self::read_plain_file(&sig_path, ProbeErrorCode::SignatureMissing)?;
+        let sig = String::from_utf8(sig_bytes).map_err(|_| ProbeErrorCode::SignatureInvalid)?;
+        if sig.trim().is_empty() {
+            return Err(ProbeErrorCode::SignatureMissing);
+        }
         Ok((manifest, sig))
     }
 
     fn fetch_binary(&self, _version: &str, filename: &str) -> Result<Vec<u8>, ProbeErrorCode> {
+        self.check_dir()?;
         if filename.contains(['/', '\\']) || filename.contains("..") {
             return Err(ProbeErrorCode::ArchMismatch);
         }
-        fs::read(self.dir.join(filename)).map_err(|_| ProbeErrorCode::ManifestFetchFailed)
+        Self::read_plain_file(&self.dir.join(filename), ProbeErrorCode::ManifestFetchFailed)
     }
 }
 
@@ -400,5 +426,103 @@ mod tests {
             .expect("recover");
         assert_eq!(source.fetches.load(Ordering::SeqCst), 2);
         assert_eq!(recovered.binary_bytes, x64);
+    }
+
+    #[test]
+    fn local_dir_source_rejects_missing_empty_and_mismatched_bundled_files() {
+        let src_dir = tempfile::tempdir().expect("src dir");
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let signer = EphemeralMinisignKey::from_seed([7u8; 32], *b"BUNDLKEY");
+        let x64 = fake_elf(ProbeArch::X86_64, b"bundled-x64");
+        let arm64 = fake_elf(ProbeArch::Arm64, b"bundled-arm64");
+        let manifest = ProbeArtifactManifest {
+            schema_version: 1,
+            product: PROBE_ARTIFACT_KIND.to_string(),
+            version: "0.10.0".to_string(),
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            built_at: "2026-12-20T00:00:00Z".to_string(),
+            artifacts: vec![
+                ProbeArtifactEntry {
+                    platform: "linux".to_string(),
+                    arch: ProbeArch::X86_64,
+                    filename: ProbeArch::X86_64.expected_filename().to_string(),
+                    sha256: sha256_hex(&x64),
+                    size: x64.len() as u64,
+                },
+                ProbeArtifactEntry {
+                    platform: "linux".to_string(),
+                    arch: ProbeArch::Arm64,
+                    filename: ProbeArch::Arm64.expected_filename().to_string(),
+                    sha256: sha256_hex(&arm64),
+                    size: arm64.len() as u64,
+                },
+            ],
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let sig = signer.sign_prehashed_b64_wrapped(&manifest_bytes, "timestamp:1\tversion:0.10.0");
+
+        let source = LocalDirArtifactSource::new(src_dir.path());
+        let cache = ProbeArtifactCache::with_pubkey(
+            cache_dir.path().join("probe-cache"),
+            signer.public_key_b64_wrapped(),
+        );
+
+        // 1. Missing manifest -> ManifestFetchFailed
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::X86_64, true).unwrap_err(),
+            ProbeErrorCode::ManifestFetchFailed
+        );
+
+        // 2. Empty placeholder files -> ManifestFetchFailed / SignatureMissing
+        fs::write(src_dir.path().join("probe-manifest.json"), b"").unwrap();
+        fs::write(src_dir.path().join("probe-manifest.json.sig"), b"").unwrap();
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::X86_64, true).unwrap_err(),
+            ProbeErrorCode::ManifestFetchFailed
+        );
+
+        fs::write(src_dir.path().join("probe-manifest.json"), &manifest_bytes).unwrap();
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::X86_64, true).unwrap_err(),
+            ProbeErrorCode::SignatureMissing
+        );
+
+        // 3. Valid manifest + sig, missing binary -> ManifestFetchFailed
+        fs::write(src_dir.path().join("probe-manifest.json.sig"), &sig).unwrap();
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::Arm64, true).unwrap_err(),
+            ProbeErrorCode::ManifestFetchFailed
+        );
+
+        // 4. Write both binaries -> both x86_64 and arm64 verify cleanly from bundled local dir
+        fs::write(src_dir.path().join(ProbeArch::X86_64.expected_filename()), &x64).unwrap();
+        fs::write(src_dir.path().join(ProbeArch::Arm64.expected_filename()), &arm64).unwrap();
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::X86_64, true).unwrap().binary_bytes,
+            x64
+        );
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::Arm64, true).unwrap().binary_bytes,
+            arm64
+        );
+
+        // 5. Wrong version -> VersionMismatch
+        assert_eq!(
+            cache.resolve_verified(&source, "0.11.0", ProbeArch::X86_64, true).unwrap_err(),
+            ProbeErrorCode::VersionMismatch
+        );
+
+        // 6. Tampered binary (with empty cache) -> ArtifactChecksumMismatch
+        let fresh_cache = ProbeArtifactCache::with_pubkey(
+            cache_dir.path().join("probe-cache-2"),
+            signer.public_key_b64_wrapped(),
+        );
+        let mut bad_arm = arm64.clone();
+        bad_arm[32] ^= 0xff;
+        fs::write(src_dir.path().join(ProbeArch::Arm64.expected_filename()), &bad_arm).unwrap();
+        assert_eq!(
+            fresh_cache.resolve_verified(&source, "0.10.0", ProbeArch::Arm64, true).unwrap_err(),
+            ProbeErrorCode::ArtifactChecksumMismatch
+        );
     }
 }

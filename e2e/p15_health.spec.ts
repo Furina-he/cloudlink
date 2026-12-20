@@ -273,4 +273,60 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
 
     expect(errors).toEqual([])
   })
+
+  test("P16b：运行状况卡片与详情直接安装、同步超时核实恢复、身份不匹配拦截、上传失败留痕重试", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await page.setViewportSize({ width: 1000, height: 680 })
+
+    // 1. 运行状况卡片直接开启持续监测 + 关闭弹窗后后台继续完成
+    await ready(page, "?monitorScenario=install-slow")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    const hkCard = page.getByTestId("health-server-card-ast_hk_edge")
+    await hkCard.getByTestId("health-card-install-ast_hk_edge").click()
+    await expect(page.getByTestId("monitor-install-dialog")).toBeVisible()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(page.getByTestId("monitor-install-steps")).toBeVisible()
+    await page.getByTestId("monitor-dialog-background-btn").click()
+    await expect(page.getByTestId("monitor-install-dialog")).toHaveCount(0)
+    // 等待后台安装完成并刷新为运行中
+    await expect(hkCard).toContainText("运行中", { timeout: 10000 })
+
+    // 2. 上传阶段失败一次后留痕并支持重试成功
+    await ready(page, "?monitorScenario=transfer-fail-once")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await page.getByTestId("health-card-install-ast_hk_edge").click()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(page.getByTestId("monitor-dialog-error")).toContainText("上传探针")
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(page.getByTestId("monitor-install-dialog")).toHaveCount(0)
+    await expect(page.getByTestId("health-server-card-ast_hk_edge")).toContainText("运行中")
+
+    // 3. 同步超时：显示同步延迟并支持立即核实恢复
+    await ready(page, "?monitorScenario=sync-timeout")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    const syncCard = page.getByTestId("health-server-card-ast_hk_edge")
+    await expect(syncCard).toContainText("同步延迟")
+    await page.getByTestId("health-card-verify-ast_hk_edge").click()
+    await expect(syncCard).toContainText("运行中", { timeout: 10000 })
+
+    // 4. 服务器身份不匹配：禁止增量同步，仅提供核对连接
+    await ready(page, "?monitorScenario=identity-mismatch")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    const idCard = page.getByTestId("health-server-card-ast_hk_edge")
+    await expect(idCard).toContainText("主机身份变化")
+    await expect(page.getByTestId("health-card-reverify-ast_hk_edge")).toBeVisible()
+    await idCard.press("Enter")
+    await expect(page.getByTestId("health-detail-sync-btn")).toHaveCount(0)
+    await expect(page.getByTestId("health-detail-reverify-btn")).toBeVisible()
+
+    // 5. 切换结果未确认（unverified-switch）：优先核实而非直接判定失败
+    await ready(page, "?monitorScenario=unverified-switch")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    const uvCard = page.getByTestId("health-server-card-ast_hk_edge")
+    await expect(uvCard).toContainText("状态待核实")
+    await page.getByTestId("health-card-verify-ast_hk_edge").click()
+    await expect(uvCard).toContainText("运行中", { timeout: 10000 })
+
+    expect(errors).toEqual([])
+  })
 })

@@ -825,6 +825,9 @@ fn p15g_oci_dedup_dual_truth_cross_account_event_context_and_zero_auto_recompile
         st.state = ProbeLifecycleState::Unverified;
         st.last_error = Some(ProbeErrorInfo {
             code: ProbeErrorCode::SshUnavailable,
+            step: Some("sync-monitor".into()),
+            retryable: Some(true),
+            duration_ms: None,
             detail: Some("connection refused".into()),
             at: crate::time::now_rfc3339(),
             rolled_back: false,

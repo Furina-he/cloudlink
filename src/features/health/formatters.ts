@@ -66,44 +66,96 @@ export function meterTone(pct: number | null, warnAt: number, errAt: number): "d
 
 const STALE_THRESHOLD_MS = 15 * 60_000
 
+export type MonitorDisplayKind =
+  | "disabled"
+  | "installing"
+  | "running"
+  | "stopped"
+  | "failed"
+  | "identity-mismatch"
+  | "sync-delayed"
+  | "unverified-switch"
+  | "stale"
+
+export function classifyMonitorState(
+  status?: ServerMonitorStatus,
+  nowMs = Date.now()
+): MonitorDisplayKind {
+  if (!status || status.state === "disabled") return "disabled"
+  if (status.state === "installing") return "installing"
+  if (status.state === "stopped") return "stopped"
+  if (status.lastError?.code === "server-identity-mismatch") return "identity-mismatch"
+  if (status.state === "failed") return "failed"
+  if (status.state === "unverified") {
+    const isSyncDelayed =
+      Boolean(status.installedVersion) &&
+      (status.lastError?.step === "sync-monitor" ||
+        (status.lastError?.code === "ssh-unavailable" &&
+          Boolean(status.lastSyncedAt || status.lastSample)))
+    return isSyncDelayed ? "sync-delayed" : "unverified-switch"
+  }
+  const sampleMs = status.lastSampleAt ? Date.parse(status.lastSampleAt) : NaN
+  if (Number.isFinite(sampleMs) && nowMs - sampleMs > STALE_THRESHOLD_MS) return "stale"
+  return "running"
+}
+
 export function deriveServerHealthStatus(
   status?: ServerMonitorStatus,
   nowMs = Date.now()
-): { tone: DotTone; label: string; isStale: boolean; isUnreachable: boolean; hasPartialMetrics: boolean } {
+): {
+  kind: MonitorDisplayKind
+  tone: DotTone
+  label: string
+  isStale: boolean
+  isUnreachable: boolean
+  isIdentityMismatch: boolean
+  hasPartialMetrics: boolean
+} {
   const s = copy.health.status
-  if (!status || status.state === "disabled") {
-    return { tone: "off", label: s.disabled, isStale: false, isUnreachable: false, hasPartialMetrics: false }
-  }
+  const kind = classifyMonitorState(status, nowMs)
   const hasPartialMetrics = Boolean(
-    status.capabilities &&
+    status?.capabilities &&
       (status.capabilities.cgroupV2 !== "available" || status.capabilities.systemdDbus !== "available")
   )
-  if (status.state === "stopped") {
-    return { tone: "off", label: s.stopped, isStale: false, isUnreachable: false, hasPartialMetrics }
+  switch (kind) {
+    case "disabled":
+      return { kind, tone: "off", label: s.disabled, isStale: false, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics: false }
+    case "installing":
+      return { kind, tone: "warn", label: s.installing, isStale: false, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics }
+    case "stopped":
+      return { kind, tone: "off", label: s.stopped, isStale: false, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics }
+    case "identity-mismatch":
+      return { kind, tone: "err", label: s.identityMismatch, isStale: true, isUnreachable: false, isIdentityMismatch: true, hasPartialMetrics }
+    case "failed":
+      return { kind, tone: "err", label: s.failed, isStale: false, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics }
+    case "sync-delayed":
+      return {
+        kind,
+        tone: "warn",
+        label: status?.lastError?.step === "sync-monitor" ? s.delayed : s.unreachable,
+        isStale: true,
+        isUnreachable: true,
+        isIdentityMismatch: false,
+        hasPartialMetrics,
+      }
+    case "unverified-switch":
+      return { kind, tone: "warn", label: s.unverified, isStale: true, isUnreachable: status?.lastError?.code === "ssh-unavailable", isIdentityMismatch: false, hasPartialMetrics }
+    case "stale":
+      return { kind, tone: "warn", label: s.stale, isStale: true, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics }
+    case "running":
+      if (hasPartialMetrics) {
+        return { kind, tone: "ok", label: `${s.running} · ${s.partial}`, isStale: false, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics }
+      }
+      return { kind, tone: "ok", label: s.running, isStale: false, isUnreachable: false, isIdentityMismatch: false, hasPartialMetrics: false }
   }
-  if (status.lastError?.code === "ssh-unavailable") {
-    return { tone: "warn", label: s.unreachable, isStale: true, isUnreachable: true, hasPartialMetrics }
-  }
-  if (status.state === "failed") {
-    return { tone: "err", label: s.failed, isStale: false, isUnreachable: false, hasPartialMetrics }
-  }
-  if (status.state === "unverified") {
-    return { tone: "warn", label: s.unverified, isStale: true, isUnreachable: false, hasPartialMetrics }
-  }
-  const sampleMs = status.lastSampleAt ? Date.parse(status.lastSampleAt) : NaN
-  const isStale = Number.isFinite(sampleMs) && nowMs - sampleMs > STALE_THRESHOLD_MS
-  if (isStale) {
-    return { tone: "warn", label: s.stale, isStale: true, isUnreachable: false, hasPartialMetrics }
-  }
-  if (hasPartialMetrics) {
-    return { tone: "ok", label: `${s.running} · ${s.partial}`, isStale: false, isUnreachable: false, hasPartialMetrics }
-  }
-  return { tone: "ok", label: s.running, isStale: false, isUnreachable: false, hasPartialMetrics: false }
 }
 
 export function sourceDisplayText(status?: ServerMonitorStatus, cacheUpdatedAt?: string): string {
   const src = status?.lastSample?.source
-  if (status?.lastError?.code === "ssh-unavailable" && cacheUpdatedAt) {
+  if (
+    (status?.lastError?.code === "ssh-unavailable" || status?.lastError?.step === "sync-monitor") &&
+    (cacheUpdatedAt || status?.lastSyncedAt || status?.lastSample)
+  ) {
     return copy.health.sourceLabel["cached-probe"]
   }
   if (src === "probe") return copy.health.sourceLabel.probe

@@ -117,6 +117,8 @@ export function NewServerForm() {
   /** 保存成功之后：改用密钥、同步给全部已启用的 Agent、后台探测 */
   const enable = async (saved: ServerAsset, password: boolean) => {
     let asset = saved
+    let shouldOpenMonitor = false
+    let monitorAssetId: string | null = null
     try {
       if (password) {
         setStage("converting")
@@ -135,32 +137,20 @@ export function NewServerForm() {
         await useAssetStore.getState().setDistributeMany(asset.id, agents.map((a) => a.key), true)
       }
       void useProbeStore.getState().start(current.id).catch(toastError)
-      if (monitorEnabled) {
-        setStage("monitoring")
-        try {
-          const monitorResult = await useMonitorStore.getState().install({
-            assetId: current.id,
-            servicePreference: "system-preferred",
-          })
-          if (monitorResult.status.state !== "running" || monitorResult.status.lastError) {
-            toast.add({
-              title: copy.monitor.createInstallFailed(current.name),
-              description: monitorResult.status.lastError ? copy.monitor.error[monitorResult.status.lastError.code] : undefined,
-              type: "warning",
-            })
-          }
-        } catch {
-          toast.add({ title: copy.monitor.createInstallFailed(current.name), type: "warning" })
-        }
-      }
-      announce((useAssetStore.getState().byId[asset.id] ?? current) as ServerAsset, true)
+      const latest = (useAssetStore.getState().byId[asset.id] ?? current) as ServerAsset
+      announce(latest, true)
+      shouldOpenMonitor = monitorEnabled && Boolean(latest.connection.verified?.ok)
+      monitorAssetId = latest.id
     } catch (e) {
       toastError(e)
     } finally {
       setStage(null)
       useConnectionStore.getState().clear(NEW_KEY)
-      // 完成后关闭弹窗回到主列表，新服务器直接出现在列表里（PRD 6.5）
+      // 完成后关闭弹窗回到主列表，新服务器直接出现在列表里（PRD 6.5）；若开启持续监测，再转入共用确认/进度弹窗（P16b）
       useUIStore.getState().closeInspector({ force: true })
+      if (shouldOpenMonitor && monitorAssetId) {
+        useMonitorStore.getState().openInstallDialog(monitorAssetId, "install")
+      }
     }
   }
 
@@ -324,7 +314,6 @@ export function NewServerForm() {
                 dirs={dirs}
                 include={include}
                 includeEnvs={flow.confirm?.stage === "include" ? flow.confirm.envIds : []}
-                enableMonitor={monitorEnabled}
                 onTrust={() => void useConnectionStore.getState().trustHostKey(NEW_KEY).catch(toastError)}
                 onBack={() => {
                   conn.cancel()

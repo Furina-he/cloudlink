@@ -379,3 +379,207 @@ fn p15a_default_off_install_lifecycle_rollback_snapshot_and_concurrency() {
         ProbeLifecycleState::Running
     );
 }
+
+fn prepare_dual_arch_signed_dir(version: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = EphemeralMinisignKey::from_seed([23u8; 32], *b"P16ADUAL");
+    let x64 = fake_elf(ProbeArch::X86_64, format!("probe-x64-{version}").as_bytes());
+    let arm64 = fake_elf(ProbeArch::Arm64, format!("probe-arm64-{version}").as_bytes());
+    let manifest = ProbeArtifactManifest {
+        schema_version: 1,
+        product: PROBE_ARTIFACT_KIND.into(),
+        version: version.into(),
+        protocol_version: PROBE_PROTOCOL_VERSION,
+        built_at: "2026-12-20T06:00:00Z".into(),
+        artifacts: vec![
+            ProbeArtifactEntry {
+                platform: "linux".into(),
+                arch: ProbeArch::X86_64,
+                filename: ProbeArch::X86_64.expected_filename().into(),
+                sha256: sha256_hex(&x64),
+                size: x64.len() as u64,
+            },
+            ProbeArtifactEntry {
+                platform: "linux".into(),
+                arch: ProbeArch::Arm64,
+                filename: ProbeArch::Arm64.expected_filename().into(),
+                sha256: sha256_hex(&arm64),
+                size: arm64.len() as u64,
+            },
+        ],
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let sig = signer.sign_prehashed_b64_wrapped(&bytes, &format!("timestamp:1\tversion:{version}"));
+    fs::write(dir.path().join("probe-manifest.json"), &bytes).unwrap();
+    fs::write(dir.path().join("probe-manifest.json.sig"), &sig).unwrap();
+    fs::write(dir.path().join(ProbeArch::X86_64.expected_filename()), &x64).unwrap();
+    fs::write(dir.path().join(ProbeArch::Arm64.expected_filename()), &arm64).unwrap();
+    (dir, signer.public_key_b64_wrapped())
+}
+
+#[test]
+fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
+    let f = Fixture::new();
+    let saved = f.seed_ready_server();
+    let asset_id = match saved {
+        Asset::Vps(s) => s.id,
+        _ => panic!("expected server"),
+    };
+
+    let (bundle_dir, pubkey) = prepare_dual_arch_signed_dir("0.10.0");
+
+    // 1. ARM64 server installs from bundled local dir without network access (empty cache)
+    let arm_transport = Arc::new(FakeProbeTransport::new("aarch64", "0.10.0"));
+    f.backend.set_monitor_harness(
+        arm_transport.clone(),
+        Arc::new(LocalDirArtifactSource::new(bundle_dir.path())),
+        pubkey.clone(),
+        "0.10.0",
+    );
+    let arm_ok = f
+        .backend
+        .install_server_monitor(InstallMonitorRequest {
+            asset_id: asset_id.clone(),
+            service_preference: ProbeServicePreference::SystemPreferred,
+            retention_days: Some(30),
+            budget_mib: Some(128),
+        })
+        .unwrap();
+    assert_eq!(arm_ok.status.state, ProbeLifecycleState::Running);
+    assert_eq!(arm_ok.status.arch, Some(ProbeArch::Arm64));
+    assert_eq!(arm_ok.status.installed_version.as_deref(), Some("0.10.0"));
+
+    // 2. Tampered bundled binary is blocked BEFORE SSH transfer (only inspect-remote runs)
+    let x64_transport = Arc::new(FakeProbeTransport::new("x86_64", "0.10.0"));
+    let bad_bundle = tempfile::tempdir().unwrap();
+    fs::copy(
+        bundle_dir.path().join("probe-manifest.json"),
+        bad_bundle.path().join("probe-manifest.json"),
+    )
+    .unwrap();
+    fs::copy(
+        bundle_dir.path().join("probe-manifest.json.sig"),
+        bad_bundle.path().join("probe-manifest.json.sig"),
+    )
+    .unwrap();
+    let mut bad_x64 = fs::read(bundle_dir.path().join(ProbeArch::X86_64.expected_filename())).unwrap();
+    bad_x64[32] ^= 0xff;
+    fs::write(bad_bundle.path().join(ProbeArch::X86_64.expected_filename()), &bad_x64).unwrap();
+
+    // Reset monitor state to Disabled and clear cache before testing pre-transfer block
+    f.backend
+        .database()
+        .unwrap()
+        .put_server_monitor(&ServerMonitorStatus::disabled(&asset_id, crate::time::now_rfc3339()))
+        .unwrap();
+    let _ = fs::remove_dir_all(f.backend.paths.probe_cache_dir());
+    f.backend.set_monitor_harness(
+        x64_transport.clone(),
+        Arc::new(LocalDirArtifactSource::new(bad_bundle.path())),
+        pubkey.clone(),
+        "0.10.0",
+    );
+    let blocked = f
+        .backend
+        .install_server_monitor(InstallMonitorRequest {
+            asset_id: asset_id.clone(),
+            service_preference: ProbeServicePreference::SystemPreferred,
+            retention_days: Some(30),
+            budget_mib: Some(128),
+        })
+        .unwrap();
+    assert_eq!(blocked.status.state, ProbeLifecycleState::Failed);
+    let err = blocked.status.last_error.as_ref().unwrap();
+    assert_eq!(err.code, ProbeErrorCode::ArtifactChecksumMismatch);
+    assert_eq!(err.step.as_deref(), Some("verify-artifact"));
+    assert_eq!(err.retryable, Some(false));
+    assert_eq!(
+        x64_transport.state.lock().unwrap().calls,
+        1,
+        "must reject tampered artifact before SSH transfer"
+    );
+
+    // 3. Retry with valid bundled dir succeeds AND Activity Log retains BOTH prior failure & new success
+    f.backend.set_monitor_harness(
+        x64_transport.clone(),
+        Arc::new(LocalDirArtifactSource::new(bundle_dir.path())),
+        pubkey.clone(),
+        "0.10.0",
+    );
+    let recovered = f
+        .backend
+        .install_server_monitor(InstallMonitorRequest {
+            asset_id: asset_id.clone(),
+            service_preference: ProbeServicePreference::SystemPreferred,
+            retention_days: Some(30),
+            budget_mib: Some(128),
+        })
+        .unwrap();
+    assert_eq!(recovered.status.state, ProbeLifecycleState::Running);
+    assert_eq!(recovered.status.arch, Some(ProbeArch::X86_64));
+
+    let activities = f
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 20,
+            kinds: Some(vec![ActivityKind::Monitor]),
+            asset_id: Some(asset_id.clone()),
+        })
+        .unwrap();
+    let failed_act = activities
+        .iter()
+        .find(|a| a.message_id == ActivityMessageId::MonitorInstallFailed && !a.ok)
+        .expect("prior failed attempt preserved in activity log");
+    let failed_params = failed_act.params.as_ref().unwrap();
+    assert_eq!(failed_params.get("stage"), Some(&"verify-artifact".into()));
+    assert_eq!(
+        failed_params.get("errorCode"),
+        Some(&"artifact-checksum-mismatch".into())
+    );
+    assert_eq!(failed_params.get("retryable"), Some(&"false".into()));
+    assert!(failed_act.duration_ms.is_some());
+    assert!(
+        failed_act
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("stage=verify-artifact") && d.contains("code=artifact-checksum-mismatch"))
+    );
+    assert!(
+        activities
+            .iter()
+            .any(|a| a.message_id == ActivityMessageId::MonitorInstalled && a.ok && a.duration_ms.is_some())
+    );
+
+    // 4. Retry reconciliation: if previous attempt ended Unverified while remote already switched & is healthy,
+    // retrying reconciles directly to Running without redundant binary transfer!
+    let mut unverified = recovered.status.clone();
+    unverified.state = ProbeLifecycleState::Unverified;
+    unverified.installed_version = None;
+    f.backend.database().unwrap().put_server_monitor(&unverified).unwrap();
+    {
+        let mut st = x64_transport.state.lock().unwrap();
+        st.env_stdout = st
+            .env_stdout
+            .replace("SYS_INFO=0 0 0", "SYS_INFO=1 1 1")
+            .replace("SYS_ACTIVE=0", "SYS_ACTIVE=1");
+        st.calls = 0;
+    }
+    let reconciled = f
+        .backend
+        .install_server_monitor(InstallMonitorRequest {
+            asset_id: asset_id.clone(),
+            service_preference: ProbeServicePreference::SystemPreferred,
+            retention_days: Some(30),
+            budget_mib: Some(128),
+        })
+        .unwrap();
+    assert_eq!(reconciled.status.state, ProbeLifecycleState::Running);
+    assert_eq!(reconciled.status.installed_version.as_deref(), Some("0.10.0"));
+    assert_eq!(
+        x64_transport.state.lock().unwrap().calls,
+        2,
+        "only inspect-remote + verify-readback should run when remote already switched"
+    );
+    assert!(!reconciled.steps.iter().any(|s| s.step == "transfer-binary"));
+}

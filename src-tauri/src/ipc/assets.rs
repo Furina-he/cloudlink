@@ -464,6 +464,9 @@ impl Backend {
                     status.updated_at = crate::time::now_rfc3339();
                     status.last_error = Some(ProbeErrorInfo {
                         code: ProbeErrorCode::ServerIdentityMismatch,
+                        step: Some("connection-changed".into()),
+                        retryable: Some(false),
+                        duration_ms: None,
                         detail: None,
                         at: status.updated_at.clone(),
                         rolled_back: false,

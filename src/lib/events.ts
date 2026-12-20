@@ -13,6 +13,7 @@ import type {
   MonitorAlertEvent,
   MonitorChangedEvent,
   MonitorLocateEvent,
+  MonitorProgressEvent,
   ProbeFinishedEvent,
   ProbeProgressEvent,
   TrayConfirmMode,
@@ -94,6 +95,9 @@ export async function subscribeBackendEvents(): Promise<UnlistenFn> {
       if (newer(`monitor/${payload.assetId}`, payload.revision)) {
         useMonitorStore.getState()._onChanged(payload.status)
       }
+    }),
+    listen<MonitorProgressEvent>("monitor://progress", ({ payload }) => {
+      useMonitorStore.getState()._onProgress(payload)
     }),
     listen("monitor://endpoint", () => {
       void useMonitorStore.getState().loadEndpoints().catch(() => undefined)

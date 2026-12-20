@@ -353,6 +353,20 @@ impl Backend {
         params: crate::model::Params,
         ok: bool,
     ) -> Result<()> {
+        self.activity_with_detail(kind, message_id, asset_id, params, None, None, ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn activity_with_detail(
+        &self,
+        kind: ActivityKind,
+        message_id: ActivityMessageId,
+        asset_id: Option<&str>,
+        params: crate::model::Params,
+        duration_ms: Option<u32>,
+        detail: Option<String>,
+        ok: bool,
+    ) -> Result<()> {
         let item = ActivityItem {
             id: crate::new_id("act"),
             kind,
@@ -360,8 +374,8 @@ impl Backend {
             asset_id: asset_id.map(String::from),
             message_id,
             params: (!params.is_empty()).then_some(params),
-            duration_ms: None,
-            detail: None,
+            duration_ms,
+            detail,
             ok,
         };
         self.database()?.add_activity(&item)?;

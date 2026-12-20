@@ -163,12 +163,67 @@ pub enum ProbeErrorCode {
     Internal,
 }
 
+impl ProbeErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManifestFetchFailed => "manifest-fetch-failed",
+            Self::SignatureMissing => "signature-missing",
+            Self::SignatureInvalid => "signature-invalid",
+            Self::VersionMismatch => "version-mismatch",
+            Self::ArchUnsupported => "arch-unsupported",
+            Self::ArchMismatch => "arch-mismatch",
+            Self::ArtifactChecksumMismatch => "artifact-checksum-mismatch",
+            Self::CacheCorrupted => "cache-corrupted",
+            Self::ServerIdentityMismatch => "server-identity-mismatch",
+            Self::TransferTruncated => "transfer-truncated",
+            Self::UnmanagedConflict => "unmanaged-conflict",
+            Self::PermissionDenied => "permission-denied",
+            Self::SystemdUnavailable => "systemd-unavailable",
+            Self::ConcurrentOperation => "concurrent-operation",
+            Self::HealthCheckFailed => "health-check-failed",
+            Self::RollbackSucceeded => "rollback-succeeded",
+            Self::RollbackFailed => "rollback-failed",
+            Self::SshUnavailable => "ssh-unavailable",
+            Self::ReadbackFailed => "readback-failed",
+            Self::SampleEmpty => "sample-empty",
+            Self::DatabaseError => "database-error",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::SshUnavailable
+                | Self::TransferTruncated
+                | Self::HealthCheckFailed
+                | Self::ReadbackFailed
+                | Self::SampleEmpty
+                | Self::RollbackSucceeded
+                | Self::RollbackFailed
+                | Self::ConcurrentOperation
+                | Self::CacheCorrupted
+                | Self::DatabaseError
+                | Self::Internal
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "storage", derive(TS))]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "storage", ts(export, export_to = "monitor.ts"))]
 pub struct ProbeErrorInfo {
     pub code: ProbeErrorCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", ts(optional))]
+    pub duration_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "storage", ts(optional))]
     pub detail: Option<String>,

@@ -55,6 +55,12 @@
     "targets": ["nsis"],
     "createUpdaterArtifacts": true,
     "externalBin": ["binaries/cloudlink-guard"],
+    "resources": {
+      "resources/probe/cloudlink-probe-linux-x86_64": "probe/cloudlink-probe-linux-x86_64",
+      "resources/probe/cloudlink-probe-linux-arm64": "probe/cloudlink-probe-linux-arm64",
+      "resources/probe/probe-manifest.json": "probe/probe-manifest.json",
+      "resources/probe/probe-manifest.json.sig": "probe/probe-manifest.json.sig"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

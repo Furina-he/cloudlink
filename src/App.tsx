@@ -11,13 +11,14 @@ import { ActivityView } from "@/features/activity/ActivityView"
 import { AgentsView } from "@/features/agents/AgentsView"
 import { GuardDialogs } from "@/features/agents/GuardDialogs"
 import { HealthView } from "@/features/health/HealthView"
+import { MonitorInstallDialog } from "@/features/health/MonitorInstallDialog"
 import { MemoryView } from "@/features/memory/MemoryView"
 import { serverActions } from "@/features/servers/actions"
 import { HostKeyDialog } from "@/features/servers/HostKeyDialog"
 import { ImportDialog } from "@/features/servers/ImportDialog"
 import { ServerActionDialogs } from "@/features/servers/ServerActionDialogs"
 import { ServersView } from "@/features/servers/ServersView"
-import { SettingsView } from "@/features/settings/SettingsView"
+import { ActivityLogSheet, SettingsView } from "@/features/settings/SettingsView"
 import { copy, ipcErrorText, type ViewId } from "@/lib/copy"
 import { HOTKEY_OPTIONS, HOTKEYS, isModalOpen, SINGLE_KEY_OPTIONS, VIEW_BY_DIGIT } from "@/lib/hotkeys"
 import { cn } from "@/lib/utils"
@@ -191,6 +192,8 @@ export function App() {
       <HostKeyDialog />
       <ServerActionDialogs />
       <GuardDialogs />
+      <MonitorInstallDialog />
+      <ActivityLogSheet />
       <UpdateDialog />
     </div>
   )

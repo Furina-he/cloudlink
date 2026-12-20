@@ -13,12 +13,14 @@ import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Spinner } from "@/components/ui/spinner"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { toast } from "@/components/ui/toast"
+import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
 import { useAssetStore } from "@/stores/assets"
 import { useMonitorStore } from "@/stores/monitor"
 import { useUIStore, type HealthTimeRange } from "@/stores/ui"
 import { EndpointsSection } from "./EndpointsSection"
-import { HEALTH_RANGES } from "./formatters"
+import { classifyMonitorState, HEALTH_RANGES, rangeWindowMs } from "./formatters"
 import { HealthAlertPrefsDialog, HealthAlertsBar } from "./HealthAlertsBar"
 import { HealthDetailView } from "./HealthDetailView"
 import { ServerHealthCard } from "./ServerHealthCard"
@@ -51,6 +53,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
   const monitors = useMonitorStore((s) => s.byAssetId)
   const histories = useMonitorStore((s) => s.historyByAssetId)
   const busyByAsset = useMonitorStore((s) => s.busyByAssetId)
+  const progressByAsset = useMonitorStore((s) => s.progressByAssetId)
   const alerts = useMonitorStore((s) => s.alerts)
   const alertPrefs = useMonitorStore((s) => s.alertPrefs)
   const watchedServices = useMonitorStore((s) => s.watchedServices)
@@ -104,14 +107,53 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
 
   const refreshOne = async (srv: ServerAsset) => {
     const mon = monitors[srv.id]
+    const kind = classifyMonitorState(mon)
+    if (kind === "identity-mismatch") return
     try {
-      if (mon?.enabled && mon.installedVersion) {
+      if (mon?.enabled && mon.installedVersion && (kind === "running" || kind === "stale")) {
         await useMonitorStore.getState().sync({ assetId: srv.id, mode: "incremental" })
       } else if (srv.connection.verified?.ok) {
         await useMonitorStore.getState().readSshSnapshot(srv.id)
       }
     } catch {
       // Per-server failure is reflected on that server card without blocking other servers
+    }
+  }
+
+  const verifyOne = async (srv: ServerAsset) => {
+    const mon = monitors[srv.id]
+    const kind = classifyMonitorState(mon)
+    try {
+      if (kind === "sync-delayed") {
+        const { verified, synced } = await useMonitorStore.getState().verifyAndRecover(srv.id)
+        if (verified.status.state === "running") {
+          void useMonitorStore
+            .getState()
+            .loadHistory({
+              assetId: srv.id,
+              ...rangeWindowMs(range),
+              includeContainers: false,
+              includeServices: false,
+              includeEvents: true,
+            })
+            .catch(() => undefined)
+          toast.add({
+            title: copy.monitor.toast.verifiedRecovered(srv.name, synced?.recordsApplied ?? 0),
+            type: "success",
+          })
+        } else if (verified.status.lastError) {
+          toast.add({ title: copy.monitor.error[verified.status.lastError.code], type: "warning" })
+        }
+      } else {
+        const res = await useMonitorStore.getState().verify(srv.id)
+        if (res.status.state === "running") {
+          toast.add({ title: copy.monitor.toast.verified(srv.name), type: "success" })
+        } else if (res.status.lastError) {
+          toast.add({ title: copy.monitor.error[res.status.lastError.code], type: "warning" })
+        }
+      }
+    } catch (e) {
+      toastError(e)
     }
   }
 
@@ -224,13 +266,15 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
                 history={histories[srv.id]}
                 range={range}
                 cloudLink={cloudLinks[srv.id]}
-                busy={Boolean(busyByAsset[srv.id])}
+                busyAction={busyByAsset[srv.id]}
+                progress={progressByAsset[srv.id]}
                 onOpen={() =>
                   useUIStore
                     .getState()
                     .openHealthServer(srv.id, scrollRef.current?.scrollTop ?? 0)
                 }
                 onRefreshOne={() => void refreshOne(srv)}
+                onVerifyOne={() => void verifyOne(srv)}
               />
             ))}
           </div>

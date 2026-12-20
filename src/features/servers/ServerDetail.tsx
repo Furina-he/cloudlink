@@ -4,11 +4,15 @@ import { FormProvider } from "react-hook-form"
 import type { ServerAsset } from "@/bindings"
 import { CommandChip } from "@/components/app/CommandChip"
 import { CopyValue, FoldRow, ListGroup, PrefRow } from "@/components/app/SettingsList"
+import { PROBE_STATE, TONE_TEXT } from "@/components/app/StateBadge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { AssetMemoryGroup } from "@/features/activity/AssetMemoryGroup"
 import { AssetProjectsGroup } from "@/features/projects/AssetProjectsGroup"
+import { useMinuteTick } from "@/hooks/use-minute-tick"
 import { copy } from "@/lib/copy"
+import { formatRelative } from "@/lib/format"
+import { cn } from "@/lib/utils"
 import { isProbing, useProbeStore } from "@/stores/probe"
 import { useUIStore } from "@/stores/ui"
 import { serverActions } from "./actions"
@@ -65,11 +69,30 @@ function KnowledgeGroup({ asset }: { asset: ServerAsset }) {
   )
 }
 
+function probeStatusSummary(asset: ServerAsset, probing: boolean, now: number): string {
+  if (probing) return copy.probing
+  const { status, lastSuccessAt } = asset.probe
+  if (status === "never") return copy.detail.neverProbed
+  if (status === "failed") return copy.detail.probeFailed
+  if (!lastSuccessAt) return copy.probeState[status]
+  return (status === "stale" ? copy.detail.staleAt : copy.detail.probedAt)(formatRelative(lastSuccessAt, now))
+}
+
 function ProbedGroup({ asset }: { asset: ServerAsset }) {
+  const probing = useProbeStore((s) => isProbing(s, asset.id))
+  const now = useMinuteTick()
+  const probeTone = probing ? "neutral" : PROBE_STATE[asset.probe.status].tone
+  const probeLabel = probeStatusSummary(asset, probing, now)
   const summary = copy.detail.probedSummary(asset.services.length, asset.services.filter((x) => x.critical).length, asset.paths.length, asset.listeningPorts.length)
   return (
     <ListGroup id="detail-probed" title={copy.detail.groups.probed} action={<ProbeButton asset={asset} />}>
-      <FoldRow label={copy.detail.probedRow} hint={summary}>
+      <FoldRow label={copy.detail.probedRow} hint={`${probeLabel} · ${summary}`}>
+        <PrefRow label={copy.probeState[asset.probe.status]}>
+          <span className={cn("inline-flex items-center gap-1.5 text-xs", TONE_TEXT[probeTone])} data-testid="probed-status-text">
+            {probing && <Spinner className="size-3.5" aria-hidden />}
+            {probeLabel}
+          </span>
+        </PrefRow>
         <PrefRow label={copy.detail.groups.services} block><ServiceInventory services={asset.services} /></PrefRow>
         <PrefRow label={copy.detail.groups.paths} block>
           {asset.paths.length ? <ul className="flex flex-col gap-2">{asset.paths.map((p) => <li key={p.key} className="flex flex-col gap-0.5"><span className="text-xs text-fg-2">{p.label}</span><span className="font-mono text-xs wrap-anywhere select-text">{p.path}</span></li>)}</ul> : <span className="text-xs text-muted-foreground">{copy.paths.empty}</span>}

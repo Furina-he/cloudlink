@@ -69,6 +69,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   const history = useMonitorStore((s) => s.historyByAssetId[asset.id])
   const services = useMonitorStore((s) => s.servicesByAssetId[asset.id])
   const busy = useMonitorStore((s) => s.busyByAssetId[asset.id])
+  const progress = useMonitorStore((s) => s.progressByAssetId[asset.id])
   const cloudLink = useMonitorStore((s) => s.cloudLinksByAssetId[asset.id])
   const cliAssets = useAssetStore(
     useShallow((s) =>
@@ -146,9 +147,46 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   const st = deriveServerHealthStatus(monitor)
   const verified = Boolean(asset.connection.verified?.ok)
   const hCopy = copy.health
+  const mCopy = copy.monitor
   const sCopy = hCopy.services
   const linkedState = cloudLink?.lifecycleState ?? hCopy.card.unknown
   const linkedRunning = linkedState === "RUNNING"
+  const installing = busy === "install" || st.kind === "installing"
+
+  const runVerify = async () => {
+    try {
+      if (st.kind === "sync-delayed") {
+        const { verified: vRes, synced } = await useMonitorStore.getState().verifyAndRecover(asset.id)
+        if (vRes.status.state === "running") {
+          void useMonitorStore
+            .getState()
+            .loadHistory({
+              assetId: asset.id,
+              ...eventWindowMs(range, focusedEvent?.observedAtMs),
+              includeContainers: true,
+              includeServices: true,
+              includeEvents: true,
+            })
+            .catch(() => undefined)
+          toast.add({
+            title: mCopy.toast.verifiedRecovered(asset.name, synced?.recordsApplied ?? 0),
+            type: "success",
+          })
+        } else if (vRes.status.lastError) {
+          toast.add({ title: mCopy.error[vRes.status.lastError.code], type: "warning" })
+        }
+      } else {
+        const res = await useMonitorStore.getState().verify(asset.id)
+        if (res.status.state === "running" || res.status.state === "stopped" || res.status.state === "disabled") {
+          toast.add({ title: mCopy.toast.verified(asset.name), type: "success" })
+        } else if (res.status.lastError) {
+          toast.add({ title: mCopy.error[res.status.lastError.code], type: "warning" })
+        }
+      }
+    } catch (e) {
+      toastError(e)
+    }
+  }
 
   const runSync = async () => {
     try {
@@ -255,16 +293,18 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!verified || Boolean(busy)}
-              onClick={() => void runSync()}
-              data-testid={canSync ? "health-detail-sync-btn" : "health-detail-snapshot-btn"}
-            >
-              {busy === "sync" || busy === "snapshot" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
-              {canSync ? hCopy.syncNow : hCopy.card.snapshot}
-            </Button>
+            {!st.isIdentityMismatch && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!verified || Boolean(busy)}
+                onClick={() => void runSync()}
+                data-testid={canSync ? "health-detail-sync-btn" : "health-detail-snapshot-btn"}
+              >
+                {busy === "sync" || busy === "snapshot" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+                {canSync ? hCopy.syncNow : hCopy.card.snapshot}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -307,6 +347,140 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
               </div>
             </div>
           </div>
+        </div>
+
+        {/* P16b: Unified Monitor Status & Install/Verify Action Row */}
+        <ListGroup id="health-detail-monitor-summary" title={mCopy.groupTitle}>
+          <PrefRow
+            warn={st.kind === "identity-mismatch" || st.kind === "sync-delayed" || st.kind === "unverified-switch" || st.kind === "failed"}
+            label={
+              <span className="inline-flex items-center gap-1.5" data-testid="health-detail-monitor-status">
+                <StatusDot tone={st.tone} />
+                <span>
+                  {mCopy.groupTitle} · {st.label}
+                </span>
+              </span>
+            }
+            hint={
+              <span className="flex flex-col gap-1">
+                <span>
+                  {!verified
+                    ? mCopy.needVerifyHint
+                    : st.kind === "identity-mismatch"
+                      ? mCopy.identityMismatchHint
+                      : st.kind === "sync-delayed"
+                        ? mCopy.syncDelayedHint(monitor?.lastSyncedAt ? formatRelative(monitor.lastSyncedAt) : undefined)
+                        : st.kind === "unverified-switch"
+                          ? mCopy.unverifiedSwitchHint
+                          : st.kind === "failed" && monitor?.lastError
+                            ? [
+                                monitor.lastError.step ? (mCopy.stageLabel[monitor.lastError.step] ?? monitor.lastError.step) : undefined,
+                                mCopy.error[monitor.lastError.code],
+                                monitor.lastError.code,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : st.kind === "running" || st.kind === "stale"
+                              ? `${mCopy.scopeLabel[monitor?.serviceScope ?? "none"]} · ${mCopy.retentionDaysLabel(monitor?.retentionDays ?? 30)}`
+                              : mCopy.toggleHint}
+                </span>
+                {monitor?.lastError && (
+                  <span>
+                    <button
+                      type="button"
+                      className="text-xs text-signal underline-offset-2 hover:underline"
+                      onClick={() => useUIStore.getState().setActivityLogOpen(true)}
+                      data-testid="health-detail-open-log"
+                    >
+                      {mCopy.dialog.viewActivityLog}
+                    </button>
+                  </span>
+                )}
+              </span>
+            }
+          >
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {!verified ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => useUIStore.getState().openAssetDetail(asset.id)}
+                  data-testid="health-detail-test-btn"
+                >
+                  {mCopy.actions.testConnection}
+                </Button>
+              ) : installing ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => useMonitorStore.getState().openInstallDialog(asset.id, "install")}
+                  data-testid="health-detail-progress-btn"
+                >
+                  <Spinner data-icon="inline-start" aria-hidden />
+                  {mCopy.dialog.progressText((progress?.stepIndex ?? 0) + 1, progress?.totalSteps ?? 4)}
+                </Button>
+              ) : st.kind === "identity-mismatch" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => useUIStore.getState().openAssetEditor(asset.id, "connection")}
+                  data-testid="health-detail-reverify-btn"
+                >
+                  {mCopy.actions.reverifyConnection}
+                </Button>
+              ) : st.kind === "sync-delayed" || st.kind === "unverified-switch" ? (
+                <Button
+                  size="sm"
+                  disabled={Boolean(busy)}
+                  onClick={() => void runVerify()}
+                  data-testid="health-detail-verify-btn"
+                >
+                  {busy === "verify" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+                  {busy === "verify" ? mCopy.dialog.verifyingText : mCopy.actions.verify}
+                </Button>
+              ) : st.kind === "running" || st.kind === "stale" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={Boolean(busy)}
+                  onClick={() => useMonitorStore.getState().openInstallDialog(asset.id, "settings")}
+                  data-testid="health-detail-settings-btn"
+                >
+                  <Settings2Icon data-icon="inline-start" />
+                  {mCopy.actions.settings}
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={Boolean(busy)}
+                    onClick={() => void runSync()}
+                    data-testid="health-detail-quick-snapshot-btn"
+                  >
+                    {mCopy.actions.refreshSnapshot}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={Boolean(busy)}
+                    onClick={() => useMonitorStore.getState().openInstallDialog(asset.id, "install")}
+                    data-testid="health-detail-install-btn"
+                  >
+                    <ActivityIcon data-icon="inline-start" />
+                    {st.kind === "failed"
+                      ? mCopy.actions.retry
+                      : st.kind === "stopped"
+                        ? mCopy.actions.resume
+                        : mCopy.actions.enable}
+                  </Button>
+                </>
+              )}
+            </div>
+          </PrefRow>
+        </ListGroup>
+
+        {/* Quick actions row kept for cloud link below */}
+        <div className="flex flex-wrap items-center justify-end gap-2">
 
           <div className="flex items-center gap-1.5">
             {cloudLink ? (

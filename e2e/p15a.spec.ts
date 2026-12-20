@@ -46,8 +46,10 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await expect(page.getByTestId("monitor-sample-value")).toBeVisible()
     await expect(page.getByText("来自 SSH 按需快照")).toBeVisible()
 
-    // 安装探针并核实回读后显示运行中
+    // 安装探针：经共用确认弹窗确认后核实回读显示运行中
     await page.getByTestId("monitor-install-btn").click()
+    await expect(page.getByTestId("monitor-install-dialog")).toBeVisible()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("运行中")
     await expect(page.getByTestId("monitor-scope-value")).toContainText("系统服务")
     await expect(page.getByTestId("monitor-version-value")).toContainText(pkg.version)
@@ -100,13 +102,19 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await form.getByRole("button", { name: /^(连接并启用|重新连接)/ }).click()
     await form.getByRole("button", { name: /指纹一致/ }).click()
     await form.getByRole("button", { name: /暂不加入/ }).click()
-    // 即使探针安装失败，服务器仍然正常接入列表，且详情保留重试与按需快照
+    // 新建弹窗先关闭，新服务器立即接入列表，再弹出共用持续监测确认弹窗
     const addedRow = page.locator('[data-grid-cell][aria-label^="新加坡备机"]')
     await expect(addedRow).toBeVisible({ timeout: 10000 })
+    await expect(page.getByTestId("monitor-install-dialog")).toBeVisible()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(page.getByTestId("monitor-dialog-error")).toBeVisible()
+    await page.getByTestId("monitor-dialog-cancel-btn").click()
+    // 即使探针安装失败，服务器仍然正常接入列表，且详情保留重试、查看活动日志与按需快照
     await addedRow.click({ position: { x: 6, y: 6 } })
     await expect(page.getByTestId("monitor-status-label")).toContainText("安装失败")
     await expect(page.getByTestId("monitor-retry-btn")).toBeVisible()
-    await expect(page.getByTestId("monitor-header-action")).toContainText("按需读取当前快照")
+    await expect(page.getByTestId("monitor-open-log-btn")).toBeVisible()
+    await expect(page.getByTestId("monitor-header-action")).toContainText("读取快照")
     expect(errors).toEqual([])
   })
 
@@ -117,6 +125,9 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await ready(page, "?monitorScenario=permission-denied")
     await openServer(page, "hk-edge", "香港边缘节点")
     await page.getByTestId("monitor-install-btn").click()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(page.getByTestId("monitor-dialog-error")).toBeVisible()
+    await page.getByTestId("monitor-dialog-cancel-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("安装失败")
     await expect(page.getByTestId("monitor-error-row")).toContainText("无密码 sudo")
     await expect(page.getByTestId("monitor-install-user-btn")).toBeVisible()
@@ -125,17 +136,20 @@ test.describe("P15a 持续监测探针安装与生命周期", () => {
     await shot(page, "p15a-detail-permission-denied")
 
     await page.getByTestId("monitor-install-user-btn").click()
+    await expect(page.getByTestId("monitor-install-dialog")).toBeVisible()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("运行中")
     await expect(page.getByTestId("monitor-scope-value")).toContainText("用户级服务")
 
-    // 无法核实场景 -> 标记状态待核实
+    // 无法核实场景 -> 标记同步延迟并优先展示「立即核实」
     await ready(page, "?monitorScenario=unverified")
     await openServer(page, "hk-edge", "香港边缘节点")
     await page.getByTestId("monitor-install-btn").click()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
     await expect(page.getByTestId("monitor-status-label")).toContainText("运行中")
     await page.getByTestId("monitor-header-action").click()
-    await expect(page.getByTestId("monitor-status-label")).toContainText("状态待核实")
-    await expect(page.getByTestId("monitor-retry-btn")).toBeVisible()
+    await expect(page.getByTestId("monitor-status-label")).toContainText("同步延迟")
+    await expect(page.getByTestId("monitor-verify-btn")).toBeVisible()
     await expect(row(page, "hk-edge")).toHaveCount(0)
 
     expect(errors).toEqual([])

@@ -167,6 +167,17 @@ pub struct MonitorChangedEvent {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "monitor.ts")]
+pub struct MonitorProgressEvent {
+    pub asset_id: String,
+    pub stage: String,
+    pub step_index: u32,
+    pub total_steps: u32,
+    pub steps: Vec<MonitorStepRecord>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export, export_to = "monitor.ts")]

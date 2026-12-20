@@ -2,6 +2,7 @@
 //! 持续监测与探针状态变化独立于 Skill 编译与分发（PRD §8.9）。
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,21 +19,22 @@ use crate::model::monitor::{
     ConfirmCloudLinkRequest, EndpointLocationKind, EndpointOverviewItem, HostSample, InstallMonitorRequest,
     MonitorActionResult, MonitorAlert, MonitorAlertEvent, MonitorAlertPrefs, MonitorChangedEvent, MonitorCloudLink,
     MonitorEndpoint, MonitorEventRelatedContext, MonitorEventRelatedMemory, MonitorHistoryQuery,
-    MonitorHistoryResponse, MonitorHubSyncConfig, MonitorLocateEvent, PROBE_DEFAULT_BUDGET_MIB,
-    PROBE_DEFAULT_RETENTION_DAYS, ProbeErrorCode, ProbeErrorInfo, ProbeLifecycleState, SaveMonitorEndpointRequest,
-    ServerMonitorStatus, ServiceHealthSnapshot, ServiceLogsRequest, ServiceLogsResponse, SetMonitorHubSyncRequest,
-    SetWatchedServiceRequest, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest,
+    MonitorHistoryResponse, MonitorHubSyncConfig, MonitorLocateEvent, MonitorProgressEvent, MonitorStepRecord,
+    PROBE_DEFAULT_BUDGET_MIB, PROBE_DEFAULT_RETENTION_DAYS, ProbeErrorCode, ProbeErrorInfo, ProbeLifecycleState,
+    SaveMonitorEndpointRequest, ServerMonitorStatus, ServiceHealthSnapshot, ServiceLogsRequest, ServiceLogsResponse,
+    SetMonitorHubSyncRequest, SetWatchedServiceRequest, SyncMonitorRequest, SyncMonitorResult, UninstallMonitorRequest,
     UpdateDockerEventsConfigRequest, UpdateMonitorAlertPrefsRequest, UpdateMonitorPolicyRequest, WatchedServiceEntry,
 };
 use crate::monitor::TRUSTED_RELEASE_PUBKEY_B64;
 use crate::monitor::alerts::{DesktopNotificationMessage, LIVE_EVENT_GRACE_MS, evaluate_monitor_alerts};
-use crate::monitor::cache::{HttpReleaseArtifactSource, ProbeArtifactCache, ProbeArtifactSource};
+use crate::monitor::cache::{LocalDirArtifactSource, ProbeArtifactCache, ProbeArtifactSource};
 use crate::monitor::endpoint::{
     EndpointChecker, SystemEndpointChecker, build_endpoint_overview, is_valid_endpoint_url,
 };
 use crate::monitor::lifecycle::{
-    ProbeSshTransport, RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe, read_on_demand_ssh_snapshot,
-    stop_remote_probe, uninstall_remote_probe, update_remote_monitor_policy, verify_remote_probe,
+    ProbeSshTransport, RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe_with_progress,
+    read_on_demand_ssh_snapshot, stop_remote_probe, uninstall_remote_probe, update_remote_monitor_policy,
+    verify_remote_probe,
 };
 use crate::monitor::services::{
     build_readonly_service_inspect_script, fetch_readonly_service_logs, inspect_server_services,
@@ -66,6 +68,35 @@ pub(super) struct MonitorService {
     endpoint_checker: Mutex<Arc<dyn EndpointChecker>>,
 }
 
+fn default_bundled_probe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("probe")))
+        .unwrap_or_else(|| PathBuf::from("probe"))
+}
+
+fn format_monitor_steps_detail(steps: &[MonitorStepRecord], total_ms: u32, err: Option<&ProbeErrorInfo>) -> String {
+    let mut lines = Vec::with_capacity(steps.len() + 1);
+    for step in steps {
+        let mut line = format!("stage={} ok={} ms={}", step.step, step.ok, step.ms);
+        if let Some(code) = step.code {
+            line.push_str(&format!(" code={}", code.as_str()));
+        }
+        lines.push(line);
+    }
+    if let Some(info) = err {
+        let retryable = info.retryable.unwrap_or_else(|| info.code.is_retryable());
+        let stage = info.step.as_deref().unwrap_or("unknown");
+        lines.push(format!(
+            "result=failed stage={stage} code={} retryable={retryable} totalMs={total_ms}",
+            info.code.as_str()
+        ));
+    } else {
+        lines.push(format!("result=ok totalMs={total_ms}"));
+    }
+    lines.join("\n")
+}
+
 impl MonitorService {
     pub(super) fn new() -> Self {
         Self {
@@ -74,11 +105,17 @@ impl MonitorService {
             alert_revision: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             transport: Mutex::new(Arc::new(SystemSshTransport)),
-            source: Mutex::new(Arc::new(HttpReleaseArtifactSource::default())),
+            source: Mutex::new(Arc::new(LocalDirArtifactSource::new(default_bundled_probe_dir()))),
             pubkey: Mutex::new(TRUSTED_RELEASE_PUBKEY_B64.to_string()),
             target_version: Mutex::new(env!("CARGO_PKG_VERSION").to_string()),
             notifier: Mutex::new(Arc::new(NoopMonitorNotifier)),
             endpoint_checker: Mutex::new(Arc::new(SystemEndpointChecker)),
+        }
+    }
+
+    pub(super) fn set_bundled_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.source.lock() {
+            *guard = Arc::new(LocalDirArtifactSource::new(dir));
         }
     }
 
@@ -253,6 +290,10 @@ impl Backend {
 
     pub fn set_monitor_notifier(&self, notifier: Arc<dyn MonitorNotifier>) {
         self.monitor.set_notifier(notifier);
+    }
+
+    pub fn set_monitor_bundled_dir(&self, dir: PathBuf) {
+        self.monitor.set_bundled_dir(dir);
     }
 
     #[cfg(test)]
@@ -469,7 +510,9 @@ impl Backend {
                 .unwrap_or(PROBE_DEFAULT_BUDGET_MIB),
         );
 
-        let mut result = install_or_upgrade_probe(
+        let started = Instant::now();
+        let asset_id_for_progress = server.id.clone();
+        let mut result = install_or_upgrade_probe_with_progress(
             transport.as_ref(),
             &target,
             &cache,
@@ -479,7 +522,20 @@ impl Backend {
             retention,
             budget_mib,
             previous.as_ref(),
+            |stage, step_index, steps| {
+                let payload = MonitorProgressEvent {
+                    asset_id: asset_id_for_progress.clone(),
+                    stage: stage.to_string(),
+                    step_index,
+                    total_steps: 4,
+                    steps: steps.to_vec(),
+                };
+                self.emit("monitor://progress", &json!(payload));
+            },
         );
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let steps_ms = result.steps.iter().fold(0u32, |acc, s| acc.saturating_add(s.ms));
+        let total_ms = elapsed_ms.max(steps_ms);
 
         self.database()?.save_monitor_readback(&mut result.status)?;
         self.emit_monitor_changed(&result.status);
@@ -492,14 +548,29 @@ impl Backend {
             }
             _ => (ActivityMessageId::MonitorInstallFailed, false),
         };
-        self.activity(
+        let mut activity_params = params! {
+            "name" => server.name.clone(),
+            "version" => result.status.installed_version.clone().unwrap_or(target_version)
+        };
+        if let Some(err) = result.status.last_error.as_ref() {
+            let stage = err
+                .step
+                .clone()
+                .or_else(|| result.steps.iter().rev().find(|s| !s.ok).map(|s| s.step.clone()))
+                .unwrap_or_else(|| "unknown".into());
+            activity_params.insert("stage".into(), stage.into());
+            activity_params.insert("errorCode".into(), err.code.as_str().into());
+            let retryable = err.retryable.unwrap_or_else(|| err.code.is_retryable());
+            activity_params.insert("retryable".into(), if retryable { "true" } else { "false" }.into());
+        }
+        let detail = format_monitor_steps_detail(&result.steps, total_ms, result.status.last_error.as_ref());
+        self.activity_with_detail(
             ActivityKind::Monitor,
             msg_id,
             Some(&server.id),
-            params! {
-                "name" => server.name.clone(),
-                "version" => result.status.installed_version.clone().unwrap_or(target_version)
-            },
+            activity_params,
+            Some(total_ms),
+            Some(detail),
             ok,
         )?;
 
@@ -515,7 +586,11 @@ impl Backend {
             .get_server_monitor(&server.id)?
             .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
         let transport = self.monitor_transport()?;
+        let started = Instant::now();
         let mut result = verify_remote_probe(transport.as_ref(), &target, &current);
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let steps_ms = result.steps.iter().fold(0u32, |acc, s| acc.saturating_add(s.ms));
+        let total_ms = elapsed_ms.max(steps_ms);
 
         self.database()?.save_monitor_readback(&mut result.status)?;
         self.emit_monitor_changed(&result.status);
@@ -523,11 +598,23 @@ impl Backend {
             result.status.state,
             ProbeLifecycleState::Running | ProbeLifecycleState::Stopped | ProbeLifecycleState::Disabled
         );
-        self.activity(
+        let mut activity_params = params! {"name" => server.name.clone()};
+        if let Some(err) = result.status.last_error.as_ref() {
+            if let Some(stage) = &err.step {
+                activity_params.insert("stage".into(), stage.clone().into());
+            }
+            activity_params.insert("errorCode".into(), err.code.as_str().into());
+            let retryable = err.retryable.unwrap_or_else(|| err.code.is_retryable());
+            activity_params.insert("retryable".into(), if retryable { "true" } else { "false" }.into());
+        }
+        let detail = format_monitor_steps_detail(&result.steps, total_ms, result.status.last_error.as_ref());
+        self.activity_with_detail(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorVerified,
             Some(&server.id),
-            params! {"name" => server.name.clone()},
+            activity_params,
+            Some(total_ms),
+            Some(detail),
             ok,
         )?;
         Ok(result)
@@ -645,6 +732,7 @@ impl Backend {
         }
         let target = self.remote_target_for_server(&server)?;
         let transport = self.monitor_transport()?;
+        let started = Instant::now();
 
         match sync_remote_monitor_with_db_provider(
             transport.as_ref(),
@@ -674,7 +762,7 @@ impl Backend {
                 if background {
                     return Ok(result);
                 }
-                self.activity(
+                self.activity_with_detail(
                     ActivityKind::Monitor,
                     ActivityMessageId::MonitorSynced,
                     Some(&server.id),
@@ -682,11 +770,14 @@ impl Backend {
                         "name" => server.name.clone(),
                         "records" => result.records_applied.to_string(),
                     },
+                    Some(result.total_ms),
+                    None,
                     true,
                 )?;
                 Ok(result)
             }
             Err(code) => {
+                let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
                 let db = self.database()?;
                 if !self.monitor_active(epoch) {
                     return Err(AppError::ipc(IpcErrorId::ResetIncomplete));
@@ -695,8 +786,12 @@ impl Backend {
                 if code == ProbeErrorCode::ServerIdentityMismatch || failed.state == ProbeLifecycleState::Running {
                     failed.state = ProbeLifecycleState::Unverified;
                 }
+                let retryable = code.is_retryable();
                 failed.last_error = Some(ProbeErrorInfo {
                     code,
+                    step: Some("sync-monitor".into()),
+                    retryable: Some(retryable),
+                    duration_ms: Some(elapsed_ms),
                     detail: None,
                     at: crate::time::now_rfc3339(),
                     rolled_back: false,
@@ -706,20 +801,29 @@ impl Backend {
                 drop(db);
                 self.emit_monitor_changed(&failed);
                 if !background {
-                    self.activity(
+                    let detail = format!(
+                        "stage=sync-monitor ok=false code={} retryable={retryable} totalMs={elapsed_ms}",
+                        code.as_str()
+                    );
+                    self.activity_with_detail(
                         ActivityKind::Monitor,
                         ActivityMessageId::MonitorSynced,
                         Some(&server.id),
                         params! {
                             "name" => server.name.clone(),
                             "records" => "0".to_string(),
+                            "stage" => "sync-monitor".to_string(),
+                            "errorCode" => code.as_str().to_string(),
+                            "retryable" => if retryable { "true" } else { "false" }.to_string(),
                         },
+                        Some(elapsed_ms),
+                        Some(detail),
                         false,
                     )?;
                 }
                 Err(AppError::ipc_with(
                     IpcErrorId::MonitorFailed,
-                    params! {"code" => format!("{code:?}")},
+                    params! {"code" => code.as_str().to_string()},
                 ))
             }
         }

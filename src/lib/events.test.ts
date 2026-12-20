@@ -12,6 +12,7 @@ const fake = vi.hoisted(() => ({
   executors: vi.fn(),
   projects: vi.fn(),
   monitor: vi.fn(),
+  monitorProgress: vi.fn(),
   monitorAlert: vi.fn(),
   endpoints: vi.fn(),
   locateHealthEvent: vi.fn(),
@@ -57,7 +58,12 @@ vi.mock("@/stores/projects", () => ({
 }))
 vi.mock("@/stores/monitor", () => ({
   useMonitorStore: {
-    getState: () => ({ _onChanged: fake.monitor, _onAlerts: fake.monitorAlert, loadEndpoints: fake.endpoints }),
+    getState: () => ({
+      _onChanged: fake.monitor,
+      _onProgress: fake.monitorProgress,
+      _onAlerts: fake.monitorAlert,
+      loadEndpoints: fake.endpoints,
+    }),
   },
 }))
 vi.mock("@/stores/ui", () => ({
@@ -175,10 +181,19 @@ describe("后端事件订阅", () => {
     expect(fake.locateHealthEvent).toHaveBeenCalledExactlyOnceWith("ast_1", "ev_1", 1_766_124_000_000)
     expect(handlers.has("execution://changed")).toBe(false)
     expect(handlers.has("execution://focus")).toBe(false)
+    const progress = {
+      assetId: "ast_1",
+      stage: "transfer-binary",
+      stepIndex: 2,
+      totalSteps: 4,
+      steps: ["inspect-remote", "verify-artifact", "transfer-binary", "activate-service"],
+    }
+    handlers.get("monitor://progress")!({ payload: progress })
+    expect(fake.monitorProgress).toHaveBeenCalledExactlyOnceWith(progress)
     fake.endpoints.mockResolvedValue([])
     handlers.get("monitor://endpoint")!({ payload: { endpointId: "ep_1" } })
     expect(fake.endpoints).toHaveBeenCalledTimes(1)
-    expect(activeOffs).toHaveLength(23)
+    expect(activeOffs).toHaveLength(24)
     unsubscribe()
     for (const off of [...failedOffs, ...activeOffs])
       expect(off).toHaveBeenCalledTimes(1)

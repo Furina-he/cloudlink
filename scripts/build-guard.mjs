@@ -43,3 +43,34 @@ if (!meta || marker.files[name] !== hash(content)) await writeFile(destination, 
 marker.files[name] = hash(content)
 await writeFile(markerPath, `${JSON.stringify(marker, null, 2)}\n`)
 console.log(`Prepared ${name}`)
+
+// P16a: Ensure bundled probe resource entries exist for tauri-build.
+// Release builds set CLOUDLINK_REQUIRE_BUNDLED_PROBES=1 after downloading and verifying
+// signed dual-arch Linux probe artifacts; dev/CI cargo gates use empty placeholders that
+// fail cryptographic verification if accidentally invoked at runtime.
+const probeDir = join(tauri, "resources", "probe")
+const probeFiles = [
+  "cloudlink-probe-linux-x86_64",
+  "cloudlink-probe-linux-arm64",
+  "probe-manifest.json",
+  "probe-manifest.json.sig",
+]
+for (let path = probeDir; path !== dirname(path); path = dirname(path)) {
+  const dirMeta = await lstat(path).catch((error) => { if (error.code !== "ENOENT") throw error })
+  if (dirMeta?.isSymbolicLink()) throw new Error("Bundled probe directory has a linked ancestor")
+}
+const requireBundledProbes = process.env.CLOUDLINK_REQUIRE_BUNDLED_PROBES === "1"
+if (!requireBundledProbes) await mkdir(probeDir, { recursive: true })
+for (const file of probeFiles) {
+  const full = join(probeDir, file)
+  const fileMeta = await lstat(full).catch((error) => { if (error.code !== "ENOENT") throw error })
+  if (fileMeta?.isSymbolicLink()) throw new Error(`Bundled probe resource ${file} is a symlink`)
+  if (fileMeta && !fileMeta.isFile()) throw new Error(`Bundled probe resource ${file} is not a regular file`)
+  if (requireBundledProbes) {
+    if (!fileMeta || fileMeta.size === 0) {
+      throw new Error(`Missing or empty bundled probe resource required for release build: ${file}`)
+    }
+  } else if (!fileMeta) {
+    await writeFile(full, "")
+  }
+}
