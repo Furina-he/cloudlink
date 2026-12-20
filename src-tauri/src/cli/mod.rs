@@ -572,20 +572,25 @@ impl Service {
                         owner: owner_login.map(String::from),
                     },
                 );
-                let output = match run_res {
-                    Ok(out) => {
-                        if let Ok(mut cache) = self.cache.lock() {
-                            cache.binaries.insert(
-                                (CliProvider::Github, env.id.clone()),
-                                (path, version, crate::time::now_secs()),
-                            );
-                        }
-                        out
+                let parsed_first = match run_res {
+                    Ok(out) => json_output(&out),
+                    Err(err) => Err(err),
+                };
+                let binary_missing = matches!(
+                    &parsed_first,
+                    Ok(val) if val.get("reasonId").and_then(Value::as_str) == Some("cli-binary-missing")
+                ) || matches!(
+                    &parsed_first,
+                    Err(err) if err.is_ipc(IpcErrorId::CliCommandUnsupported)
+                );
+                if binary_missing {
+                    if let Ok(mut cache) = self.cache.lock() {
+                        cache.binaries.remove(&(CliProvider::Github, env.id.clone()));
                     }
-                    Err(err) if from_cache && err.is_ipc(IpcErrorId::CliCommandUnsupported) => {
-                        if let Ok(mut cache) = self.cache.lock() {
-                            cache.binaries.remove(&(CliProvider::Github, env.id.clone()));
-                        }
+                    state.installed = false;
+                    state.path = None;
+                    state.version = None;
+                    if from_cache {
                         let discovery = json_output(&self.runner.run(
                             env,
                             &Query::Discover {
@@ -593,9 +598,6 @@ impl Service {
                             },
                         )?)?;
                         if discovery["installed"] != true {
-                            state.installed = false;
-                            state.path = None;
-                            state.version = None;
                             return Err(AppError::ipc(IpcErrorId::CliCommandUnsupported));
                         }
                         let fresh_path = discovery["path"]
@@ -614,6 +616,7 @@ impl Service {
                             )
                             .ok()
                             .and_then(|o| parse_version(&o.stdout));
+                        state.installed = true;
                         state.path = Some(fresh_path.clone());
                         state.version = fresh_ver.clone();
                         let out = self.runner.run(
@@ -624,17 +627,33 @@ impl Service {
                                 owner: owner_login.map(String::from),
                             },
                         )?;
+                        let fresh_val = json_output(&out)?;
+                        if fresh_val.get("reasonId").and_then(Value::as_str) == Some("cli-binary-missing") {
+                            state.installed = false;
+                            state.path = None;
+                            state.version = None;
+                            return Err(AppError::ipc(IpcErrorId::CliCommandUnsupported));
+                        }
                         if let Ok(mut cache) = self.cache.lock() {
                             cache.binaries.insert(
                                 (CliProvider::Github, env.id.clone()),
                                 (fresh_path, fresh_ver, crate::time::now_secs()),
                             );
                         }
-                        out
+                        Ok(fresh_val)
+                    } else {
+                        Err(AppError::ipc(IpcErrorId::CliCommandUnsupported))
                     }
-                    Err(err) => return Err(err),
-                };
-                json_output(&output)
+                } else {
+                    let val = parsed_first?;
+                    if let Ok(mut cache) = self.cache.lock() {
+                        cache.binaries.insert(
+                            (CliProvider::Github, env.id.clone()),
+                            (path, version, crate::time::now_secs()),
+                        );
+                    }
+                    Ok(val)
+                }
             })();
             let (mut snapshot, owners) = match queried
                 .and_then(|value| parse_github_snapshot(&value, &host, &checked_at))
@@ -657,6 +676,7 @@ impl Service {
                             owner: None,
                             repos: Vec::new(),
                             checked_at,
+                            last_complete_at: None,
                             reason_id: Some(
                                 if timed_out {
                                     "scope-timeout"
@@ -941,6 +961,7 @@ fn parse_github_snapshot(
             owner: bound,
             repos,
             checked_at: checked_at.into(),
+            last_complete_at: (status == GithubSnapshotStatus::Complete).then(|| checked_at.into()),
             reason_id,
         },
         owners,

@@ -42,4 +42,30 @@ describe("许可和执行结果分开", () => {
     expect(operationRiskReason(operation({ decision: "denied", reasonId: "credential-read" }))).toBeNull()
     expect(operationRiskReason(operation({ decision: "allowed" }))).toBeNull()
   })
+
+  it("Review #04 & #05：Hook 请求确认单独呈现为已请求确认，执行失败仍保留独立 riskReasonId", () => {
+    const hookAsk = operation({
+      source: "hook",
+      checked: true,
+      decision: "asked",
+      reasonId: "credential-read",
+      riskReasonId: "credential-read",
+    })
+    expect(operationStatus(hookAsk)).toEqual({
+      text: copy.feed.asked,
+      tone: "warn",
+    })
+    expect(operationRiskReason(hookAsk)).toBe("credential-read")
+
+    const failedRisk = operation({
+      source: "runner",
+      checked: true,
+      decision: "allowed",
+      executionState: "failed",
+      reasonId: "execution-unavailable",
+      riskReasonId: "credential-read",
+    })
+    expect(operationStatus(failedRisk).text).toBe(copy.execution.startFailed)
+    expect(operationRiskReason(failedRisk)).toBe("credential-read")
+  })
 })

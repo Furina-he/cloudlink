@@ -410,15 +410,6 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
                   )}
                   {m.actions.verify}
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!verified || isBusy}
-                  onClick={() => openInstall("system-preferred")}
-                  data-testid="monitor-retry-btn"
-                >
-                  {m.actions.retry}
-                </Button>
                 {monitor.installedVersion && (
                   <Button
                     variant="ghost"

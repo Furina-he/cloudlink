@@ -36,7 +36,7 @@ export function ResourceKnowledgeMemoryGroup({
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const entries = useMemoryStore((s) => s.entries)
-  const graph = useMemoryStore((s) => s.graph)
+  const links = useMemoryStore((s) => s.links)
   const initialRestore = useUIStore.getState().assetRestorePending
   const matchesRestore = initialRestore?.assetId === asset.id ? initialRestore : null
 
@@ -67,12 +67,14 @@ export function ResourceKnowledgeMemoryGroup({
         collected.set(entry.id, entry)
       }
     }
-    const assetKey = `asset:${asset.id}`
-    for (const edge of graph?.edges ?? []) {
-      const peerKey =
-        edge.fromKey === assetKey ? edge.toKey : edge.toKey === assetKey ? edge.fromKey : null
-      if (!peerKey || !peerKey.startsWith("memory:")) continue
-      const memId = peerKey.slice("memory:".length)
+    for (const link of links) {
+      const memId =
+        link.fromKind === "asset" && link.fromId === asset.id && link.toKind === "memory"
+          ? link.toId
+          : link.toKind === "asset" && link.toId === asset.id && link.fromKind === "memory"
+            ? link.fromId
+            : null
+      if (!memId) continue
       const visible = visibleById.get(memId)
       if (visible) collected.set(visible.id, visible)
     }
@@ -81,7 +83,7 @@ export function ResourceKnowledgeMemoryGroup({
       if (pDiff !== 0) return pDiff
       return (b.writtenDate || b.updatedAt).localeCompare(a.writtenDate || a.updatedAt) || a.id.localeCompare(b.id)
     })
-  }, [entries, graph, asset.id])
+  }, [entries, links, asset.id])
 
   const pendingCount = useMemo(() => items.filter(isPendingMemory).length, [items])
 

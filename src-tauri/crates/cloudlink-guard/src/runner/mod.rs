@@ -233,6 +233,51 @@ fn ready(root: &Path) -> Result<Value> {
         }
     }
 }
+fn map_guard_reason(reason: &str) -> &'static str {
+    match reason {
+        "execution-entry-mismatch" => "execution-entry-mismatch",
+        "execution-consent-unverified" => "execution-consent-unverified",
+        "execution-rejected" => "execution-rejected",
+        "execution-cancelled" => "execution-cancelled",
+        "execution-channel" => "execution-channel",
+        "runtime-protected" => "runtime-protected",
+        "cli-account" => "cli-account",
+        "cli-scope" => "cli-scope",
+        "cli-identity" => "cli-identity",
+        "credential-read" => "credential-read",
+        "cli-env-export" => "cli-env-export",
+        "github-repo-delete" => "github-repo-delete",
+        "github-default-force" => "github-default-force",
+        "github-delete" => "github-delete",
+        "github-dangerous" => "github-dangerous",
+        "volume-delete" => "volume-delete",
+        "data-delete" => "data-delete",
+        "cli-destroy" => "cli-destroy",
+        "host-reboot" => "host-reboot",
+        "firewall" => "firewall",
+        "ssh-config" => "ssh-config",
+        "critical-service" => "critical-service",
+        "opaque-script" => "opaque-script",
+        "file-transfer" => "file-transfer",
+        "read-only" => "read-only",
+        "cli-write" => "cli-write",
+        "unparsed" => "unparsed",
+        _ => "execution-unavailable",
+    }
+}
+
+fn is_policy_denial_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cli-account"
+            | "cli-scope"
+            | "cli-identity"
+            | "github-default-force"
+            | "github-repo-delete"
+            | "runtime-protected"
+    )
+}
+
 fn audit(
     root: &Path,
     input: &Value,
@@ -241,6 +286,7 @@ fn audit(
     output: &process::Finished,
     decision: &str,
     detail: Option<&str>,
+    risk_reason: Option<&str>,
 ) {
     let at = cloudlink_core::time::now_rfc3339();
     let args = input["args"]
@@ -264,37 +310,10 @@ fn audit(
         value["exitCode"] = json!(code);
     }
     if let Some(reason) = detail {
-        value["reasonId"] = match reason {
-            "execution-entry-mismatch"
-            | "execution-consent-unverified"
-            | "execution-rejected"
-            | "execution-cancelled"
-            | "execution-channel"
-            | "runtime-protected"
-            | "cli-account"
-            | "cli-scope"
-            | "cli-identity"
-            | "credential-read"
-            | "cli-env-export"
-            | "github-repo-delete"
-            | "github-default-force"
-            | "github-delete"
-            | "github-dangerous"
-            | "volume-delete"
-            | "data-delete"
-            | "cli-destroy"
-            | "host-reboot"
-            | "firewall"
-            | "ssh-config"
-            | "critical-service"
-            | "opaque-script"
-            | "file-transfer"
-            | "read-only"
-            | "cli-write"
-            | "unparsed" => reason,
-            _ => "execution-unavailable",
-        }
-        .into();
+        value["reasonId"] = map_guard_reason(reason).into();
+    }
+    if let Some(risk) = risk_reason.filter(|r| guard_rules::is_risk_reason(Some(*r))) {
+        value["riskReasonId"] = map_guard_reason(risk).into();
     }
     if let Ok(mut bytes) = serde_json::to_vec(&value) {
         bytes.push(b'\n');
@@ -363,7 +382,16 @@ impl Request<'_> {
                     state: "unknown",
                     ..Default::default()
                 };
-                audit(root, input, id, epoch(session), &unknown, "allowed", risk_reason);
+                audit(
+                    root,
+                    input,
+                    id,
+                    epoch(session),
+                    &unknown,
+                    "allowed",
+                    risk_reason,
+                    risk_reason,
+                );
                 Ok(())
             };
             let timeout = Duration::from_secs(input["timeoutSec"].as_u64().unwrap_or(90));
@@ -553,60 +581,81 @@ fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) ->
     if host.is_some() && verdict.decision == Decision::Allow {
         return Err(Error::new("execution-entry-mismatch"));
     }
-    if matches!(verdict.decision, Decision::Allow | Decision::Confirm) {
-        prepare(&manifest, &route, &mut parsed, local_cli)?;
-    }
+    let prepare_err = if matches!(verdict.decision, Decision::Allow | Decision::Confirm) {
+        prepare(&manifest, &route, &mut parsed, local_cli).err()
+    } else {
+        None
+    };
     let input = &parsed.input;
-    let verified = Launch::authorize_for(channel, &id, &session, &manifest, input, |id, route, input| {
-        host.map_or(Consent::Unverified, |host| host.confirm(id, route, input))
-    });
-    let (decision, output) = match verified {
-        Ok(launch) => {
-            let request = Request {
-                root,
-                session: &session,
-                manifest: &manifest,
-                route: &route,
-                input,
-                id: &id,
-                local_cli,
-            };
-            ("allowed", request.perform(launch, host, verdict.risk_reason.as_deref()))
+    let (decision, output) = if let Some(err) = prepare_err {
+        let policy_deny = is_policy_denial_reason(err.reason);
+        if policy_deny {
+            reason = Some(err.reason.to_string());
         }
-        Err(block) => {
-            let mut state = "denied";
-            let code = match block {
-                Decision::WrongEntry(correct) => {
-                    suggested = Some(correct);
-                    "execution-entry-mismatch"
-                }
-                Decision::Confirm => {
-                    state = "paused";
-                    "execution-consent-unverified"
-                }
-                Decision::Deny(detail) => {
-                    reason = Some(detail);
-                    "execution-unavailable"
-                }
-                Decision::Allow => unreachable!(),
-            };
-            (
-                "denied",
-                process::Finished {
-                    state,
-                    reason: Some(code),
-                    ..Default::default()
-                },
-            )
+        (
+            if policy_deny { "denied" } else { "allowed" },
+            process::Finished {
+                state: if policy_deny { "denied" } else { "failed" },
+                reason: Some(err.reason),
+                ..Default::default()
+            },
+        )
+    } else {
+        let verified = Launch::authorize_for(channel, &id, &session, &manifest, input, |id, route, input| {
+            host.map_or(Consent::Unverified, |host| host.confirm(id, route, input))
+        });
+        match verified {
+            Ok(launch) => {
+                let request = Request {
+                    root,
+                    session: &session,
+                    manifest: &manifest,
+                    route: &route,
+                    input,
+                    id: &id,
+                    local_cli,
+                };
+                ("allowed", request.perform(launch, host, verdict.risk_reason.as_deref()))
+            }
+            Err(block) => {
+                let mut state = "denied";
+                let code = match block {
+                    Decision::WrongEntry(correct) => {
+                        suggested = Some(correct);
+                        "execution-entry-mismatch"
+                    }
+                    Decision::Confirm => {
+                        state = "paused";
+                        "execution-consent-unverified"
+                    }
+                    Decision::Deny(detail) => {
+                        reason = Some(detail);
+                        "execution-unavailable"
+                    }
+                    Decision::Allow => unreachable!(),
+                };
+                (
+                    "denied",
+                    process::Finished {
+                        state,
+                        reason: Some(code),
+                        ..Default::default()
+                    },
+                )
+            }
         }
     };
-    let detail = reason.as_deref().or(output.reason).or(if decision == "allowed" {
+    let risk = if decision == "allowed" {
         verdict.risk_reason.as_deref()
     } else {
         None
-    });
-    audit(root, input, &id, epoch(&session), &output, decision, detail);
+    };
+    let detail = reason.as_deref().or(output.reason).or(risk);
+    audit(root, input, &id, epoch(&session), &output, decision, detail, risk);
     let mut report = json!({"source":"cloudlink","checked":true,"requestId":id,"operationId":format!("exec_{id}"),"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":detail});
+    if let Some(risk_id) = risk {
+        report["riskReasonId"] = risk_id.into();
+    }
     if host.is_some() {
         report["stdout"] = String::from_utf8_lossy(&output.stdout).as_ref().into();
         report["stderr"] = String::from_utf8_lossy(&output.stderr).as_ref().into();

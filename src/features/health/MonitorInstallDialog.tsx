@@ -25,7 +25,7 @@ import { useMonitorStore } from "@/stores/monitor"
 import { useUIStore } from "@/stores/ui"
 import { rangeWindowMs } from "./formatters"
 
-const DIALOG_RETENTION_DAYS = [7, 30, 90] as const
+const FALLBACK_RETENTION_DAYS = 30
 
 export function MonitorInstallDialog() {
   const dialog = useMonitorStore((s) => s.dialog)
@@ -36,10 +36,13 @@ export function MonitorInstallDialog() {
   const progress = useMonitorStore((s) => (dialog ? s.progressByAssetId[dialog.assetId] : undefined))
 
   const dialogKey = dialog ? `${dialog.assetId}:${dialog.mode}:${dialog.servicePreference ?? ""}` : ""
-  const defaultDays =
-    monitor?.retentionDays && (DIALOG_RETENTION_DAYS as readonly number[]).includes(monitor.retentionDays)
+  const currentRetentionDays =
+    typeof monitor?.retentionDays === "number" && Number.isFinite(monitor.retentionDays) && monitor.retentionDays > 0
       ? monitor.retentionDays
-      : 30
+      : FALLBACK_RETENTION_DAYS
+  const retentionChoices = (copy.monitor.retentionOptions as readonly number[]).includes(currentRetentionDays)
+    ? [...copy.monitor.retentionOptions]
+    : [...copy.monitor.retentionOptions, currentRetentionDays].sort((a, b) => a - b)
   const defaultPref: ProbeServicePreference =
     dialog?.servicePreference ?? (monitor?.serviceScope === "user" ? "user-only" : "system-preferred")
 
@@ -49,7 +52,7 @@ export function MonitorInstallDialog() {
     servicePreference: ProbeServicePreference
   } | null>(null)
 
-  const retentionDays = draft?.key === dialogKey ? draft.retentionDays : defaultDays
+  const retentionDays = draft?.key === dialogKey ? draft.retentionDays : currentRetentionDays
   const servicePreference = draft?.key === dialogKey ? draft.servicePreference : defaultPref
 
   const setRetentionDays = (nextDays: number) =>
@@ -60,7 +63,10 @@ export function MonitorInstallDialog() {
   const open = Boolean(dialog && server)
   const installing = busy === "install" || monitor?.state === "installing"
   const savingPolicy = busy === "policy"
-  const isSettings = dialog?.mode === "settings" && monitor?.state === "running"
+  const verifying = busy === "verify" || busy === "sync"
+  // P16b: 固定打开弹窗时的操作意图，避免后台刷新把状态变为 unverified 后把「保存设置」悄悄变成「重新安装」
+  const isSettings = dialog?.mode === "settings"
+  const settingsBlocked = isSettings && monitor?.state !== "running"
   const isRetry = !isSettings && monitor?.state === "failed"
   const d = copy.monitor.dialog
   const m = copy.monitor
@@ -91,11 +97,40 @@ export function MonitorInstallDialog() {
       .catch(() => undefined)
   }
 
+  const handleVerifyFromSettings = async () => {
+    if (!server) return
+    const assetId = server.id
+    const serverName = server.name
+    try {
+      const { verified: vRes, synced } = await useMonitorStore.getState().verifyAndRecover(assetId)
+      if (vRes.status.state === "running") {
+        void refreshHistoryFor(assetId)
+        toast.add({
+          title: m.toast.verifiedRecovered(serverName, synced?.recordsApplied ?? 0),
+          type: "success",
+        })
+      } else if (vRes.status.lastError) {
+        toast.add({ title: m.error[vRes.status.lastError.code], type: "warning" })
+      }
+    } catch (e) {
+      toastError(e)
+    }
+  }
+
   const handleConfirm = async () => {
     if (!dialog || !server) return
     const assetId = server.id
     const serverName = server.name
     if (isSettings) {
+      if (settingsBlocked) {
+        await handleVerifyFromSettings()
+        return
+      }
+      // 配置未发生变化时跳过写入，避免无意义的 SetPolicy 和探针清理任务
+      if (monitor?.retentionDays === retentionDays) {
+        close()
+        return
+      }
       try {
         const res = await useMonitorStore.getState().updatePolicy({
           assetId,
@@ -149,14 +184,15 @@ export function MonitorInstallDialog() {
   return (
     <Dialog open={open} onOpenChange={(next) => !next && close()}>
       <DialogContent
-        className="w-[min(540px,calc(100vw-2rem))] max-w-none gap-0 overflow-hidden rounded-dialog bg-card p-0"
+        variant="editor"
+        className="w-[min(540px,calc(100vw-2rem))] sm:max-w-[540px]"
         data-testid="monitor-install-dialog"
       >
-        <DialogHeader className="border-b border-line-2 px-5 py-3.5">
-          <DialogTitle className="text-[14px] font-semibold">{title}</DialogTitle>
+        <DialogHeader className="shrink-0 border-b border-line-2 px-5 py-3.5 pr-11">
+          <DialogTitle variant="editor">{title}</DialogTitle>
         </DialogHeader>
 
-        <div className="p-4">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4" data-testid="monitor-dialog-body">
           {installing ? (
             <div
               className="divide-y divide-line-2 rounded-list border border-line bg-card"
@@ -207,6 +243,51 @@ export function MonitorInstallDialog() {
                     : d.installDescription
                 }
               />
+              {settingsBlocked && (
+                <PrefRow
+                  warn
+                  label={
+                    <span className="inline-flex items-center gap-1.5" data-testid="monitor-dialog-state-changed">
+                      <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
+                      <span>{d.settingsStateChangedTitle(m.stateLabel[monitor?.state ?? "unverified"])}</span>
+                    </span>
+                  }
+                  hint={d.settingsStateChangedHint}
+                />
+              )}
+              {lastErr && (
+                <PrefRow
+                  warn
+                  label={
+                    <span className="inline-flex items-center gap-1.5" data-testid="monitor-dialog-error">
+                      <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
+                      <span>{failedStageText ? d.lastAttemptLabel(failedStageText) : m.stateLabel[monitor?.state ?? "failed"]}</span>
+                    </span>
+                  }
+                  hint={
+                    <span className="flex flex-col gap-1">
+                      <span>{m.error[lastErr.code]}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {[lastErr.code, lastErr.durationMs != null && formatDuration(lastErr.durationMs)]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </span>
+                  }
+                >
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      close()
+                      useUIStore.getState().setActivityLogOpen(true)
+                    }}
+                    data-testid="monitor-dialog-open-log"
+                  >
+                    {d.viewActivityLog}
+                  </Button>
+                </PrefRow>
+              )}
               <PrefRow label={d.samplingTitle} hint={d.samplingDesc} />
               <PrefRow label={d.retentionTitle} hint={d.retentionDesc}>
                 <ToggleGroup
@@ -220,7 +301,7 @@ export function MonitorInstallDialog() {
                   }}
                   data-testid="monitor-dialog-retention"
                 >
-                  {DIALOG_RETENTION_DAYS.map((days) => (
+                  {retentionChoices.map((days) => (
                     <ToggleGroupItem
                       key={days}
                       value={String(days)}
@@ -262,60 +343,35 @@ export function MonitorInstallDialog() {
                   </ToggleGroup>
                 </PrefRow>
               )}
-              {lastErr && (
-                <PrefRow
-                  warn
-                  label={
-                    <span className="inline-flex items-center gap-1.5" data-testid="monitor-dialog-error">
-                      <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
-                      <span>{failedStageText ? d.lastAttemptLabel(failedStageText) : m.stateLabel[monitor?.state ?? "failed"]}</span>
-                    </span>
-                  }
-                  hint={
-                    <span className="flex flex-col gap-1">
-                      <span>{m.error[lastErr.code]}</span>
-                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {[lastErr.code, lastErr.durationMs != null && formatDuration(lastErr.durationMs)]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </span>
-                  }
-                >
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      close()
-                      useUIStore.getState().setActivityLogOpen(true)
-                    }}
-                    data-testid="monitor-dialog-open-log"
-                  >
-                    {d.viewActivityLog}
-                  </Button>
-                </PrefRow>
-              )}
             </div>
           ) : null}
         </div>
 
-        <DialogFooter className="border-t border-line-2 px-5 py-3">
+        <DialogFooter className="mx-0 mb-0 shrink-0 rounded-none border-t border-line-2 bg-card px-5 py-3">
           {installing ? (
             <Button onClick={close} data-testid="monitor-dialog-background-btn">
               {d.backgroundBtn}
             </Button>
           ) : (
             <>
-              <Button variant="ghost" onClick={close} disabled={savingPolicy} data-testid="monitor-dialog-cancel-btn">
+              <Button variant="ghost" onClick={close} disabled={savingPolicy || verifying} data-testid="monitor-dialog-cancel-btn">
                 {d.cancel}
               </Button>
               <Button
                 onClick={() => void handleConfirm()}
-                disabled={savingPolicy || !server?.connection.verified?.ok}
+                disabled={savingPolicy || verifying || !server?.connection.verified?.ok}
                 data-testid="monitor-dialog-confirm-btn"
               >
-                {savingPolicy && <Spinner data-icon="inline-start" aria-hidden />}
-                {isSettings ? d.confirmSettings : isRetry ? d.confirmRetry : d.confirmInstall}
+                {(savingPolicy || verifying) && <Spinner data-icon="inline-start" aria-hidden />}
+                {settingsBlocked
+                  ? verifying
+                    ? d.verifyingText
+                    : m.actions.verify
+                  : isSettings
+                    ? d.confirmSettings
+                    : isRetry
+                      ? d.confirmRetry
+                      : d.confirmInstall}
               </Button>
             </>
           )}

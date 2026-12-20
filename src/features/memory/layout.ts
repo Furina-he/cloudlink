@@ -230,10 +230,11 @@ export function layoutGraph(
     }
   }
 
-  // 2. 项目中心位
+  // 2. 项目中心位（初始锚点随连线长度缩放，确保聚合态与大规模图调参均有直观反馈）
+  const lenScale = Math.max(0.65, Math.min(1.6, options.length))
   const prjCols = Math.max(1, Math.min(3, Math.ceil(Math.sqrt(projects.length))))
-  const prjSpanX = projects.length >= 3 ? 310 : 320
-  const prjSpanY = 265
+  const prjSpanX = Math.round((projects.length >= 3 ? 310 : 320) * lenScale)
+  const prjSpanY = Math.round(265 * lenScale)
   projects.forEach((p, idx) => {
     if (pos.has(p.key)) return
     const col = idx % prjCols
@@ -264,7 +265,7 @@ export function layoutGraph(
     list.forEach((a, idx) => {
       const spread = Math.min(Math.PI * 1.1, Math.max(0.68, (count - 1) * 0.62))
       const angle = count === 1 ? Math.PI * 0.52 : Math.PI * 0.5 - spread / 2 + (idx / (count - 1)) * spread
-      const r = count > 4 ? 155 : 132
+      const r = (count > 4 ? 155 : 132) * lenScale
       pos.set(a.key, {
         x: center.x + Math.cos(angle) * r,
         y: center.y + Math.sin(angle) * r * 0.84,
@@ -275,8 +276,8 @@ export function layoutGraph(
   const looseY = projects.length > 0 ? 142 : 0
   if (hasOnlyAssets && looseAssets.length >= 3) {
     // 无项目时按均衡环形分布资源中心，给各资源的记忆簇留足呼吸空间
-    const rx = Math.max(230, 175 + looseAssets.length * 22)
-    const ry = Math.max(165, 130 + looseAssets.length * 14)
+    const rx = Math.round(Math.max(230, 175 + looseAssets.length * 22) * lenScale)
+    const ry = Math.round(Math.max(165, 130 + looseAssets.length * 14) * lenScale)
     looseAssets.forEach((a, idx) => {
       const angle = (idx / looseAssets.length) * Math.PI * 2 - Math.PI * 0.65
       pos.set(a.key, {
@@ -291,8 +292,8 @@ export function layoutGraph(
       const row = Math.floor(idx / cols)
       const rowCount = Math.min(cols, looseAssets.length - row * cols)
       pos.set(a.key, {
-        x: (col - (rowCount - 1) / 2) * 185,
-        y: looseY + row * 120,
+        x: (col - (rowCount - 1) / 2) * Math.round(185 * lenScale),
+        y: looseY + row * Math.round(120 * lenScale),
       })
     })
   }
@@ -324,7 +325,7 @@ export function layoutGraph(
     const seq = placedPerAnchor.get(groupKey) ?? 0
     placedPerAnchor.set(groupKey, seq + 1)
     const angle = seq * 2.399963 + hashSeed(m.key) * 0.8 - Math.PI * 0.6
-    const ring = (hasOnlyAssets ? 94 : 118) + Math.sqrt(seq) * (hasOnlyAssets ? 22 : 28)
+    const ring = ((hasOnlyAssets ? 94 : 118) + Math.sqrt(seq) * (hasOnlyAssets ? 22 : 28)) * lenScale
     pos.set(m.key, {
       x: cx + Math.cos(angle) * ring,
       y: cy + Math.sin(angle) * ring * 0.84,
@@ -351,55 +352,89 @@ export function layoutGraph(
   if (fixedKeys.size === 0) {
     const initial = finalizeLayout(nodes, pos)
     const sim = buildSimNodes(initial.nodes, edges)
-    runForceSettle(sim, edges, options, 150)
+    const n = sim.length
+    const maxIter = n <= 80 ? 150 : n <= 200 ? 60 : n <= 500 ? 30 : 16
+    const budgetMs = n > 120 ? 45 : undefined
+    runForceSettle(sim, edges, options, maxIter, localCenterKey, budgetMs)
     const settled = new Map<string, Point>(sim.map((s) => [s.key, { x: s.x, y: s.y }]))
     return finalizeLayout(nodes, settled)
   }
 
   const mutableKeys = nodes.map((n) => n.key).filter((k) => !fixedKeys.has(k))
   const allKeys = nodes.map((n) => n.key)
-  const iterations = 28
+  const iterations = allKeys.length > 250 ? 10 : 28
   const minSepX = 128
   const minSepY = 82
+  const useGrid = allKeys.length > 64
+  const cellSize = Math.max(minSepX, minSepY)
 
   for (let step = 0; step < iterations; step++) {
     const cool = 1 - step / (iterations + 4)
     const disp = new Map<string, Point>()
     for (const k of mutableKeys) disp.set(k, { x: 0, y: 0 })
 
-    for (let i = 0; i < allKeys.length; i++) {
-      for (let j = i + 1; j < allKeys.length; j++) {
-        const ka = allKeys[i]
-        const kb = allKeys[j]
-        const aFixed = fixedKeys.has(ka)
-        const bFixed = fixedKeys.has(kb)
-        if (aFixed && bFixed) continue
-        const pa = pos.get(ka)!
-        const pb = pos.get(kb)!
-        let dx = pb.x - pa.x
-        let dy = pb.y - pa.y
-        if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
-          const jitter = (hashSeed(`${ka}:${kb}`) - 0.5) * 8
-          dx = jitter || 4
-          dy = 4
+    const pushPair = (ka: string, kb: string) => {
+      const aFixed = fixedKeys.has(ka)
+      const bFixed = fixedKeys.has(kb)
+      if (aFixed && bFixed) return
+      const pa = pos.get(ka)!
+      const pb = pos.get(kb)!
+      let dx = pb.x - pa.x
+      let dy = pb.y - pa.y
+      if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+        const jitter = (hashSeed(`${ka}:${kb}`) - 0.5) * 8
+        dx = jitter || 4
+        dy = 4
+      }
+      const nx = dx / minSepX
+      const ny = dy / minSepY
+      const nd = Math.hypot(nx, ny)
+      if (nd < 1.0) {
+        const push = (1.0 - nd) * 26 * cool
+        const ux = (nx / Math.max(0.05, nd)) * minSepX * 0.015 * push
+        const uy = (ny / Math.max(0.05, nd)) * minSepY * 0.015 * push
+        if (!aFixed) {
+          const da = disp.get(ka)!
+          da.x -= ux
+          da.y -= uy
         }
-        const nx = dx / minSepX
-        const ny = dy / minSepY
-        const nd = Math.hypot(nx, ny)
-        if (nd < 1.0) {
-          const push = (1.0 - nd) * 26 * cool
-          const ux = (nx / Math.max(0.05, nd)) * minSepX * 0.015 * push
-          const uy = (ny / Math.max(0.05, nd)) * minSepY * 0.015 * push
-          if (!aFixed) {
-            const da = disp.get(ka)!
-            da.x -= ux
-            da.y -= uy
+        if (!bFixed) {
+          const db = disp.get(kb)!
+          db.x += ux
+          db.y += uy
+        }
+      }
+    }
+
+    if (useGrid) {
+      const buckets = new Map<number, number[]>()
+      for (let i = 0; i < allKeys.length; i++) {
+        const p = pos.get(allKeys[i])!
+        const cx = Math.floor(p.x / cellSize)
+        const cy = Math.floor(p.y / cellSize)
+        const bk = (cx + 50000) * 100001 + (cy + 50000)
+        const list = buckets.get(bk)
+        if (list) list.push(i)
+        else buckets.set(bk, [i])
+      }
+      for (let i = 0; i < allKeys.length; i++) {
+        const p = pos.get(allKeys[i])!
+        const cx = Math.floor(p.x / cellSize)
+        const cy = Math.floor(p.y / cellSize)
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const list = buckets.get((cx + ox + 50000) * 100001 + (cy + oy + 50000))
+            if (!list) continue
+            for (const j of list) {
+              if (j > i) pushPair(allKeys[i], allKeys[j])
+            }
           }
-          if (!bFixed) {
-            const db = disp.get(kb)!
-            db.x += ux
-            db.y += uy
-          }
+        }
+      }
+    } else {
+      for (let i = 0; i < allKeys.length; i++) {
+        for (let j = i + 1; j < allKeys.length; j++) {
+          pushPair(allKeys[i], allKeys[j])
         }
       }
     }
@@ -470,24 +505,18 @@ export function buildSimNodes(
   })
 }
 
-/**
- * 执行单步力导向迭代（参考 Obsidian 弹簧 + 排斥 + 弱锚点约束 + 质量阻尼）。
- * 返回本步最大节点速度，供动画帧判断收敛停止。
- */
-export function stepForceLayout(
+function stepForceWithEdges(
   nodes: SimNode[],
-  edges: ReadonlyArray<{ fromKey: string; toKey: string }>,
+  edgePairs: ReadonlyArray<[number, number]>,
   options: Pick<MemoryLayoutOptions, "length" | "repel">,
   fixedKey?: string | null
 ): number {
-  const byKey = new Map(nodes.map((n) => [n.key, n]))
   const lenScale = Math.max(0.4, Math.min(2.2, options.length))
   const repelScale = Math.max(0.2, Math.min(3, options.repel))
 
-  for (const edge of edges) {
-    const a = byKey.get(edge.fromKey)
-    const b = byKey.get(edge.toKey)
-    if (!a || !b) continue
+  for (let e = 0; e < edgePairs.length; e++) {
+    const a = nodes[edgePairs[e][0]]
+    const b = nodes[edgePairs[e][1]]
     const dx = b.x - a.x
     const dy = b.y - a.y
     const dist = Math.max(1, Math.hypot(dx, dy))
@@ -499,32 +528,69 @@ export function stepForceLayout(
     b.vy -= dy * force
   }
 
-  for (let i = 0; i < nodes.length; i++) {
-    const a = nodes[i]
-    for (let j = i + 1; j < nodes.length; j++) {
-      const b = nodes[j]
-      let dx = a.x - b.x
-      let dy = a.y - b.y
-      if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
-        dx = 0.01
-        dy = 0.01
+  const repelPair = (a: SimNode, b: SimNode, cutoffSq: number) => {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+      dx = 0.01
+      dy = 0.01
+    }
+    const distSq = dx * dx + dy * dy
+    if (cutoffSq > 0 && distSq > cutoffSq) return
+    const dist = Math.max(1, Math.sqrt(distSq))
+    const minGap = (a.kind === "memory" ? 26 : 52) + (b.kind === "memory" ? 26 : 52)
+    const push =
+      Math.min(12, (6400 * repelScale) / (dist * dist)) +
+      0.15 * Math.max(0, minGap - dist)
+    const fx = (dx / dist) * push
+    const fy = (dy / dist) * push
+    a.vx += fx
+    a.vy += fy
+    b.vx -= fx
+    b.vy -= fy
+  }
+
+  if (nodes.length > 64) {
+    // 空间网格近邻排斥：避免大规模记忆图谱 O(n^2) 阻塞主线程
+    const cutoff = Math.max(260, 280 * Math.sqrt(repelScale))
+    const cutoffSq = cutoff * cutoff
+    const buckets = new Map<number, number[]>()
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i]
+      const cx = Math.floor(n.x / cutoff)
+      const cy = Math.floor(n.y / cutoff)
+      const bk = (cx + 50000) * 100001 + (cy + 50000)
+      const list = buckets.get(bk)
+      if (list) list.push(i)
+      else buckets.set(bk, [i])
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i]
+      const cx = Math.floor(a.x / cutoff)
+      const cy = Math.floor(a.y / cutoff)
+      for (let ox = -1; ox <= 1; ox++) {
+        for (let oy = -1; oy <= 1; oy++) {
+          const list = buckets.get((cx + ox + 50000) * 100001 + (cy + oy + 50000))
+          if (!list) continue
+          for (let k = 0; k < list.length; k++) {
+            const j = list[k]
+            if (j > i) repelPair(a, nodes[j], cutoffSq)
+          }
+        }
       }
-      const dist = Math.max(1, Math.hypot(dx, dy))
-      const minGap = (a.kind === "memory" ? 26 : 52) + (b.kind === "memory" ? 26 : 52)
-      const push =
-        Math.min(12, (6400 * repelScale) / (dist * dist)) +
-        0.15 * Math.max(0, minGap - dist)
-      const fx = (dx / dist) * push
-      const fy = (dy / dist) * push
-      a.vx += fx
-      a.vy += fy
-      b.vx -= fx
-      b.vy -= fy
+    }
+  } else {
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i]
+      for (let j = i + 1; j < nodes.length; j++) {
+        repelPair(a, nodes[j], 0)
+      }
     }
   }
 
   let speed = 0
-  for (const n of nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]
     if (n.key === fixedKey) {
       n.vx = 0
       n.vy = 0
@@ -541,20 +607,52 @@ export function stepForceLayout(
   return speed
 }
 
+function indexEdges(
+  nodes: ReadonlyArray<SimNode>,
+  edges: ReadonlyArray<{ fromKey: string; toKey: string }>
+): [number, number][] {
+  const indexByKey = new Map<string, number>()
+  for (let i = 0; i < nodes.length; i++) indexByKey.set(nodes[i].key, i)
+  const pairs: [number, number][] = []
+  for (const edge of edges) {
+    const a = indexByKey.get(edge.fromKey)
+    const b = indexByKey.get(edge.toKey)
+    if (a !== undefined && b !== undefined) pairs.push([a, b])
+  }
+  return pairs
+}
+
+/**
+ * 执行单步力导向迭代（参考 Obsidian 弹簧 + 排斥 + 弱锚点约束 + 质量阻尼）。
+ * 返回本步最大节点速度，供动画帧判断收敛停止。
+ */
+export function stepForceLayout(
+  nodes: SimNode[],
+  edges: ReadonlyArray<{ fromKey: string; toKey: string }>,
+  options: Pick<MemoryLayoutOptions, "length" | "repel">,
+  fixedKey?: string | null
+): number {
+  return stepForceWithEdges(nodes, indexEdges(nodes, edges), options, fixedKey)
+}
+
 /** 同步迭代直至收敛或达到上限（用于初始稳定布局与减少动态效果下的即时重排） */
 export function runForceSettle(
   nodes: SimNode[],
   edges: ReadonlyArray<{ fromKey: string; toKey: string }>,
   options: Pick<MemoryLayoutOptions, "length" | "repel">,
   maxIterations = 150,
-  fixedKey?: string | null
+  fixedKey?: string | null,
+  timeBudgetMs?: number
 ): number {
+  const edgePairs = indexEdges(nodes, edges)
+  const startMs = timeBudgetMs != null && typeof performance !== "undefined" ? performance.now() : 0
   let still = 0
   let lastSpeed = 0
   for (let i = 0; i < maxIterations; i++) {
-    lastSpeed = stepForceLayout(nodes, edges, options, fixedKey)
+    lastSpeed = stepForceWithEdges(nodes, edgePairs, options, fixedKey)
     still = lastSpeed < 0.045 ? still + 1 : 0
     if (still >= 5) break
+    if (timeBudgetMs != null && i >= 6 && performance.now() - startMs >= timeBudgetMs) break
   }
   for (const n of nodes) {
     n.vx = 0

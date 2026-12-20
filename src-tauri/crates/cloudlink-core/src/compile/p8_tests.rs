@@ -249,6 +249,7 @@ fn owned_github() -> crate::model::asset::CliAsset {
         owner: Some(owner.clone()),
         repos,
         checked_at: testkit::NOW.into(),
+        last_complete_at: Some(testkit::NOW.into()),
         reason_id: None,
     };
     cli.github = Some(GithubConfig {

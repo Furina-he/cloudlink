@@ -6,7 +6,7 @@ pub(crate) mod groups;
 mod inclusion;
 pub(crate) mod paths;
 
-pub use inclusion::compute_inclusions;
+pub use inclusion::{compute_inclusions, compute_inclusions_with_prior};
 pub use paths::{resolve_target_path, validate_custom_target};
 
 use std::collections::BTreeSet;

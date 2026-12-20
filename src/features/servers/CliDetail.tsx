@@ -16,6 +16,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ResourceKnowledgeMemoryGroup } from "@/features/activity/AssetMemoryGroup"
 import { AssetProjectsGroup } from "@/features/projects/AssetProjectsGroup"
 import { copy } from "@/lib/copy"
+import { sharedDeliveryUndeliveredNote } from "@/lib/deliveryFeedback"
 import { detailFileOf } from "@/lib/paths"
 import { cliFormSchema, type CliFormValues } from "@/lib/schemas"
 import { cliEnvStatus, selectCanDistribute, selectCliAccount, selectCliProblem } from "@/stores/assets"
@@ -53,15 +54,15 @@ function CliPreview({ asset, control, dirty }: { asset: CliAsset; control: Contr
       note={(target) => {
         const inc = inclusions.find((i) => i.envId === target.envId && i.agentKey === target.agentKey)
         if (inc?.included) {
-          const matchedTarget = targets.find((t) => t.enabled && t.envId === target.envId && t.agentKey === target.agentKey)
-          const dlv = matchedTarget ? deliveriesById[matchedTarget.id] : undefined
-          if (dlv?.sharedAgentKeys && dlv.sharedAgentKeys.length > 1 && dlv.assetIds && !dlv.assetIds.includes(asset.id)) {
-            const missing = targets
-              .filter((t) => t.enabled && t.envId === target.envId && dlv.sharedAgentKeys!.includes(t.agentKey) && !asset.agent.agents.includes(t.agentKey))
-              .map((t) => (t.agent === "custom" ? t.label : copy.agent[t.agent]))
-            if (missing.length > 0) return copy.preview.sharedNotDelivered(asset.name, target.label, [...new Set(missing)].join("、"))
-          }
-          return null
+          return sharedDeliveryUndeliveredNote(
+            asset,
+            asset.name,
+            target.envId,
+            target.agentKey,
+            target.label,
+            Object.values(deliveriesById),
+            targets
+          )
         }
         const reason = inc?.reason ? copy.inclusionReason[inc.reason.id](inc.reason.params) : copy.inclusionReason["agent-off"](undefined)
         return copy.preview.notIncluded(asset.name, target.label, reason)

@@ -83,9 +83,12 @@ export function MemoryDetailView({
   const titleRef = useRef<HTMLHeadingElement>(null)
   const cachedDetail = useMemoryStore((s) => s.detailById[entryId])
   const storeEntry = useMemoryStore((s) => s.entries.find((e) => e.id === entryId))
-  const graphRecent = useMemoryStore(
-    (s) => s.graph?.nodes.find((n) => n.kind === "memory" && n.id === entryId)?.recent ?? false
-  )
+  const graphRecent = useMemoryStore((s) => {
+    const node = s.graph?.nodes.find((n) => n.kind === "memory" && n.id === entryId)
+    if (node) return node.recent
+    const entry = s.entries.find((e) => e.id === entryId)
+    return entry ? Date.now() - Date.parse(entry.updatedAt) <= 86_400_000 : false
+  })
   const overview = useMemoryStore((s) => s.overview)
   const assetReturn = useUIStore((s) => s.memoryAssetReturn)
   const returnAssetName = useAssetStore((s) => (assetReturn ? s.byId[assetReturn.assetId]?.name : undefined))

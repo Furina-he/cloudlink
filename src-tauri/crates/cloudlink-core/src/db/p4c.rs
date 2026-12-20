@@ -106,6 +106,7 @@ impl Db {
             after.cwd = old.cwd;
             after.caller = old.caller;
             after.session_id = old.session_id;
+            after.risk_reason_id = after.risk_reason_id.or(old.risk_reason_id);
             if before == super::to_json(&after)? {
                 return Ok(false);
             }
@@ -369,6 +370,7 @@ mod tests {
             command: "ssh hk-edge uptime".into(),
             decision: OperationDecision::Allowed,
             reason_id: None,
+            risk_reason_id: None,
             source: None,
             caller: None,
             checked: None,

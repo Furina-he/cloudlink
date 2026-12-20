@@ -375,7 +375,7 @@ test.describe("P16e 可调动态图谱（本机情景、资源聚合、1/2 跳�
 
     // 1. 缩放至聚合阈值以下：按资源聚合（香港边缘节点 15 篇知识），零记忆的 GitHub 保持独立资源节点
     const zoomOut = stage.getByRole("button", { name: "缩小" })
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 6; i++) {
       await zoomOut.click()
     }
     await expect(stage).toHaveAttribute("data-clustered", "true")
@@ -509,5 +509,77 @@ test.describe("P16e 可调动态图谱（本机情景、资源聚合、1/2 跳�
     await expect(stage).toHaveAttribute("data-motion", "")
     expect(errors.filter((e) => !e.includes("reduced-motion-disabled"))).toEqual([])
     await context.close()
+  })
+
+  test("Review #08 & #09：启动不抢算全图布局、局部图谱调节布局后进入详情返回保持坐标、聚合态调节连线长度生效", async ({
+    page,
+  }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=local")
+
+    // 1. Review #09：在资源首页启动后，尚未进入记忆页时不执行图谱布局计算
+    const startupLayoutCount = await page.evaluate(async () => {
+      const { useMemoryStore } = await import("/src/stores/memory.ts")
+      return useMemoryStore.getState().layoutNodes.length
+    })
+    expect(startupLayoutCount).toBe(0)
+
+    // 2. Review #08：进入新加坡数据库 1 跳局部图谱，调节连线长度为「长」，进入详情按 Esc 返回后保持新布局坐标
+    await openMemoryNav(page)
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    await expect(stage).toHaveAttribute("data-motion", "")
+
+    await stage.locator('[data-mg-node="asset:ast_sg_db"]').click()
+    await expect(page.locator("h2#detail-title")).toHaveText("新加坡数据库")
+    await page.getByTestId("asset-local-graph-btn").click()
+    await expect(stage.getByText("局部：新加坡数据库")).toBeVisible()
+    await expect(stage).toHaveAttribute("data-motion", "")
+
+    const readPositions = () =>
+      page.evaluate(async () => {
+        const { useMemoryStore } = await import("/src/stores/memory.ts")
+        return useMemoryStore
+          .getState()
+          .layoutNodes.map((n) => [n.key, Math.round(n.x), Math.round(n.y)] as const)
+          .sort((a, b) => a[0].localeCompare(b[0]))
+      })
+
+    const localBefore = await readPositions()
+    await stage.getByTestId("mg-settings-btn").click()
+    await page.getByTestId("mg-len-long").click()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    const localAfterLong = await readPositions()
+    expect(localAfterLong).not.toEqual(localBefore)
+
+    // 关闭图谱设置弹层后，点击局部图谱中的一条记忆进入详情，再按 Esc 返回，验证节点坐标保持「长」布局未退回默认
+    await page.keyboard.press("Escape")
+    await expect(page.getByTestId("mg-settings-popover")).toHaveCount(0)
+    const firstMem = stage.locator('[data-mg-node^="memory:"]').first()
+    await firstMem.click()
+    await expect(page.locator("h2#detail-title")).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(stage).toBeVisible()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    const localAfterReturn = await readPositions()
+    expect(localAfterReturn).toEqual(localAfterLong)
+
+    // 3. Review #08：回到全图缩放到聚合态，调节连线长度，验证聚合簇节点坐标实际变化且不跳出聚合态
+    await stage.getByRole("button", { name: "回到全图" }).click()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    const zoomOut = stage.getByRole("button", { name: "缩小" })
+    for (let i = 0; i < 6; i++) {
+      await zoomOut.click()
+    }
+    await expect(stage).toHaveAttribute("data-clustered", "true")
+    const clusterBefore = await readPositions()
+    await stage.getByTestId("mg-settings-btn").click()
+    await page.getByTestId("mg-len-short").click()
+    await expect(stage).toHaveAttribute("data-motion", "")
+    await expect(stage).toHaveAttribute("data-clustered", "true")
+    const clusterAfterShort = await readPositions()
+    expect(clusterAfterShort).not.toEqual(clusterBefore)
+
+    expect(errors).toEqual([])
   })
 })

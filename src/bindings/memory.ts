@@ -124,6 +124,7 @@ export interface MemoryMigrationStatus {
 export interface MemoryOverview {
   syncPending: boolean
   entries: MemoryEntry[]
+  links: MemoryLink[]
   index: MemoryIndex
   migration: MemoryMigrationStatus
 }

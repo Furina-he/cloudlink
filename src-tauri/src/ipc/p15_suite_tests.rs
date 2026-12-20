@@ -865,6 +865,7 @@ fn p15g_oci_dedup_dual_truth_cross_account_event_context_and_zero_auto_recompile
             command: "ssh -- dev-box 'systemctl status api'".into(),
             decision: OperationDecision::Allowed,
             reason_id: None,
+            risk_reason_id: None,
             source: None,
             caller: None,
             checked: Some(true),

@@ -20,7 +20,12 @@ import type {
   PromoteLegacyNoteRequest,
 } from "@/bindings"
 import { ipc, toIpcError } from "@/lib/ipc"
-import { layoutGraph, type Point, type PositionedNode } from "@/features/memory/layout"
+import {
+  layoutGraph,
+  type MemoryLayoutOptions,
+  type Point,
+  type PositionedNode,
+} from "@/features/memory/layout"
 import type { LoadStatus } from "./assets"
 import { useNotesStore } from "./notes"
 import { useUIStore } from "./ui"
@@ -30,12 +35,28 @@ export interface MemoryGraphFocus {
   id: string
 }
 
+interface ScopedPositions {
+  layoutKey: string
+  positions: Map<string, Point>
+}
+
+function graphScopeKey(focus: MemoryGraphFocus | null, hops: 1 | 2): string {
+  return focus ? `${focus.kind}:${focus.id}:${hops}` : "full"
+}
+
+function layoutOptionsKey(opts: Pick<MemoryLayoutOptions, "length" | "repel">): string {
+  return `${opts.length}:${opts.repel}`
+}
+
 interface MemoryState {
   overview: MemoryOverview | null
   entries: MemoryEntry[]
+  /** 独立于图谱画布局部子图的全量显式知识关联，供资源详情与动态页始终准确计算关联记忆（P16d） */
+  links: MemoryLink[]
   graph: MemoryGraphSnapshot | null
   layoutNodes: PositionedNode[]
   stablePositions: Map<string, Point>
+  stablePositionsByScope: Record<string, ScopedPositions>
   graphFocus: MemoryGraphFocus | null
   graphHops: 1 | 2
   graphStatus: LoadStatus
@@ -47,8 +68,11 @@ interface MemoryState {
 
   load: () => Promise<void>
   loadGraph: (focus?: MemoryGraphFocus | null, hops?: 1 | 2) => Promise<MemoryGraphSnapshot | null>
-  setGraphPositions: (positions: ReadonlyMap<string, Point>) => void
-  resetGraphPositions: () => void
+  setGraphPositions: (
+    positions: ReadonlyMap<string, Point>,
+    overrideLayout?: Pick<MemoryLayoutOptions, "length" | "repel">
+  ) => void
+  resetGraphPositions: (overrideLayout?: Pick<MemoryLayoutOptions, "length" | "repel">) => void
   refresh: (activeDetailId?: string) => Promise<void>
   loadDetail: (entryId: string) => Promise<MemoryEntryDetail>
   save: (input: MemoryEntryInput) => Promise<MemoryEntry>
@@ -64,14 +88,28 @@ interface MemoryState {
 
 function computeGraphLayout(
   graph: MemoryGraphSnapshot,
-  prevPositions: Map<string, Point>,
-  focus: MemoryGraphFocus | null
-): { layoutNodes: PositionedNode[]; stablePositions: Map<string, Point> } {
+  prevByScope: Record<string, ScopedPositions>,
+  focus: MemoryGraphFocus | null,
+  hops: 1 | 2,
+  layout: Pick<MemoryLayoutOptions, "length" | "repel">
+): {
+  layoutNodes: PositionedNode[]
+  stablePositions: Map<string, Point>
+  stablePositionsByScope: Record<string, ScopedPositions>
+} {
   const localKey = focus ? `${focus.kind}:${focus.id}` : null
-  const result = layoutGraph(graph.nodes, graph.edges, localKey ? undefined : prevPositions, localKey)
+  const scopeKey = graphScopeKey(focus, hops)
+  const layoutKey = layoutOptionsKey(layout)
+  const cached = prevByScope[scopeKey]
+  const reusable = cached?.layoutKey === layoutKey ? cached.positions : undefined
+  const result = layoutGraph(graph.nodes, graph.edges, reusable, localKey, layout)
   return {
     layoutNodes: result.nodes,
-    stablePositions: localKey ? prevPositions : result.positions,
+    stablePositions: result.positions,
+    stablePositionsByScope: {
+      ...prevByScope,
+      [scopeKey]: { layoutKey, positions: result.positions },
+    },
   }
 }
 
@@ -85,9 +123,11 @@ const detailRequests = new Map<string, symbol>()
 export const useMemoryStore = create<MemoryState>()((set, get) => ({
   overview: null,
   entries: [],
+  links: [],
   graph: null,
   layoutNodes: [],
   stablePositions: new Map<string, Point>(),
+  stablePositionsByScope: {},
   graphFocus: null,
   graphHops: 1,
   graphStatus: "idle",
@@ -114,7 +154,14 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
     try {
       const graph = await ipc.getMemoryGraph(focus?.kind, focus?.id, focus ? nextHops : undefined)
       if (request !== graphRequest) return null
-      const layout = computeGraphLayout(graph, get().stablePositions, focus)
+      const layoutSettings = useUIStore.getState().memoryLayout
+      const layout = computeGraphLayout(
+        graph,
+        get().stablePositionsByScope,
+        focus,
+        nextHops,
+        layoutSettings
+      )
       set({
         graph,
         ...layout,
@@ -139,38 +186,58 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
     }
   },
 
-  setGraphPositions: (positions) => {
+  setGraphPositions: (positions, overrideLayout) => {
     set((s) => {
       if (s.layoutNodes.length === 0) return {}
-      const nextMap = new Map(s.stablePositions)
+      const scopeKey = graphScopeKey(s.graphFocus, s.graphHops)
+      const layoutKey = layoutOptionsKey(overrideLayout ?? useUIStore.getState().memoryLayout)
+      const prev = s.stablePositionsByScope[scopeKey]?.positions ?? s.stablePositions
+      const nextMap = new Map(prev)
       const nextNodes = s.layoutNodes.map((n) => {
         const pt = positions.get(n.key)
         if (!pt) return n
         const rounded = { x: Math.round(pt.x), y: Math.round(pt.y) }
-        if (!s.graphFocus) nextMap.set(n.key, rounded)
+        nextMap.set(n.key, rounded)
         return { ...n, x: rounded.x, y: rounded.y }
       })
-      return { layoutNodes: nextNodes, stablePositions: nextMap }
+      return {
+        layoutNodes: nextNodes,
+        stablePositions: nextMap,
+        stablePositionsByScope: {
+          ...s.stablePositionsByScope,
+          [scopeKey]: { layoutKey, positions: nextMap },
+        },
+      }
     })
   },
 
-  resetGraphPositions: () => {
-    const { graph, graphFocus } = get()
+  resetGraphPositions: (overrideLayout) => {
+    const { graph, graphFocus, graphHops, stablePositionsByScope } = get()
+    const activeLayout = overrideLayout ?? useUIStore.getState().memoryLayout
     if (!graph) {
-      set({ stablePositions: new Map() })
+      set({ stablePositions: new Map(), stablePositionsByScope: {} })
       return
     }
     const localKey = graphFocus ? `${graphFocus.kind}:${graphFocus.id}` : null
-    const fresh = layoutGraph(graph.nodes, graph.edges, undefined, localKey)
+    const scopeKey = graphScopeKey(graphFocus, graphHops)
+    const layoutKey = layoutOptionsKey(activeLayout)
+    const fresh = layoutGraph(graph.nodes, graph.edges, undefined, localKey, activeLayout)
     set({
       layoutNodes: fresh.nodes,
-      stablePositions: localKey ? new Map() : fresh.positions,
+      stablePositions: fresh.positions,
+      stablePositionsByScope: overrideLayout
+        ? { ...stablePositionsByScope, [scopeKey]: { layoutKey, positions: fresh.positions } }
+        : { [scopeKey]: { layoutKey, positions: fresh.positions } },
     })
   },
 
   refresh: async (activeDetailId) => {
     const request = ++overviewRequest
-    const graph = get().loadGraph(requestedFocus, requestedHops)
+    // P16e 性能隔离：仅当用户正在记忆视图时刷新图谱与布局，避免冷启动或停留在资源页时执行大规模图谱计算
+    const graph =
+      useUIStore.getState().view === "memory"
+        ? get().loadGraph(requestedFocus, requestedHops)
+        : Promise.resolve(null)
     try {
       const overview = await ipc.getMemoryOverview()
       if (request !== overviewRequest) return
@@ -183,6 +250,7 @@ export const useMemoryStore = create<MemoryState>()((set, get) => ({
       set({
         overview,
         entries: overview.entries,
+        links: overview.links ?? [],
         detailById: active && cached?.entry.revision === active.revision ? { [active.id]: cached } : {},
         status: "ready",
         error: null,

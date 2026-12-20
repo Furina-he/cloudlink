@@ -40,6 +40,11 @@ pub struct VerifiedArtifact {
 pub trait ProbeArtifactSource: Send + Sync {
     fn fetch_manifest(&self, version: &str) -> Result<(Vec<u8>, String), ProbeErrorCode>;
     fn fetch_binary(&self, version: &str, filename: &str) -> Result<Vec<u8>, ProbeErrorCode>;
+    /// Returns true when the source reads local bundled installer resources rather than remote HTTPS.
+    /// Bundled sources are always verified directly so missing or tampered installer files are never masked by cache.
+    fn is_local_bundled(&self) -> bool {
+        false
+    }
 }
 
 /// Downloads signed manifests and probe binaries over HTTPS from GitHub Releases.
@@ -169,6 +174,10 @@ impl ProbeArtifactSource for LocalDirArtifactSource {
         }
         Self::read_plain_file(&self.dir.join(filename), ProbeErrorCode::ManifestFetchFailed)
     }
+
+    fn is_local_bundled(&self) -> bool {
+        true
+    }
 }
 
 pub struct ProbeArtifactCache {
@@ -285,6 +294,9 @@ impl ProbeArtifactCache {
 
     /// Returns a verified artifact from cache (re-verifying on reuse), or downloads, verifies,
     /// and atomically caches it from `source`. Never caches or returns unverified bytes.
+    /// When `source` is a local bundled installer directory (`is_local_bundled() == true`),
+    /// always verifies the bundled manifest, signature, and binary first so missing or corrupted
+    /// installer resources cannot be masked by an earlier valid cache entry.
     pub fn resolve_verified(
         &self,
         source: &dyn ProbeArtifactSource,
@@ -293,13 +305,19 @@ impl ProbeArtifactCache {
         recover_corrupted_cache: bool,
     ) -> Result<VerifiedArtifact, ProbeErrorCode> {
         let dir = self.entry_dir(version, arch)?;
-        match self.load_verified_cached(version, arch) {
-            Ok(Some(cached)) => return Ok(cached),
-            Ok(None) => {}
-            Err(ProbeErrorCode::CacheCorrupted) if recover_corrupted_cache => {
-                self.purge_corrupt_entry_dir(&dir);
+        if !source.is_local_bundled() {
+            match self.load_verified_cached(version, arch) {
+                Ok(Some(cached)) => return Ok(cached),
+                Ok(None) => {}
+                Err(ProbeErrorCode::CacheCorrupted) if recover_corrupted_cache => {
+                    self.purge_corrupt_entry_dir(&dir);
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
+        } else if let Err(ProbeErrorCode::CacheCorrupted) = self.load_verified_cached(version, arch)
+            && recover_corrupted_cache
+        {
+            self.purge_corrupt_entry_dir(&dir);
         }
 
         let (manifest_bytes, sig_raw) = source.fetch_manifest(version)?;
@@ -523,6 +541,20 @@ mod tests {
         assert_eq!(
             fresh_cache.resolve_verified(&source, "0.10.0", ProbeArch::Arm64, true).unwrap_err(),
             ProbeErrorCode::ArtifactChecksumMismatch
+        );
+
+        // 7. P16 review #12: Existing valid cache MUST NOT mask corrupted or missing bundled binary
+        let mut bad_x64 = x64.clone();
+        bad_x64[32] ^= 0xaa;
+        fs::write(src_dir.path().join(ProbeArch::X86_64.expected_filename()), &bad_x64).unwrap();
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::X86_64, true).unwrap_err(),
+            ProbeErrorCode::ArtifactChecksumMismatch
+        );
+        fs::remove_file(src_dir.path().join(ProbeArch::X86_64.expected_filename())).unwrap();
+        assert_eq!(
+            cache.resolve_verified(&source, "0.10.0", ProbeArch::X86_64, true).unwrap_err(),
+            ProbeErrorCode::ManifestFetchFailed
         );
     }
 }

@@ -86,6 +86,9 @@ pub struct GithubSnapshot {
     pub checked_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub last_complete_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub reason_id: Option<String>,
 }
 
@@ -147,6 +150,7 @@ impl GithubConfig {
             config.canonicalize();
             for snapshot in config.env_states.values_mut() {
                 snapshot.checked_at.clear();
+                snapshot.last_complete_at = None;
                 snapshot.reason_id = None;
             }
             config

@@ -26,9 +26,9 @@ export type InvocationProvenance = "hook" | "self-reported" | "remote-client" | 
  */
 export type InvocationSource = { agent?: AgentBrand, provenance: InvocationProvenance, };
 
-export type Operation = { id: string, assetId: string, envId: EnvId, at: string, sessionId: string, cwd: string, command: string, decision: OperationDecision, reasonId?: GuardReasonId, source?: OperationSource, caller?: InvocationSource, checked?: boolean, executionState?: ExecutionState, requestId?: string, epoch?: string, exitCode?: number, durationMs?: number, clientId?: string, clientName?: string, taskId?: string, runId?: string, workspaceId?: string, diff?: string, returnScope?: RemoteReturnScope, };
+export type Operation = { id: string, assetId: string, envId: EnvId, at: string, sessionId: string, cwd: string, command: string, decision: OperationDecision, reasonId?: GuardReasonId, riskReasonId?: GuardReasonId, source?: OperationSource, caller?: InvocationSource, checked?: boolean, executionState?: ExecutionState, requestId?: string, epoch?: string, exitCode?: number, durationMs?: number, clientId?: string, clientName?: string, taskId?: string, runId?: string, workspaceId?: string, diff?: string, returnScope?: RemoteReturnScope, };
 
-export type OperationDecision = "allowed" | "denied";
+export type OperationDecision = "allowed" | "asked" | "denied";
 
 export type OperationQuery = { assetId?: string, before?: string, beforeId?: string, fromMs?: number, toMs?: number, limit: number, };
 

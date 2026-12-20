@@ -36,11 +36,13 @@ impl Backend {
         let assets = db.list_assets()?;
         let projects = db.list_projects()?;
         let entries = db.list_memory_entries()?;
+        let links = db.list_memory_links()?;
         let index = memory::build_index(&db, &VisibilityScope::desktop(), None, &assets, &projects, now)?;
         let migration = db.get_memory_migration()?;
         Ok(MemoryOverview {
             sync_pending: db.memory_sync_pending()?,
             entries,
+            links,
             index,
             migration,
         })
@@ -240,10 +242,12 @@ impl Backend {
             let db = self.database()?;
             let index = memory::run_l1_maintenance(&self.paths, &db, mark_organized, now)?;
             let entries = db.list_memory_entries()?;
+            let links = db.list_memory_links()?;
             let migration = db.get_memory_migration()?;
             MemoryOverview {
                 sync_pending: db.memory_sync_pending()?,
                 entries,
+                links,
                 index,
                 migration,
             }

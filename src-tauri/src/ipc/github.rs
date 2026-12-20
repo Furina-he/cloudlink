@@ -125,12 +125,47 @@ pub(super) fn merge_refresh(previous: &GithubConfig, fresh: &GithubConfig) -> Gi
             snapshot.repos.clear();
         }
         if snapshot.status == GithubSnapshotStatus::Complete {
+            snapshot.last_complete_at = Some(snapshot.checked_at.clone());
             for repo in &mut snapshot.repos {
                 repo.selected = previous.includes(repo);
+            }
+        } else if snapshot.status == GithubSnapshotStatus::Denied {
+            snapshot.last_complete_at = None;
+            if let Some(old) = previous.env_states.get(env_id) {
+                snapshot.repos = old.repos.clone();
+                for repo in &mut snapshot.repos {
+                    repo.selected &= previous.includes(repo);
+                }
+                if snapshot.identity.is_none() {
+                    snapshot.identity = old.identity.clone();
+                }
+                if snapshot.owner.is_none() {
+                    snapshot.owner = old.owner.clone();
+                }
             }
         } else if let Some(old) = previous.env_states.get(env_id) {
             // A failed query is not evidence of deletion. Keep the already-provided
             // history, never merge new repository metadata from incomplete pages.
+            let identity_consistent = snapshot.identity.as_ref().is_none_or(|id| {
+                old.identity
+                    .as_ref()
+                    .is_none_or(|prev_id| prev_id.id == id.id && prev_id.host == id.host)
+            });
+            let owner_consistent = snapshot
+                .owner
+                .as_ref()
+                .is_none_or(|o| previous.owner.as_ref().is_some_and(|po| po.id == o.id));
+            let reason_changed = matches!(
+                snapshot.reason_id.as_deref(),
+                Some("owner-changed" | "identity-changed" | "permission-denied" | "invalid-owner")
+            );
+            snapshot.last_complete_at = if identity_consistent && owner_consistent && !reason_changed {
+                old.last_complete_at
+                    .clone()
+                    .or_else(|| (old.status == GithubSnapshotStatus::Complete).then(|| old.checked_at.clone()))
+            } else {
+                None
+            };
             snapshot.repos = old.repos.clone();
             for repo in &mut snapshot.repos {
                 repo.selected &= previous.includes(repo);
@@ -141,6 +176,8 @@ pub(super) fn merge_refresh(previous: &GithubConfig, fresh: &GithubConfig) -> Gi
             if snapshot.owner.is_none() {
                 snapshot.owner = old.owner.clone();
             }
+        } else {
+            snapshot.last_complete_at = None;
         }
         next.env_states.insert(env_id.clone(), snapshot);
     }
@@ -578,6 +615,7 @@ mod tests {
                     }),
                     owner: Some(owner),
                     checked_at: "2026-11-01T00:00:00Z".into(),
+                    last_complete_at: Some("2026-11-01T00:00:00Z".into()),
                     reason_id: None,
                     repos: vec![
                         GithubRepo {
@@ -618,12 +656,14 @@ mod tests {
                 Query::Identity { .. } => serde_json::json!({"loggedIn":true,"login":"user"}),
                 Query::Github { owner, .. } => {
                     self.calls.fetch_add(1, Ordering::SeqCst);
-                    let status = if self.status.load(Ordering::SeqCst) == 0 {
-                        "complete"
-                    } else {
-                        "partial"
+                    let code = self.status.load(Ordering::SeqCst);
+                    let (status, reason_id) = match code {
+                        0 => ("complete", "ok"),
+                        2 => ("partial", "scope-timeout"),
+                        3 => ("denied", "permission-denied"),
+                        _ => ("partial", "rate-limited"),
                     };
-                    serde_json::json!({"status":status,"owners":[{"id":"U1","login":"user","kind":"user"},{"id":"O1","login":"acme","kind":"organization"}],"identity":{"id":"U1","login":"user","host":"github.com"},"owner":{"id":"O1","login":owner.as_deref().unwrap_or("acme"),"kind":"organization"},"items":if status=="complete" {vec![serde_json::json!({"id":"repo:A","name":"acme/app","ownerId":"O1","defaultBranch":"main","visibility":"private"})]} else {Vec::new()},"reasonId":"rate-limited"})
+                    serde_json::json!({"status":status,"owners":[{"id":"U1","login":"user","kind":"user"},{"id":"O1","login":"acme","kind":"organization"}],"identity":{"id":"U1","login":"user","host":"github.com"},"owner":{"id":"O1","login":owner.as_deref().unwrap_or("acme"),"kind":"organization"},"items":if status=="complete" {vec![serde_json::json!({"id":"repo:A","name":"acme/app","ownerId":"O1","defaultBranch":"main","visibility":"private"})]} else {Vec::new()},"reasonId":reason_id})
                 }
                 _ => return Err(AppError::ipc(IpcErrorId::CliCommandUnsupported)),
             };
@@ -931,5 +971,139 @@ mod tests {
         assert!(preserved[&EnvId::windows()].authenticated);
         assert_eq!(preserved[&EnvId::windows()].account.as_deref(), Some("user"));
         assert!(runner.calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn p16c_scope_timeout_retains_existing_delivery_blocks_new_target_and_withdraws_on_denied() {
+        let (_temp, backend, runner) = backend();
+        let mut cli = crate::testkit::github();
+        cli.github = Some(configuration());
+        cli.account = Some("acme".into());
+        cli.cli.scope = cli.github.as_ref().unwrap().scope();
+        cli.agent.agents = vec!["claude-code".into()];
+        let target_dir = backend.paths.user_home.join(".claude").join("skills");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let second_dir = backend.paths.user_home.join("custom-extra-skills");
+        std::fs::create_dir_all(&second_dir).unwrap();
+        backend
+            .database()
+            .unwrap()
+            .upsert_asset(&Asset::Cli(cli.clone()))
+            .unwrap();
+        backend.list_targets().unwrap();
+        // Enable claude-code target & publish complete GitHub scope
+        let targets = backend.list_targets().unwrap();
+        let claude = targets
+            .iter()
+            .find(|t| t.agent_key == "claude-code" && t.env_id == EnvId::windows())
+            .expect("claude-code target");
+        backend.set_target_enabled(&claude.id, true).unwrap();
+        let deliveries_before = backend.list_deliveries().unwrap();
+        let claude_dlv = deliveries_before
+            .iter()
+            .find(|d| d.target_id == claude.id)
+            .expect("claude delivery");
+        assert!(
+            claude_dlv.asset_ids.as_ref().is_some_and(|ids| ids.contains(&cli.id)),
+            "complete scope must deliver GitHub to claude-code: {:?}",
+            claude_dlv
+        );
+
+        // 1. Trigger scope-timeout refresh: existing claude-code delivery MUST be retained!
+        runner.status.store(2, Ordering::SeqCst);
+        let timed_out = backend
+            .get_github_scope(GithubScopeRequest {
+                asset_id: Some(cli.id.clone()),
+                owner_login: None,
+                host: None,
+                force: Some(true),
+                expected_revision: None,
+            })
+            .unwrap();
+        assert_eq!(
+            timed_out.config.env_states[&EnvId::windows()].status,
+            GithubSnapshotStatus::Partial
+        );
+        assert_eq!(
+            timed_out.config.env_states[&EnvId::windows()].reason_id.as_deref(),
+            Some("scope-timeout")
+        );
+        assert!(
+            timed_out.config.env_states[&EnvId::windows()]
+                .last_complete_at
+                .is_some(),
+            "last_complete_at must survive scope-timeout"
+        );
+        let deliveries_after_timeout = backend.list_deliveries().unwrap();
+        let claude_dlv_after = deliveries_after_timeout
+            .iter()
+            .find(|d| d.target_id == claude.id)
+            .expect("claude delivery after timeout");
+        assert!(
+            claude_dlv_after
+                .asset_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&cli.id)),
+            "existing delivery must NOT be withdrawn on scope-timeout: {:?}",
+            claude_dlv_after
+        );
+
+        // 2. Adding a new target while timed out must NOT deliver to the new target (requires fresh recheck)
+        let extra = backend
+            .add_custom_target(crate::model::delivery::AddCustomTargetRequest {
+                env_id: EnvId::windows(),
+                label: "Extra Agent".into(),
+                path: second_dir.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let mut updated = backend.database().unwrap().require_asset(&cli.id).unwrap();
+        if let Asset::Cli(c) = &mut updated {
+            c.agent.agents = vec!["claude-code".into(), extra.agent_key.clone()];
+        }
+        backend.database().unwrap().upsert_asset(&updated).unwrap();
+        backend.publish_locked().unwrap();
+        let deliveries_mixed = backend.list_deliveries().unwrap();
+        assert!(
+            deliveries_mixed
+                .iter()
+                .find(|d| d.target_id == claude.id)
+                .and_then(|d| d.asset_ids.as_ref())
+                .is_some_and(|ids| ids.contains(&cli.id)),
+            "prior target stays delivered"
+        );
+        assert!(
+            !deliveries_mixed
+                .iter()
+                .find(|d| d.target_id == extra.id)
+                .and_then(|d| d.asset_ids.as_ref())
+                .is_some_and(|ids| ids.contains(&cli.id)),
+            "new target must wait for fresh complete recheck"
+        );
+
+        // 3. When identity/permission becomes Denied, existing delivery IS immediately withdrawn
+        runner.status.store(3, Ordering::SeqCst);
+        let denied = backend
+            .get_github_scope(GithubScopeRequest {
+                asset_id: Some(cli.id.clone()),
+                owner_login: None,
+                host: None,
+                force: Some(true),
+                expected_revision: None,
+            })
+            .unwrap();
+        assert_eq!(
+            denied.config.env_states[&EnvId::windows()].status,
+            GithubSnapshotStatus::Denied
+        );
+        assert!(denied.config.env_states[&EnvId::windows()].last_complete_at.is_none());
+        let deliveries_after_denied = backend.list_deliveries().unwrap();
+        assert!(
+            !deliveries_after_denied
+                .iter()
+                .find(|d| d.target_id == claude.id)
+                .and_then(|d| d.asset_ids.as_ref())
+                .is_some_and(|ids| ids.contains(&cli.id)),
+            "denied scope must withdraw existing delivery"
+        );
     }
 }

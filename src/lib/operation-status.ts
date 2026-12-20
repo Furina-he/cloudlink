@@ -22,9 +22,13 @@ const ALLOWED_RISK_REASONS: ReadonlySet<GuardReasonId> = new Set<GuardReasonId>(
   "cli-write",
 ])
 
-/** 本机放行但命中高危/凭据分类时返回对应风险原因，用于「动态」页高亮标记（P16f）。 */
+/** 本机放行或请求确认且命中高危/凭据分类时返回对应风险原因，即使后续执行超时/失败也保留风险标记（P16f）。 */
 export function operationRiskReason(operation: Operation): GuardReasonId | null {
-  if (operation.decision !== "allowed" || !operation.reasonId) return null
+  if (operation.decision === "denied") return null
+  if (operation.riskReasonId && ALLOWED_RISK_REASONS.has(operation.riskReasonId)) {
+    return operation.riskReasonId
+  }
+  if (!operation.reasonId) return null
   return ALLOWED_RISK_REASONS.has(operation.reasonId) ? operation.reasonId : null
 }
 
@@ -39,6 +43,7 @@ export function operationStatus(operation: Operation): { text: string; tone: Dot
     return { text: copy.execution.state[state], tone }
   }
   if (operation.decision === "denied") return { text: copy.feed.denied, tone: "err" }
+  if (operation.decision === "asked") return { text: copy.feed.asked, tone: "warn" }
   if (operation.reasonId === "unparsed") return { text: copy.feed.unparsed, tone: "warn" }
   return { text: copy.feed.allowed, tone: "off" }
 }

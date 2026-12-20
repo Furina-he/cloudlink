@@ -34,15 +34,24 @@ function snapshot(config: GithubConfig, envId: EnvId, state: CliEnvState, oldSco
   const status = ready ? githubFixture.status : "offline"
   const owner = config.owner
   const previous = config.envStates[envId]
+  const checkedAt = now()
   const known = previous?.repos ?? oldScope.map((repo) => ({ id: repo.id, name: repo.name, ownerId: owner?.id ?? "", defaultBranch: repo.defaultBranch, visibility: repo.visibility, selected: repo.selected }))
   const repos = status === "complete" && owner ? githubRepositories(owner).map((repo) => ({ ...repo, selected: includes(config, repo) })) : known.map((repo) => ({ ...repo, selected: repo.selected && includes(config, repo) }))
+  const reasonId = status === "complete" ? undefined : (githubFixture.reasonId ?? `github-${status}`)
+  const lastCompleteAt =
+    status === "complete"
+      ? checkedAt
+      : status === "denied" || reasonId === "owner-changed" || reasonId === "identity-changed"
+        ? undefined
+        : (previous?.lastCompleteAt ?? (previous?.status === "complete" ? previous.checkedAt : undefined))
   return {
     status,
     identity: ready ? { id: "user:U_octo", login: state.account ?? "octo-dev", host: config.host } : previous?.identity,
     owner,
     repos,
-    checkedAt: now(),
-    reasonId: status === "complete" ? undefined : (githubFixture.reasonId ?? `github-${status}`),
+    checkedAt,
+    lastCompleteAt,
+    reasonId,
   }
 }
 

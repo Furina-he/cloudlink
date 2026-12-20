@@ -566,6 +566,7 @@ mod tests {
                         kind: GithubOwnerKind::User,
                     }),
                     checked_at: "2026-11-15T00:00:00Z".into(),
+                    last_complete_at: Some("2026-11-15T00:00:00Z".into()),
                     reason_id: None,
                     repos: vec![GithubRepo {
                         id: "repo:R_shop".into(),

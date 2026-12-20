@@ -36,6 +36,7 @@ fn operation(id: &str, at: &str) -> Operation {
         command: "ssh hk-edge uptime".into(),
         decision: OperationDecision::Allowed,
         reason_id: None,
+        risk_reason_id: None,
         source: None,
         caller: None,
         checked: None,
@@ -406,4 +407,70 @@ fn an_open_sidecar_writer_prevents_early_import_and_deletion_after_rename() {
     drop(writer);
     assert_eq!(ingest(&paths, &db, &[EnvId::windows()], now).unwrap()[0].count, 1);
     assert_eq!(all(&db)[0].id, "op_open_writer");
+}
+
+#[test]
+fn p16f_hook_asked_decision_and_runner_risk_reason_preservation() {
+    use crate::model::execution::ExecutionState;
+    use crate::model::guard::OperationSource;
+
+    let (_temp, paths, db, now) = setup();
+
+    // 1. Hook PreToolUse "ask" is stored as Asked + AgentOpAsked (ok=true, not counted as denied)
+    let mut hook_ask = operation("op_hook_ask", &time::format_rfc3339(now));
+    hook_ask.source = Some(OperationSource::Hook);
+    hook_ask.decision = OperationDecision::Asked;
+    hook_ask.reason_id = Some(GuardReasonId::CredentialRead);
+    hook_ask.risk_reason_id = Some(GuardReasonId::CredentialRead);
+    append(&paths, &hook_ask);
+
+    // 2. Runner is NOT allowed to emit decision="asked" (rejected by parse_operation)
+    let mut bad_runner = operation("exec_bad_ask", &time::format_rfc3339(now));
+    bad_runner.source = Some(OperationSource::Runner);
+    bad_runner.checked = Some(true);
+    bad_runner.request_id = Some("bad_ask".into());
+    bad_runner.epoch = Some("ep1".into());
+    bad_runner.decision = OperationDecision::Asked;
+    bad_runner.execution_state = Some(ExecutionState::Succeeded);
+    bad_runner.exit_code = Some(0);
+    append(&paths, &bad_runner);
+
+    // 3. Runner start with risk_reason_id + later failed update with execution-unavailable preserves risk_reason_id
+    let mut runner_start = operation("exec_risk_fail", &time::format_rfc3339(now));
+    runner_start.source = Some(OperationSource::Runner);
+    runner_start.checked = Some(true);
+    runner_start.request_id = Some("risk_fail".into());
+    runner_start.epoch = Some("ep1".into());
+    runner_start.decision = OperationDecision::Allowed;
+    runner_start.execution_state = Some(ExecutionState::Unknown);
+    runner_start.reason_id = Some(GuardReasonId::Firewall);
+    runner_start.risk_reason_id = Some(GuardReasonId::Firewall);
+    append(&paths, &runner_start);
+
+    let mut runner_end = runner_start.clone();
+    runner_end.execution_state = Some(ExecutionState::Failed);
+    runner_end.reason_id = Some(GuardReasonId::ExecutionUnavailable);
+    runner_end.risk_reason_id = None;
+    append(&paths, &runner_end);
+
+    let imported = ingest(&paths, &db, &[EnvId::windows()], now).unwrap();
+    assert_eq!(imported[0].count, 2);
+    assert_eq!(imported[0].denied, 0);
+    assert_eq!(denied_today(&db, &EnvId::windows(), now).unwrap(), 0);
+
+    let rows = all(&db);
+    assert_eq!(rows.len(), 2);
+    let asked = rows.iter().find(|r| r.id == "op_hook_ask").unwrap();
+    assert_eq!(asked.decision, OperationDecision::Asked);
+    assert_eq!(asked.risk_reason_id, Some(GuardReasonId::CredentialRead));
+
+    let failed = rows.iter().find(|r| r.id == "exec_risk_fail").unwrap();
+    assert_eq!(failed.execution_state, Some(ExecutionState::Failed));
+    assert_eq!(failed.reason_id, Some(GuardReasonId::ExecutionUnavailable));
+    assert_eq!(failed.risk_reason_id, Some(GuardReasonId::Firewall));
+
+    let acts = activity(&db);
+    let asked_act = acts.iter().find(|a| a.id == "act_op_hook_ask").unwrap();
+    assert_eq!(asked_act.message_id, ActivityMessageId::AgentOpAsked);
+    assert!(asked_act.ok);
 }

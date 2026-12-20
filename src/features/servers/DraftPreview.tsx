@@ -7,6 +7,7 @@ import { PreviewSheet } from "@/components/app/PreviewSheet"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { copy, ipcErrorText } from "@/lib/copy"
+import { sharedDeliveryUndeliveredNote } from "@/lib/deliveryFeedback"
 import { detailFileOf } from "@/lib/paths"
 import type { ServerFormValues } from "@/lib/schemas"
 import { selectInclusionsByAsset, useDeliveryStore } from "@/stores/deliveries"
@@ -36,14 +37,15 @@ export function DraftPreview({ control, asset, dirty }: { control: Control<Serve
         const inc = inclusions.find((i) => i.envId === target.envId && i.agentKey === target.agentKey)
         if (inc?.included) {
           if (asset) {
-            const matchedTarget = targets.find((t) => t.enabled && t.envId === target.envId && t.agentKey === target.agentKey)
-            const dlv = matchedTarget ? deliveriesById[matchedTarget.id] : undefined
-            if (dlv?.sharedAgentKeys && dlv.sharedAgentKeys.length > 1 && dlv.assetIds && !dlv.assetIds.includes(asset.id)) {
-              const missing = targets
-                .filter((t) => t.enabled && t.envId === target.envId && dlv.sharedAgentKeys!.includes(t.agentKey) && !asset.agent.agents.includes(t.agentKey))
-                .map((t) => (t.agent === "custom" ? t.label : copy.agent[t.agent]))
-              if (missing.length > 0) return copy.preview.sharedNotDelivered(displayName, target.label, [...new Set(missing)].join("、"))
-            }
+            return sharedDeliveryUndeliveredNote(
+              asset,
+              displayName,
+              target.envId,
+              target.agentKey,
+              target.label,
+              Object.values(deliveriesById),
+              targets
+            )
           }
           return null
         }

@@ -280,6 +280,8 @@ pub struct MemoryMigrationStatus {
 pub struct MemoryOverview {
     pub sync_pending: bool,
     pub entries: Vec<MemoryEntry>,
+    #[serde(default)]
+    pub links: Vec<MemoryLink>,
     pub index: MemoryIndex,
     pub migration: MemoryMigrationStatus,
 }

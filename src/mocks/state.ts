@@ -1640,7 +1640,28 @@ export function inclusionFor(a: Asset, envId: EnvId, agentKey: string): Inclusio
     if (status !== "ready") return out("cli-not-logged-in")
     if (a.cliProvider === "github") {
       const snapshot = a.github?.envStates[envId]
-      if (!a.github?.owner || a.github.migrationPending || snapshot?.status !== "complete" || !snapshot.identity || snapshot.owner?.id !== a.github.owner.id) return out("github-scope-unverified")
+      const complete = Boolean(
+        a.github?.owner &&
+          !a.github.migrationPending &&
+          snapshot?.status === "complete" &&
+          snapshot.identity &&
+          snapshot.owner?.id === a.github.owner.id
+      )
+      const hadDelivered = targets.some((t) => {
+        const d = db.deliveries.find((item) => item.targetId === t.id)
+        return d?.status === "ok" && (!d.assetIds || d.assetIds.includes(a.id))
+      })
+      const retained = Boolean(
+        hadDelivered &&
+          a.github?.owner &&
+          !a.github.migrationPending &&
+          snapshot?.status === "partial" &&
+          snapshot.reasonId === "scope-timeout" &&
+          snapshot.lastCompleteAt &&
+          snapshot.identity &&
+          snapshot.owner?.id === a.github.owner.id
+      )
+      if (!complete && !retained) return out("github-scope-unverified")
     }
     return { ...base, included: true }
   }

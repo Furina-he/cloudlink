@@ -26,7 +26,12 @@ export function OperationLine({ op }: { op: Operation }) {
   const riskReason = operationRiskReason(op)
   const Icon = status.tone === "ok" ? CircleCheckIcon : status.tone === "err" ? ShieldXIcon : ClockIcon
   const className = status.tone === "ok" ? "text-success" : status.tone === "err" ? "text-destructive" : riskReason ? "text-warning" : "text-muted-foreground"
-  const reason = op.reasonId ? copy.guardReason[op.reasonId] : null
+  const reasonParts = [
+    op.decision === "asked" ? copy.feed.askedHint : null,
+    riskReason ? copy.guardReason[riskReason] : null,
+    op.reasonId && op.reasonId !== riskReason ? copy.guardReason[op.reasonId] : null,
+  ].filter(Boolean)
+  const reason = reasonParts.length > 0 ? reasonParts.join(" · ") : null
   return (
     <TraceCollapsible role="listitem">
       <TraceCollapsibleTrigger aria-label={`${copy.operations.expand}：${op.command}`} className="max-w-full">

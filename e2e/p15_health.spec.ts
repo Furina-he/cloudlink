@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 
-import { collectConsoleErrors, ready, shot } from "./helpers"
+import { collectConsoleErrors, openServer, ready, shot } from "./helpers"
 
 test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详情、网站检查与云实例去重", () => {
   test("6 项导航保持资源默认首页，运行状况总览支持浅深主题、顶栏/侧栏、紧凑窗口、OCI 双真态去重与本机/外部网站检查", async ({
@@ -326,6 +326,134 @@ test.describe("P15c–P15g 运行状况总览、Windows 通知、服务只读详
     await expect(uvCard).toContainText("状态待核实")
     await page.getByTestId("health-card-verify-ast_hk_edge").click()
     await expect(uvCard).toContainText("运行中", { timeout: 10000 })
+
+    expect(errors).toEqual([])
+  })
+
+  test("Review #01 / #02 / #11：60天与14天保留期不截断、设置期间状态变化不转安装、待核实无重试安装、760×520弹窗不裁切", async ({
+    page,
+  }) => {
+    const errors = collectConsoleErrors(page)
+    await page.setViewportSize({ width: 1000, height: 680 })
+    await ready(page, "?monitorScenario=health-showcase")
+
+    // 1. Review #01：在资源详情将香港边缘节点设为 60 天保留期 -> 在运行状况打开监测设置 -> 保持 60 天且未修改时不触发写入
+    await openServer(page, "hk-edge", "香港边缘节点")
+    await page.getByTestId("monitor-retention-select").click()
+    await page.getByTestId("monitor-retention-opt-60").click()
+    await expect(page.getByTestId("monitor-retention-select")).toContainText("60 天")
+
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await page.getByTestId("health-card-settings-ast_hk_edge").click()
+    const settingsDialog = page.getByTestId("monitor-install-dialog")
+    await expect(settingsDialog).toBeVisible()
+    for (const d of [7, 14, 30, 60, 90]) {
+      await expect(settingsDialog.getByTestId(`monitor-dialog-days-${d}`)).toBeVisible()
+    }
+    await expect(settingsDialog.getByTestId("monitor-dialog-days-60")).toHaveAttribute("aria-pressed", "true")
+
+    // 监控 updateServerMonitorPolicy 调用次数：未改配置点击保存应直接跳过写入
+    await page.evaluate(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const w = window as unknown as { __policyCalls?: number }
+      w.__policyCalls = 0
+      const orig = ipc.updateServerMonitorPolicy.bind(ipc)
+      ipc.updateServerMonitorPolicy = async (...args) => {
+        w.__policyCalls = (w.__policyCalls ?? 0) + 1
+        return orig(...args)
+      }
+    })
+    await settingsDialog.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(settingsDialog).toHaveCount(0)
+    const policyCalls = await page.evaluate(
+      () => (window as unknown as { __policyCalls?: number }).__policyCalls ?? -1
+    )
+    expect(policyCalls).toBe(0)
+
+    // 回到资源详情（原详情仍保持打开）核实仍为 60 天，再验证 14 天同样保持原样
+    await page.locator("nav button", { hasText: "资源" }).first().click()
+    await expect(page.getByTestId("monitor-retention-select")).toContainText("60 天")
+    await page.getByTestId("monitor-retention-select").click()
+    await page.getByTestId("monitor-retention-opt-14").click()
+    await expect(page.getByTestId("monitor-retention-select")).toContainText("14 天")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await page.getByTestId("health-card-settings-ast_hk_edge").click()
+    await expect(page.getByTestId("monitor-dialog-days-14")).toHaveAttribute("aria-pressed", "true")
+
+    // 2. Review #02：打开监测设置弹窗期间后台状态变成 unverified，不得退化为「安装并开启」，只能触发 verify
+    await page.evaluate(async () => {
+      const { useMonitorStore } = await import("/src/stores/monitor.ts")
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const w = window as unknown as { __installCalls?: number; __verifyCalls?: number }
+      w.__installCalls = 0
+      w.__verifyCalls = 0
+      const origInstall = ipc.installServerMonitor.bind(ipc)
+      const origVerify = ipc.verifyServerMonitor.bind(ipc)
+      ipc.installServerMonitor = async (...args) => {
+        w.__installCalls = (w.__installCalls ?? 0) + 1
+        return origInstall(...args)
+      }
+      ipc.verifyServerMonitor = async (...args) => {
+        w.__verifyCalls = (w.__verifyCalls ?? 0) + 1
+        return origVerify(...args)
+      }
+      const cur = useMonitorStore.getState().byAssetId["ast_hk_edge"]
+      useMonitorStore.setState((s) => ({
+        byAssetId: {
+          ...s.byAssetId,
+          ast_hk_edge: {
+            ...cur,
+            state: "unverified",
+            lastError: { code: "ssh-timeout", at: new Date().toISOString(), rolledBack: false },
+          },
+        },
+      }))
+    })
+    await expect(page.getByTestId("monitor-dialog-state-changed")).toBeVisible()
+    const confirmBtn = page.getByTestId("monitor-dialog-confirm-btn")
+    await expect(confirmBtn).toContainText("立即核实")
+    await expect(confirmBtn).not.toContainText("安装")
+    await confirmBtn.click()
+    await expect(page.getByTestId("monitor-dialog-state-changed")).toHaveCount(0)
+    await expect(confirmBtn).toContainText("保存设置")
+    const callCounts = await page.evaluate(() => {
+      const w = window as unknown as { __installCalls?: number; __verifyCalls?: number }
+      return { install: w.__installCalls ?? 0, verify: w.__verifyCalls ?? 0 }
+    })
+    expect(callCounts).toEqual({ install: 0, verify: 1 })
+    await page.getByTestId("monitor-dialog-cancel-btn").click()
+    await expect(page.getByTestId("monitor-install-dialog")).toHaveCount(0)
+
+    // 3. Review #02：sync-timeout 与 unverified-switch 在资源详情里绝不提供「重试安装」按钮
+    for (const scen of ["sync-timeout", "unverified-switch"]) {
+      await ready(page, `?monitorScenario=${scen}`)
+      await openServer(page, "hk-edge", "香港边缘节点")
+      await expect(page.getByTestId("monitor-verify-btn")).toBeVisible()
+      await expect(page.getByTestId("monitor-retry-btn")).toHaveCount(0)
+    }
+
+    // 4. Review #11：最小窗口 760×520 下探针安装失败弹窗完整留在可视区域且内容区可滚动
+    await page.setViewportSize({ width: 760, height: 520 })
+    await ready(page, "?monitorScenario=transfer-fail-once")
+    await page.locator("nav button", { hasText: "运行状况" }).first().click()
+    await page.getByTestId("health-card-install-ast_hk_edge").click()
+    await page.getByTestId("monitor-dialog-confirm-btn").click()
+    await expect(page.getByTestId("monitor-dialog-error")).toContainText("上传探针")
+
+    const failDialog = page.getByTestId("monitor-install-dialog")
+    const dialogBox = (await failDialog.boundingBox())!
+    const confirmBox = (await failDialog.getByTestId("monitor-dialog-confirm-btn").boundingBox())!
+    expect(dialogBox.y).toBeGreaterThanOrEqual(0)
+    expect(dialogBox.y + dialogBox.height).toBeLessThanOrEqual(520)
+    expect(confirmBox.y + confirmBox.height).toBeLessThanOrEqual(520)
+    const bodyScrollable = await failDialog
+      .getByTestId("monitor-dialog-body")
+      .evaluate((el) => getComputedStyle(el).overflowY === "auto" || getComputedStyle(el).overflowY === "scroll")
+    expect(bodyScrollable).toBe(true)
+    await page.screenshot({
+      path: "test-results/p16/p16b-install-fail-min-760x520.png",
+      animations: "disabled",
+    })
 
     expect(errors).toEqual([])
   })

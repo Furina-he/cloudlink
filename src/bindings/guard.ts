@@ -23,7 +23,7 @@ export interface GuardStatus {
   checkedAt: string
 }
 
-export type OperationDecision = "allowed" | "denied"
+export type OperationDecision = "allowed" | "asked" | "denied"
 export type OperationSource = "hook" | "runner" | "remote-mcp" | "delegated"
 
 /** 拦下或标注的原因（8.6 判定流程） */

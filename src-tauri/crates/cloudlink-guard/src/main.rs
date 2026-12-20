@@ -53,6 +53,13 @@ fn record(root: &Path, env_id: &str, input: &Value, command: &str, decisions: &[
     let cwd = safe_text(input.get("cwd").and_then(Value::as_str).unwrap_or(""), 4096);
     let mut bytes = Vec::new();
     for (index, decision) in decisions.iter().enumerate() {
+        let decision_str = if decision.allowed {
+            "allowed"
+        } else if guard_rules::is_local_hard_deny(decision.reason_id) {
+            "denied"
+        } else {
+            "asked"
+        };
         let mut item = json!({
             "id": format!("op_{}_{:x}_{index}", now.as_nanos(), std::process::id()),
             "source": "hook", "checked": true, "epoch": input["_cloudlinkEpoch"],
@@ -62,13 +69,16 @@ fn record(root: &Path, env_id: &str, input: &Value, command: &str, decisions: &[
             "sessionId": session,
             "cwd": cwd,
             "command": command,
-            "decision": if decision.allowed { "allowed" } else { "denied" },
+            "decision": decision_str,
         });
         if let Some(caller) = hook_caller(input) {
             item["caller"] = caller;
         }
         if let Some(reason_id) = decision.reason_id {
             item["reasonId"] = Value::String(reason_id.into());
+            if decision_str != "denied" && guard_rules::is_risk_reason(Some(reason_id)) {
+                item["riskReasonId"] = Value::String(reason_id.into());
+            }
         }
         let Ok(line) = serde_json::to_vec(&item) else {
             return;
@@ -229,24 +239,11 @@ fn run() -> i32 {
         }
     }
     let hook_response = guard_rules::local_hook_output(&decisions);
-    let audit_decisions: Vec<guard_rules::Decision> = decisions
-        .iter()
-        .map(|d| {
-            if !d.allowed && !guard_rules::is_local_hard_deny(d.reason_id) {
-                guard_rules::Decision {
-                    allowed: true,
-                    ..d.clone()
-                }
-            } else {
-                d.clone()
-            }
-        })
-        .collect();
     let mut recorded = input.clone();
     if let Ok(snapshot) = &snapshot {
         recorded["_cloudlinkEpoch"] = snapshot["epoch"].clone();
     }
-    record(&root, &env_id, &recorded, command, &audit_decisions);
+    record(&root, &env_id, &recorded, command, &decisions);
     if let Some(response) = hook_response
         && let Ok(mut output) = serde_json::to_vec(&response)
     {

@@ -75,7 +75,12 @@ fn default_bundled_probe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("probe"))
 }
 
-fn format_monitor_steps_detail(steps: &[MonitorStepRecord], total_ms: u32, err: Option<&ProbeErrorInfo>) -> String {
+fn format_monitor_steps_detail(
+    steps: &[MonitorStepRecord],
+    total_ms: u32,
+    state: ProbeLifecycleState,
+    err: Option<&ProbeErrorInfo>,
+) -> String {
     let mut lines = Vec::with_capacity(steps.len() + 1);
     for step in steps {
         let mut line = format!("stage={} ok={} ms={}", step.step, step.ok, step.ms);
@@ -87,8 +92,15 @@ fn format_monitor_steps_detail(steps: &[MonitorStepRecord], total_ms: u32, err: 
     if let Some(info) = err {
         let retryable = info.retryable.unwrap_or_else(|| info.code.is_retryable());
         let stage = info.step.as_deref().unwrap_or("unknown");
+        let outcome = if info.rolled_back || info.code == ProbeErrorCode::RollbackSucceeded {
+            "rolled-back"
+        } else if state == ProbeLifecycleState::Unverified {
+            "unverified"
+        } else {
+            "failed"
+        };
         lines.push(format!(
-            "result=failed stage={stage} code={} retryable={retryable} totalMs={total_ms}",
+            "result={outcome} stage={stage} code={} retryable={retryable} totalMs={total_ms}",
             info.code.as_str()
         ));
     } else {
@@ -546,6 +558,7 @@ impl Backend {
             (_, Some(err)) if err.rolled_back || err.code == ProbeErrorCode::RollbackSucceeded => {
                 (ActivityMessageId::MonitorRolledBack, false)
             }
+            (ProbeLifecycleState::Unverified, _) => (ActivityMessageId::MonitorInstallUnverified, false),
             _ => (ActivityMessageId::MonitorInstallFailed, false),
         };
         let mut activity_params = params! {
@@ -563,7 +576,12 @@ impl Backend {
             let retryable = err.retryable.unwrap_or_else(|| err.code.is_retryable());
             activity_params.insert("retryable".into(), if retryable { "true" } else { "false" }.into());
         }
-        let detail = format_monitor_steps_detail(&result.steps, total_ms, result.status.last_error.as_ref());
+        let detail = format_monitor_steps_detail(
+            &result.steps,
+            total_ms,
+            result.status.state,
+            result.status.last_error.as_ref(),
+        );
         self.activity_with_detail(
             ActivityKind::Monitor,
             msg_id,
@@ -607,7 +625,12 @@ impl Backend {
             let retryable = err.retryable.unwrap_or_else(|| err.code.is_retryable());
             activity_params.insert("retryable".into(), if retryable { "true" } else { "false" }.into());
         }
-        let detail = format_monitor_steps_detail(&result.steps, total_ms, result.status.last_error.as_ref());
+        let detail = format_monitor_steps_detail(
+            &result.steps,
+            total_ms,
+            result.status.state,
+            result.status.last_error.as_ref(),
+        );
         self.activity_with_detail(
             ActivityKind::Monitor,
             ActivityMessageId::MonitorVerified,

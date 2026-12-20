@@ -223,6 +223,48 @@ test.describe("P11c 自动记忆与任务交接", () => {
     expect(errors).toEqual([])
   })
 
+  test("Review #07：查看其他资源的局部图谱后返回原资源，显式关联的共享记忆计数与列表保持一致", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page, "?mock=p11c")
+
+    // 为香港边缘节点显式关联一条全局知识 mem_global_conv
+    await page.evaluate(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const { useMemoryStore } = await import("/src/stores/memory.ts")
+      await ipc.saveMemoryLink({
+        fromKind: "memory",
+        fromId: "mem_global_conv",
+        toKind: "asset",
+        toId: "ast_hk_edge",
+        relation: "documents",
+        verification: "verified",
+      })
+      await useMemoryStore.getState().refresh()
+    })
+
+    // 1. 打开香港边缘节点详情，确认显式关联的全局知识计入共享记忆（共 2 条）
+    await openServer(page, "hk-edge")
+    const hkFold = page.getByTestId("fold-resource-memory")
+    await expect(hkFold).toContainText("2")
+    await hkFold.click()
+    await expect(page.locator('[data-asset-memory-link="mem_global_conv"]')).toBeVisible()
+
+    // 2. 切到新加坡数据库并打开它的 1 跳局部图谱（覆盖图谱画布当前快照）
+    await page.keyboard.press("Escape")
+    await openServer(page, "sg-db")
+    await page.getByTestId("asset-local-graph-btn").click()
+    await expect(page.locator('[data-mg-stage="true"]').getByText("局部：新加坡数据库")).toBeVisible()
+
+    // 3. 返回香港边缘节点详情，确认共享记忆仍为 2 条且显式关联的全局知识未丢失
+    await page.keyboard.press("Control+1")
+    await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
+    await openServer(page, "hk-edge")
+    await expect(page.getByTestId("fold-resource-memory")).toContainText("2")
+    await page.getByTestId("fold-resource-memory").click()
+    await expect(page.locator('[data-asset-memory-link="mem_global_conv"]')).toBeVisible()
+    expect(errors).toEqual([])
+  })
+
   test("深色与侧栏窄窗布局无水平溢出", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await page.addInitScript(() => localStorage.setItem("cloudlink-nav-position", "side"))

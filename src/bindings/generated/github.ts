@@ -21,6 +21,6 @@ export type GithubScopeResult = { assetId?: string, config: GithubConfig, owners
 
 export type GithubScopeSaveRequest = { assetId: string, expectedRevision: number, mode: GithubScopeMode, selectedRepoIds: Array<string>, excludedRepoIds: Array<string>, ownerLogin?: string, };
 
-export type GithubSnapshot = { status: GithubSnapshotStatus, identity?: GithubIdentity, owner?: GithubOwner, repos: Array<GithubRepo>, checkedAt: string, reasonId?: string, };
+export type GithubSnapshot = { status: GithubSnapshotStatus, identity?: GithubIdentity, owner?: GithubOwner, repos: Array<GithubRepo>, checkedAt: string, lastCompleteAt?: string, reasonId?: string, };
 
 export type GithubSnapshotStatus = "complete" | "partial" | "offline" | "denied";

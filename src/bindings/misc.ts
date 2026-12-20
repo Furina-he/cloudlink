@@ -64,6 +64,7 @@ export type ActivityMessageId =
   | "notes-merged"
   | "notes-dismissed"
   | "agent-op-allowed"
+  | "agent-op-asked"
   | "agent-op-denied"
   /** 开始安装更新、CloudLink 即将退出（F-406 AC5）；params：from、to */
   | "update-installing"
@@ -114,6 +115,7 @@ export type ActivityMessageId =
   | "remote-executor-verified"
   | "monitor-installed"
   | "monitor-install-failed"
+  | "monitor-install-unverified"
   | "monitor-upgraded"
   | "monitor-rolled-back"
   | "monitor-stopped"

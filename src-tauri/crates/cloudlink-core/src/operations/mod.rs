@@ -138,6 +138,7 @@ fn parse_operation(raw: &[u8], assets: &[Asset], envs: &[EnvId], now: i64) -> Op
             Some(ExecutionState::Denied | ExecutionState::Paused)
         );
         if op.checked != Some(true)
+            || op.decision == OperationDecision::Asked
             || blocked != (op.decision == OperationDecision::Denied)
             || blocked && op.exit_code.is_some()
             || op
@@ -177,12 +178,14 @@ fn parse_operation(raw: &[u8], assets: &[Asset], envs: &[EnvId], now: i64) -> Op
     op.cwd = clean_visible(&guard_rules::redact(&op.cwd), false);
     op.session_id = clean_visible(&guard_rules::redact(&op.session_id), false);
     let allowed = op.decision == OperationDecision::Allowed;
+    let asked = op.decision == OperationDecision::Asked;
     let mut summary: String = op.command.chars().take(60).collect();
     if op.command.chars().count() > 60 {
         summary = op.command.chars().take(59).chain(std::iter::once('…')).collect();
     }
     let reason = op
-        .reason_id
+        .risk_reason_id
+        .or(op.reason_id)
         .and_then(|id| serde_json::to_value(id).ok())
         .and_then(|value| value.as_str().map(String::from))
         .unwrap_or_default();
@@ -193,6 +196,8 @@ fn parse_operation(raw: &[u8], assets: &[Asset], envs: &[EnvId], now: i64) -> Op
         asset_id: Some(op.asset_id.clone()),
         message_id: if allowed {
             ActivityMessageId::AgentOpAllowed
+        } else if asked {
+            ActivityMessageId::AgentOpAsked
         } else {
             ActivityMessageId::AgentOpDenied
         },
@@ -201,7 +206,7 @@ fn parse_operation(raw: &[u8], assets: &[Asset], envs: &[EnvId], now: i64) -> Op
         ),
         duration_ms: None,
         detail: Some(format!("{}\ncwd: {}\nsession: {}", op.command, op.cwd, op.session_id)),
-        ok: allowed,
+        ok: allowed || asked,
     };
     Some((op, activity))
 }

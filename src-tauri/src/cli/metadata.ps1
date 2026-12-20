@@ -47,6 +47,7 @@ function Quote-ClArg([string]$arg) {
 function Invoke-ClCapture([string[]]$arguments) {
   $timeoutSec = Get-ClTimeout
   $cmdInfo = Get-Command -Name $clBinary -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $cmdInfo) { Throw-Cl 'cli-binary-missing' }
   if ($cmdInfo -and $cmdInfo.CommandType -eq 'Application' -and $cmdInfo.Source -and ($cmdInfo.Source -notmatch '\.(cmd|bat)$')) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $cmdInfo.Source
@@ -61,7 +62,13 @@ function Invoke-ClCapture([string[]]$arguments) {
     $proc = [Diagnostics.Process]::new()
     $proc.StartInfo = $psi
     try {
-      if (-not $proc.Start()) { Throw-Cl 'offline' }
+      try {
+        if (-not $proc.Start()) { Throw-Cl 'cli-binary-missing' }
+      } catch [ComponentModel.Win32Exception] {
+        Throw-Cl 'cli-binary-missing'
+      } catch [IO.FileNotFoundException] {
+        Throw-Cl 'cli-binary-missing'
+      }
       $proc.StandardInput.Close()
       $outTask = $proc.StandardOutput.ReadToEndAsync()
       $errTask = $proc.StandardError.ReadToEndAsync()
@@ -293,7 +300,7 @@ function Get-ClGithub {
   } catch {
     $reason=$_.Exception.Message
     $result.status=if ($reason -in @('permission-denied','identity-changed','invalid-owner')) { 'denied' } elseif ($reason -in @('scope-timeout','pagination-incomplete','rate-limited','invalid-metadata','owner-changed','cli-scope-failed')) { 'partial' } else { 'offline' }
-    $result.reasonId=if ($reason -in @('permission-denied','identity-changed','invalid-owner','scope-timeout','pagination-incomplete','rate-limited','invalid-metadata','owner-changed','offline')) { $reason } elseif ($reason -eq 'cli-scope-failed') { 'scope-timeout' } else { 'offline' }
+    $result.reasonId=if ($reason -in @('permission-denied','identity-changed','invalid-owner','scope-timeout','pagination-incomplete','rate-limited','invalid-metadata','owner-changed','offline','cli-binary-missing')) { $reason } elseif ($reason -eq 'cli-scope-failed') { 'scope-timeout' } else { 'offline' }
     $result.items=@()
   }
   return $result

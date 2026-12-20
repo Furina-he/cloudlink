@@ -158,3 +158,31 @@ export function targetSyncOutcome(targets: Target[], snapshot: DeliverySnapshot)
 export function sharingKeys(agentKey: string, deliveries: Delivery[]): string[] {
   return [...new Set(deliveries.filter((d) => d.sharedAgentKeys?.includes(agentKey)).flatMap((d) => d.sharedAgentKeys ?? []))]
 }
+
+/**
+ * P16c：判断资源在共用物理目录中是否因未同时勾选共用成员而未实际送达。
+ * 统一按 `delivery.targetId === target.id` 查找（不能用 `deliveriesById[target.id]`），
+ * 同时覆盖非空交集未包含与空交集（`status === "missing"` / `shared-selection-mismatch`）两种场景。
+ */
+export function sharedDeliveryUndeliveredNote(
+  asset: Pick<Asset, "id" | "agent">,
+  displayName: string,
+  envId: EnvId,
+  agentKey: string,
+  targetLabelText: string,
+  deliveries: Delivery[],
+  targets: Target[]
+): string | null {
+  const enabledTargets = targets.filter((t) => t.enabled)
+  const matchedTarget = enabledTargets.find((t) => t.envId === envId && t.agentKey === agentKey)
+  if (!matchedTarget) return null
+  const dlv = deliveries.find((d) => d.targetId === matchedTarget.id)
+  if (!dlv?.sharedAgentKeys || dlv.sharedAgentKeys.length <= 1) return null
+  const deliveredHere = dlv.status === "ok" && Boolean(dlv.assetIds?.includes(asset.id))
+  if (deliveredHere) return null
+  const missingPeers = enabledTargets
+    .filter((t) => t.envId === envId && dlv.sharedAgentKeys!.includes(t.agentKey) && !asset.agent.agents.includes(t.agentKey))
+    .map(targetLabel)
+  if (missingPeers.length === 0) return null
+  return copy.preview.sharedNotDelivered(displayName, targetLabelText, [...new Set(missingPeers)].join("、"))
+}

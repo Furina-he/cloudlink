@@ -67,6 +67,7 @@ pub enum ActivityMessageId {
     NotesMerged,
     NotesDismissed,
     AgentOpAllowed,
+    AgentOpAsked,
     AgentOpDenied,
     /// F-406 AC5：开始安装更新、CloudLink 即将退出前写入
     UpdateInstalling,
@@ -122,6 +123,7 @@ pub enum ActivityMessageId {
     /// P15a–b：持续监测探针安装、验证、停止、升级回滚、卸载、清理历史、增量同步与策略调整
     MonitorInstalled,
     MonitorInstallFailed,
+    MonitorInstallUnverified,
     MonitorUpgraded,
     MonitorRolledBack,
     MonitorStopped,

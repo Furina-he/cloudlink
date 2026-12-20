@@ -897,6 +897,7 @@ fn two_agents_continue_same_task_with_ambiguity_and_unknown_verification() {
         command: "curl -sI https://cloudlink.blessc.com/download/windows".into(),
         decision: OperationDecision::Allowed,
         reason_id: None,
+        risk_reason_id: None,
         caller: Some(caller(AgentBrand::ClaudeCode)),
         source: Some(crate::model::guard::OperationSource::Runner),
         checked: Some(true),

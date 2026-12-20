@@ -15,6 +15,7 @@ fn github_projection(config: Option<&GithubConfig>) -> Value {
     if let Some(states) = value.get_mut("envStates").and_then(Value::as_object_mut) {
         for snapshot in states.values_mut().filter_map(Value::as_object_mut) {
             snapshot.remove("checkedAt");
+            snapshot.remove("lastCompleteAt");
             snapshot.remove("reasonId");
         }
     }

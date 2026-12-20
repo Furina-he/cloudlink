@@ -154,7 +154,7 @@ export default function SkillPreview({
             {copy.preview.title}
           </DialogTitle>
           <DialogDescription className="sr-only">
-            {dirty ? copy.preview.draftNote : copy.preview.publishedNote}
+            {dirty ? copy.preview.draftNote : (note ?? copy.preview.publishedNote)}
           </DialogDescription>
           {dirty && (
             <span className="shrink-0 rounded-control bg-pill px-1.5 py-0.5 text-xs text-muted-foreground">

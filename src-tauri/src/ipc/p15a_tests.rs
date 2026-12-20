@@ -26,6 +26,7 @@ struct FakeRemoteState {
     activate_exit: i32,
     activate_stderr: String,
     snapshot_stdout: String,
+    snapshot_fail: Option<ProbeErrorCode>,
     ssh_fail: bool,
     entered: Option<mpsc::Sender<()>>,
     barrier: Option<Arc<Barrier>>,
@@ -100,6 +101,7 @@ impl FakeProbeTransport {
                 activate_exit: 0,
                 activate_stderr: String::new(),
                 snapshot_stdout: serde_json::to_string(&report).unwrap(),
+                snapshot_fail: None,
                 ssh_fail: false,
                 entered: None,
                 barrier: None,
@@ -155,6 +157,9 @@ impl ProbeSshTransport for FakeProbeTransport {
             });
         }
         if stdin_str.contains("snapshot --db") {
+            if let Some(err) = st.snapshot_fail {
+                return Err(err);
+            }
             return Ok(RemoteExecOutput {
                 exit_code: 0,
                 stdout: st.snapshot_stdout.as_bytes().to_vec(),
@@ -582,4 +587,99 @@ fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
         "only inspect-remote + verify-readback should run when remote already switched"
     );
     assert!(!reconciled.steps.iter().any(|s| s.step == "transfer-binary"));
+
+    // 5. P16 review #12: With valid cache ALREADY populated for 0.10.0 x86_64, tampered bundled binary is still rejected before transfer
+    f.backend
+        .database()
+        .unwrap()
+        .put_server_monitor(&ServerMonitorStatus::disabled(&asset_id, crate::time::now_rfc3339()))
+        .unwrap();
+    x64_transport.state.lock().unwrap().calls = 0;
+    f.backend.set_monitor_harness(
+        x64_transport.clone(),
+        Arc::new(LocalDirArtifactSource::new(bad_bundle.path())),
+        pubkey.clone(),
+        "0.10.0",
+    );
+    let cached_tamper = f
+        .backend
+        .install_server_monitor(InstallMonitorRequest {
+            asset_id: asset_id.clone(),
+            service_preference: ProbeServicePreference::SystemPreferred,
+            retention_days: Some(30),
+            budget_mib: Some(128),
+        })
+        .unwrap();
+    assert_eq!(cached_tamper.status.state, ProbeLifecycleState::Failed);
+    assert_eq!(
+        cached_tamper.status.last_error.as_ref().unwrap().code,
+        ProbeErrorCode::ArtifactChecksumMismatch
+    );
+    assert_eq!(
+        x64_transport.state.lock().unwrap().calls,
+        1,
+        "valid cache must never bypass bundled binary integrity check"
+    );
+
+    // 6. P16 review #02: When monitor is Unverified and remote service is active but readback times out,
+    // install must keep Unverified without retransferring, and log MonitorInstallUnverified
+    f.backend.set_monitor_harness(
+        x64_transport.clone(),
+        Arc::new(LocalDirArtifactSource::new(bundle_dir.path())),
+        pubkey,
+        "0.10.0",
+    );
+    let mut unverified_timeout = recovered.status.clone();
+    unverified_timeout.state = ProbeLifecycleState::Unverified;
+    unverified_timeout.installed_version = None;
+    f.backend
+        .database()
+        .unwrap()
+        .put_server_monitor(&unverified_timeout)
+        .unwrap();
+    {
+        let mut st = x64_transport.state.lock().unwrap();
+        st.snapshot_fail = Some(ProbeErrorCode::SshTimeout);
+        st.calls = 0;
+    }
+    let stayed_unverified = f
+        .backend
+        .install_server_monitor(InstallMonitorRequest {
+            asset_id: asset_id.clone(),
+            service_preference: ProbeServicePreference::SystemPreferred,
+            retention_days: Some(30),
+            budget_mib: Some(128),
+        })
+        .unwrap();
+    assert_eq!(stayed_unverified.status.state, ProbeLifecycleState::Unverified);
+    assert_eq!(
+        stayed_unverified.status.last_error.as_ref().unwrap().code,
+        ProbeErrorCode::SshTimeout
+    );
+    assert!(
+        !stayed_unverified.steps.iter().any(|s| s.step == "transfer-binary"),
+        "uncertain readback must never fall through to retransfer"
+    );
+    let post_activities = f
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 10,
+            kinds: Some(vec![ActivityKind::Monitor]),
+            asset_id: Some(asset_id),
+        })
+        .unwrap();
+    let unverified_act = post_activities
+        .iter()
+        .find(|a| a.message_id == ActivityMessageId::MonitorInstallUnverified)
+        .expect("unverified outcome must be logged separately from install failure");
+    assert!(!unverified_act.ok);
+    assert!(
+        unverified_act
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("result=unverified")),
+        "detail should record result=unverified: {:?}",
+        unverified_act.detail
+    );
 }

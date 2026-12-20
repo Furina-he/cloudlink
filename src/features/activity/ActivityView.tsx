@@ -86,23 +86,34 @@ function FeedRow({ op }: { op: Operation }) {
             </TooltipTrigger>
             {op.reasonId && <TooltipContent>{copy.guardReason[op.reasonId]}</TooltipContent>}
           </Tooltip>
-        ) : riskReason ? (
+        ) : riskReason || op.decision === "asked" ? (
           <Tooltip>
             <TooltipTrigger
               render={
                 <span
                   tabIndex={0}
-                  className="flex min-w-0 items-center rounded-sm text-fg-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className={cn(
+                    "flex min-w-0 items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    status.tone === "err" ? "text-destructive" : "text-fg-2"
+                  )}
                 />
               }
             >
               <StatusDot tone={status.tone === "off" ? "warn" : status.tone} />
               <span className="truncate">
                 {status.text}
-                <span className="text-warning">{` · ${copy.feed.reasonShort(riskReason)}`}</span>
+                {riskReason && <span className="text-warning">{` · ${copy.feed.reasonShort(riskReason)}`}</span>}
               </span>
             </TooltipTrigger>
-            <TooltipContent>{copy.guardReason[riskReason]}</TooltipContent>
+            <TooltipContent>
+              {[
+                op.decision === "asked" ? copy.feed.askedHint : null,
+                riskReason ? copy.guardReason[riskReason] : null,
+                op.reasonId && op.reasonId !== riskReason ? copy.guardReason[op.reasonId] : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </TooltipContent>
           </Tooltip>
         ) : (
           <span className="flex min-w-0 items-center text-fg-2">

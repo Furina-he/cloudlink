@@ -102,16 +102,34 @@ test.describe("P8c GitHub 归属与范围", () => {
     })
   }
 
-  test("P16c：范围核对超时区分离线，点击未选目标就地核对后回焦由用户再次点选，共用目录展示送达数量与可展开原因", async ({ page }) => {
+  test("P16c：范围核对超时保留已有送达且区分离线，点击未选目标就地核对后回焦由用户再次点选，共用目录展示精确计数与预览未送达提示", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await ready(page)
     await openServer(page, "github")
     await verifiedGithub(page)
-    // 1. 触发超时状态（保留登录有效与历史范围）
+
+    // 先验证完整状态下已送达目录包含 GitHub 资源（精确计数 > 0）
+    const deliveredBefore = await page.evaluate(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const dlvs = await ipc.listDeliveries()
+      return dlvs.filter((d) => d.status === "ok" && d.assetIds?.includes("ast_github")).map((d) => d.targetId)
+    })
+    expect(deliveredBefore.length).toBeGreaterThanOrEqual(1)
+    const permSection = page.locator('section[aria-labelledby="detail-permission"]')
+    await expect(permSection).toContainText(`已选 1 个目标 · 已送达 ${deliveredBefore.length} 个目录`)
+
+    // 1. Review #03：触发范围核对超时（partial + scope-timeout），保留登录有效、历史范围 AND 已有送达记录不得撤回！
     await fixture(page, { status: "partial", reasonId: "scope-timeout" })
     await page.getByRole("button", { name: "重新核对", exact: true }).click()
     await expect(page.getByText(/仓库范围核对超时/)).toBeVisible()
     await expect(page.getByText("登录有效", { exact: true })).toBeVisible()
+    const deliveredAfterTimeout = await page.evaluate(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const dlvs = await ipc.listDeliveries()
+      return dlvs.filter((d) => d.status === "ok" && d.assetIds?.includes("ast_github")).map((d) => d.targetId)
+    })
+    expect(deliveredAfterTimeout).toEqual(deliveredBefore)
+    await expect(permSection).toContainText(`已选 1 个目标 · 已送达 ${deliveredBefore.length} 个目录`)
 
     // 2. 切回列表页也看到「范围核对超时」而非「未登录」
     await back(page)
@@ -127,10 +145,30 @@ test.describe("P8c GitHub 归属与范围", () => {
     await expect(universalBtn).toHaveAttribute("aria-pressed", "false")
     await expect(universalBtn).toBeFocused()
 
-    // 4. 再次点击选择「通用目录」，显示「已选 X 个目标 · 已送达 Y 个目录」
+    // 4. 再次点击选择「通用目录」，精确校验已选 2 个目标且已送达目录数量增加
     await universalBtn.click()
     await expect(universalBtn).toHaveAttribute("aria-pressed", "true")
-    await expect(page.locator('section[aria-labelledby="detail-permission"]')).toContainText(/已选 \d+ 个目标 · 已送达 \d+ 个目录/)
+    const deliveredAfterAdd = await page.evaluate(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts")
+      const dlvs = await ipc.listDeliveries()
+      return new Set(dlvs.filter((d) => d.status === "ok" && d.assetIds?.includes("ast_github")).map((d) => d.unitId)).size
+    })
+    expect(deliveredAfterAdd).toBeGreaterThan(deliveredBefore.length)
+    await expect(permSection).toContainText(`已选 2 个目标 · 已送达 ${deliveredAfterAdd} 个目录`)
+
+    // 5. Review #06：?mock=shared 下共用目录未实际送达 Cloudflare，打开 Skill 预览切到通用目录 Windows 提示未送达而非「当前已发布的内容」
+    await ready(page, "?mock=shared")
+    await openServer(page, "cloudflare")
+    await expect(page.getByRole("button", { name: /共用目录尚未收到/ })).toBeVisible()
+    await page.keyboard.press("Control+\\")
+    const preview = page.getByRole("dialog", { name: "预览 Skill" })
+    await expect(preview).toBeVisible()
+    await preview.getByRole("combobox", { name: "Agent 与运行环境" }).click()
+    await page.getByRole("option", { name: /通用（Windows）/ }).click()
+    await expect(preview).toContainText(/尚未写入.*共用目录/)
+    await expect(preview).not.toContainText("当前已发布的内容")
+    await page.keyboard.press("Escape")
+
     expect(errors).toEqual([])
   })
 

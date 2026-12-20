@@ -13,6 +13,17 @@ use crate::ssh::managed::{self, ManagedHost};
 
 /// `envs` 由调用方按设置中的启用状态过滤。不可用环境仍保留原因行。
 pub fn compute_inclusions(assets: &[Asset], envs: &[EnvContext], targets: &[Target]) -> Vec<Inclusion> {
+    compute_inclusions_with_prior(assets, envs, targets, &BTreeSet::new())
+}
+
+/// P16c：`prior_delivered` 记录已成功送达的 `(asset_id, env_id, agent_key)`，用于仅在
+/// GitHub 仓库枚举超时且登录/Owner 仍一致时保留已有有效送达，而不放行新增目标。
+pub fn compute_inclusions_with_prior(
+    assets: &[Asset],
+    envs: &[EnvContext],
+    targets: &[Target],
+    prior_delivered: &BTreeSet<(String, crate::model::env::EnvId, String)>,
+) -> Vec<Inclusion> {
     let units: BTreeSet<_> = targets
         .iter()
         .filter(|target| target.enabled && envs.iter().any(|env| env.id == target.env_id))
@@ -30,7 +41,8 @@ pub fn compute_inclusions(assets: &[Asset], envs: &[EnvContext], targets: &[Targ
                 .iter()
                 .find(|env| &env.id == env_id)
                 .expect("unit has an environment");
-            let reason = reason_for(asset, env, agent_key, written_envs.contains(env_id));
+            let retained = prior_delivered.contains(&(asset.id().to_string(), env.id.clone(), agent_key.clone()));
+            let reason = reason_for(asset, env, agent_key, written_envs.contains(env_id), retained);
             result.push(Inclusion {
                 asset_id: asset.id().into(),
                 env_id: env_id.clone(),
@@ -72,7 +84,13 @@ fn managed_config_matches(assets: &[Asset], env: &EnvContext) -> bool {
         && fs::read_to_string(&path).is_ok_and(|text| text == expected)
 }
 
-fn reason_for(asset: &Asset, env: &EnvContext, agent_key: &str, managed_written: bool) -> Option<InclusionReasonId> {
+fn reason_for(
+    asset: &Asset,
+    env: &EnvContext,
+    agent_key: &str,
+    managed_written: bool,
+    prior_delivered: bool,
+) -> Option<InclusionReasonId> {
     use InclusionReasonId as Reason;
     if !asset.agent().agents.iter().any(|agent| agent == agent_key) {
         return Some(Reason::AgentOff);
@@ -91,7 +109,8 @@ fn reason_for(asset: &Asset, env: &EnvContext, agent_key: &str, managed_written:
             return Some(Reason::CliNotLoggedIn);
         }
         if cli.cli_provider == crate::model::asset::CliProvider::Github {
-            return (!cli.github_scope_ready(&env.id)).then_some(Reason::GithubScopeUnverified);
+            let ok = cli.github_scope_ready(&env.id) || (prior_delivered && cli.github_scope_retained(&env.id));
+            return (!ok).then_some(Reason::GithubScopeUnverified);
         }
         let account_matches = cli.account.as_deref().is_none_or(|bound| {
             state

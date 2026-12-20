@@ -142,6 +142,7 @@ export function buildMemoryIndex(): MemoryIndex {
 export function getMemoryOverview(): MemoryOverview {
   return {
     entries: [...db.memoryEntries].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    links: structuredClone(db.memoryLinks),
     index: buildMemoryIndex(),
     migration: db.memoryMigration,
     syncPending: false,

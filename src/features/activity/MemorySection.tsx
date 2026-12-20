@@ -133,7 +133,7 @@ function LegacyNoteRow({ note }: { note: AgentNote }) {
 export function MemorySection() {
   const overview = useMemoryStore((s) => s.overview)
   const entries = useMemoryStore((s) => s.entries)
-  const graph = useMemoryStore((s) => s.graph)
+  const links = useMemoryStore((s) => s.links)
   const maintaining = useMemoryStore((s) => s.maintaining)
   const notesByAsset = useNotesStore((s) => s.byAsset)
   const assetsById = useAssetStore((s) => s.byId)
@@ -153,27 +153,26 @@ export function MemorySection() {
 
   const relatedNamesByEntry = useMemo(() => {
     const map = new Map<string, string[]>()
-    if (!graph) return map
-    const nodeTitles = new Map(graph.nodes.map((n) => [n.key, n.title]))
-    for (const edge of graph.edges) {
-      if (edge.fromKind === "memory") {
-        const peer = nodeTitles.get(edge.toKey)
-        if (peer) {
-          const list = map.get(edge.fromId) ?? []
-          if (!list.includes(peer)) list.push(peer)
-          map.set(edge.fromId, list)
-        }
-      } else if (edge.toKind === "memory") {
-        const peer = nodeTitles.get(edge.fromKey)
-        if (peer) {
-          const list = map.get(edge.toId) ?? []
-          if (!list.includes(peer)) list.push(peer)
-          map.set(edge.toId, list)
-        }
-      }
+    const entryTitles = new Map(activeEntries.map((e) => [e.id, e.title]))
+    const add = (entryId: string, name?: string) => {
+      if (!name) return
+      const list = map.get(entryId) ?? []
+      if (!list.includes(name)) list.push(name)
+      map.set(entryId, list)
+    }
+    for (const entry of activeEntries) {
+      if (entry.projectId) add(entry.id, projectsById[entry.projectId]?.name)
+      if (entry.assetId) add(entry.id, assetsById[entry.assetId]?.name)
+      for (const aid of entry.assetIds) add(entry.id, assetsById[aid]?.name)
+    }
+    const resolvePeer = (kind: "project" | "asset" | "memory", id: string) =>
+      kind === "asset" ? assetsById[id]?.name : kind === "project" ? projectsById[id]?.name : entryTitles.get(id)
+    for (const link of links) {
+      if (link.fromKind === "memory") add(link.fromId, resolvePeer(link.toKind, link.toId))
+      if (link.toKind === "memory") add(link.toId, resolvePeer(link.fromKind, link.fromId))
     }
     return map
-  }, [graph])
+  }, [activeEntries, links, assetsById, projectsById])
 
   const advice = overview?.index.l2Advice
   const idx = overview?.index

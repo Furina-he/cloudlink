@@ -57,6 +57,7 @@ pub struct GuardStatus {
 #[ts(export, export_to = "guard.ts")]
 pub enum OperationDecision {
     Allowed,
+    Asked,
     Denied,
 }
 
@@ -164,6 +165,9 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reason_id: Option<GuardReasonId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub risk_reason_id: Option<GuardReasonId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub source: Option<OperationSource>,

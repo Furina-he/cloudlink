@@ -43,6 +43,8 @@ def run(arguments):
         )
     except subprocess.TimeoutExpired:
         fail("scope-timeout", "partial")
+    except (FileNotFoundError, PermissionError):
+        fail("cli-binary-missing")
     except (OSError, subprocess.SubprocessError):
         fail("offline")
     if len(result.stdout) > MAX_BYTES or len(result.stderr) > MAX_BYTES:

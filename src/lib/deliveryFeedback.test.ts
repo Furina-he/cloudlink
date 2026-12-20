@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { CompileStatus, Delivery, Inclusion, Target } from "@/bindings"
-import { assetDeliverySummary, countDeliveredForAsset, deliveryOutcome, sharingKeys, targetSyncOutcome } from "./deliveryFeedback"
+import { assetDeliverySummary, countDeliveredForAsset, deliveryOutcome, sharedDeliveryUndeliveredNote, sharingKeys, targetSyncOutcome } from "./deliveryFeedback"
 
 const target = (id: string, agentKey = id): Target => ({ id, envId: "windows", agent: "custom", agentKey, label: id, path: `C:\\test\\${id}`, enabled: true, detected: true })
 const inclusion = (t: Target, included = true): Inclusion => ({ assetId: "asset", envId: t.envId, agentKey: t.agentKey, included })
@@ -108,5 +108,23 @@ describe("P8 真实送达反馈", () => {
     // targetSyncOutcome 也按 assetIds 交集计数，不虚报未送达资源
     expect(targetSyncOutcome([universal], { inclusions, deliveries, statuses: [] }).resources).toBe(0)
     expect(targetSyncOutcome([antigravity], { inclusions, deliveries, statuses: [] }).resources).toBe(1)
+
+    // Review #06: sharedDeliveryUndeliveredNote 按 targetId 查找（即便 delivery.id 为 dlv_<targetId>），并覆盖交集为空的情况
+    const dlvWithBackendIds: Delivery[] = [
+      { ...delivery(claude, "ok", "unit-shared"), id: "dlv_t-claude", sharedAgentKeys: ["claude-code", "universal"], assetIds: ["other"], statusDetail: { id: "shared-selection-mismatch" } },
+      { ...delivery(universal, "ok", "unit-shared"), id: "dlv_t-uni", sharedAgentKeys: ["claude-code", "universal"], assetIds: ["other"], statusDetail: { id: "shared-selection-mismatch" } },
+      { ...delivery(antigravity, "ok", "unit-agy"), id: "dlv_t-agy", assetIds: ["asset", "other"] },
+    ]
+    const undeliveredNote = sharedDeliveryUndeliveredNote(asset, "Cloudflare", "windows", "universal", "通用目录", dlvWithBackendIds, targets)
+    expect(undeliveredNote).not.toBeNull()
+    expect(undeliveredNote).toContain("尚未写入")
+    expect(undeliveredNote).toContain("Claude Code")
+    expect(sharedDeliveryUndeliveredNote(asset, "Cloudflare", "windows", "antigravity", "Antigravity", dlvWithBackendIds, targets)).toBeNull()
+
+    // 共用目录交集完全为空（status: "missing" + shared-selection-mismatch，assetIds 省略）同样提示未送达
+    const emptyIntersection: Delivery[] = [
+      { ...delivery(universal, "missing", "unit-shared"), id: "dlv_t-uni", sharedAgentKeys: ["claude-code", "universal"], statusDetail: { id: "shared-selection-mismatch" } },
+    ]
+    expect(sharedDeliveryUndeliveredNote(asset, "Cloudflare", "windows", "universal", "通用目录", emptyIntersection, targets)).toContain("Claude Code")
   })
 })

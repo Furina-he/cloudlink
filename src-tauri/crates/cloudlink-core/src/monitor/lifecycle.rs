@@ -1001,7 +1001,9 @@ where
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::SshUnavailable);
             push_step(&mut steps, "inspect-remote", false, Some(code), t0);
-            status.state = if previous.is_some_and(|p| p.installed_version.is_some()) {
+            status.state = if previous.is_some_and(|p| {
+                p.installed_version.is_some() || p.state == ProbeLifecycleState::Unverified
+            }) {
                 ProbeLifecycleState::Unverified
             } else {
                 ProbeLifecycleState::Failed
@@ -1011,7 +1013,9 @@ where
         }
         Err(code) => {
             push_step(&mut steps, "inspect-remote", false, Some(code), t0);
-            status.state = if previous.is_some_and(|p| p.installed_version.is_some()) {
+            status.state = if previous.is_some_and(|p| {
+                p.installed_version.is_some() || p.state == ProbeLifecycleState::Unverified
+            }) {
                 ProbeLifecycleState::Unverified
             } else {
                 ProbeLifecycleState::Failed
@@ -1067,6 +1071,8 @@ where
 
     // P16a retry reconciliation: if a prior install/upgrade was interrupted or unverified,
     // check whether the remote managed probe has already switched to `target_version` and is healthy.
+    // If the remote managed service is already active but readback is uncertain (timeout/parse/unhealthy),
+    // stay `Unverified` instead of blindly overwriting or restarting an unknown running probe.
     let remote_managed_active = match scope {
         ProbeServiceScope::System => env.system_managed && env.system_active,
         ProbeServiceScope::User => env.user_managed && env.user_active,
@@ -1076,58 +1082,99 @@ where
         && previous.is_none_or(|p| {
             p.state != ProbeLifecycleState::Running || p.installed_version.as_deref() != Some(target_version)
         });
-    if should_reconcile
-        && let Ok(read_script) =
-            build_read_snapshot_script(scope).and_then(|script| on_pinned_host(Some(&env.host_identity), script))
-    {
+    if should_reconcile {
         let t_rec = Instant::now();
-        if let Ok(snap_out) = transport.run_remote(target, "sh -s", read_script.as_bytes(), Duration::from_secs(20))
-            && snap_out.exit_code == 0
-            && let Ok(report) = serde_json::from_slice::<ProbeHealthReport>(&snap_out.stdout)
-            && report
-                .host_identity
-                .as_deref()
-                .is_none_or(|id| id == env.host_identity)
-            && report.version == target_version
-            && report.arch == env.arch
-            && report.latest_sample.is_some()
-            && sample_is_fresh(&report)
-            && report.capabilities.listening_sockets == 0
-            && report
+        let unverified_hold = |steps: &mut Vec<MonitorStepRecord>, code: ProbeErrorCode| {
+            push_step(steps, "verify-readback", false, Some(code), t_rec);
+            let mut held = status.clone();
+            held.state = ProbeLifecycleState::Unverified;
+            held.arch = Some(env.arch);
+            if held.service_scope == ProbeServiceScope::None {
+                held.service_scope = scope;
+            }
+            if held.host_fingerprint.is_none() && code != ProbeErrorCode::ServerIdentityMismatch {
+                held.host_fingerprint = Some(env.host_identity.clone());
+            }
+            held.last_error = Some(error_info(
+                code,
+                "verify-readback",
+                total_steps_ms(steps),
+                None,
+                false,
+            ));
+            MonitorActionResult {
+                status: held,
+                steps: steps.clone(),
+            }
+        };
+        let read_script = match build_read_snapshot_script(scope)
+            .and_then(|script| on_pinned_host(Some(&env.host_identity), script))
+        {
+            Ok(s) => s,
+            Err(code) => return unverified_hold(&mut steps, code),
+        };
+        let snap_out = match transport.run_remote(target, "sh -s", read_script.as_bytes(), Duration::from_secs(20)) {
+            Ok(out) if out.exit_code == 0 => out,
+            Ok(out) => {
+                let code = classify_remote_error(&out, ProbeErrorCode::ReadbackFailed);
+                return unverified_hold(&mut steps, code);
+            }
+            Err(code) => return unverified_hold(&mut steps, code),
+        };
+        let report: ProbeHealthReport = match serde_json::from_slice(&snap_out.stdout) {
+            Ok(r) => r,
+            Err(_) => return unverified_hold(&mut steps, ProbeErrorCode::ReadbackFailed),
+        };
+        if report
+            .host_identity
+            .as_deref()
+            .is_some_and(|id| id != env.host_identity)
+        {
+            return unverified_hold(&mut steps, ProbeErrorCode::ServerIdentityMismatch);
+        }
+        if report.version == target_version && report.arch == env.arch {
+            if report.latest_sample.is_none() {
+                return unverified_hold(&mut steps, ProbeErrorCode::SampleEmpty);
+            }
+            if !sample_is_fresh(&report) || report.capabilities.listening_sockets != 0 {
+                return unverified_hold(&mut steps, ProbeErrorCode::HealthCheckFailed);
+            }
+            if report
                 .coverage
                 .as_ref()
                 .is_none_or(|c| c.retention_days == retention && c.budget_bytes == u64::from(budget) * 1024 * 1024)
-        {
-            push_step(&mut steps, "verify-readback", true, None, t_rec);
-            on_progress("activate-service", 3, &steps);
-            let verified_at = crate::time::now_rfc3339();
-            status.enabled = true;
-            status.retention_days = report.coverage.as_ref().map_or(retention, |c| c.retention_days);
-            status.budget_bytes = report
-                .coverage
-                .as_ref()
-                .map_or(u64::from(budget) * 1024 * 1024, |c| c.budget_bytes);
-            status.state = ProbeLifecycleState::Running;
-            status.service_scope = scope;
-            status.persistence = persistence_for(scope, &env);
-            status.installed_version = Some(report.version);
-            status.arch = Some(report.arch);
-            status.running_user = Some(report.capabilities.running_user.clone());
-            status.last_verified_at = Some(verified_at.clone());
-            status.last_sample_at = report.latest_sample.as_ref().map(|s| s.collected_at.clone());
-            status.last_sample = report.latest_sample;
-            status.docker_events_enabled =
-                report.capabilities.docker_events == crate::monitor_contract::ProbeCapabilityAvailability::Available;
-            status.docker_events_source = status.docker_events_enabled.then(|| "journald".into());
-            status.capabilities = Some(report.capabilities);
-            status.storage_bytes = Some(report.db_bytes);
-            status.source_db_id = report.source_db_id;
-            status.coverage = report.coverage;
-            status.history_preserved = false;
-            status.host_fingerprint = Some(env.host_identity);
-            status.last_error = None;
-            status.updated_at = verified_at;
-            return MonitorActionResult { status, steps };
+            {
+                push_step(&mut steps, "verify-readback", true, None, t_rec);
+                on_progress("activate-service", 3, &steps);
+                let verified_at = crate::time::now_rfc3339();
+                status.enabled = true;
+                status.retention_days = report.coverage.as_ref().map_or(retention, |c| c.retention_days);
+                status.budget_bytes = report
+                    .coverage
+                    .as_ref()
+                    .map_or(u64::from(budget) * 1024 * 1024, |c| c.budget_bytes);
+                status.state = ProbeLifecycleState::Running;
+                status.service_scope = scope;
+                status.persistence = persistence_for(scope, &env);
+                status.installed_version = Some(report.version);
+                status.arch = Some(report.arch);
+                status.running_user = Some(report.capabilities.running_user.clone());
+                status.last_verified_at = Some(verified_at.clone());
+                status.last_sample_at = report.latest_sample.as_ref().map(|s| s.collected_at.clone());
+                status.last_sample = report.latest_sample;
+                status.docker_events_enabled =
+                    report.capabilities.docker_events == crate::monitor_contract::ProbeCapabilityAvailability::Available;
+                status.docker_events_source = status.docker_events_enabled.then(|| "journald".into());
+                status.capabilities = Some(report.capabilities);
+                status.storage_bytes = Some(report.db_bytes);
+                status.source_db_id = report.source_db_id;
+                status.coverage = report.coverage;
+                status.history_preserved = false;
+                status.host_fingerprint = Some(env.host_identity);
+                status.last_error = None;
+                status.updated_at = verified_at;
+                return MonitorActionResult { status, steps };
+            }
         }
     }
 

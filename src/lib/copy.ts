@@ -480,7 +480,7 @@ export const copy = {
   } satisfies Record<GuardState, string>,
   guardDetail: GUARD_DETAIL,
 
-  decision: { allowed: "已放行", denied: "已拦下" } satisfies Record<
+  decision: { allowed: "已放行", asked: "已请求确认", denied: "已拦下" } satisfies Record<
     OperationDecision,
     string
   >,
@@ -2234,6 +2234,8 @@ export const copy = {
       p?.reason
         ? `CloudLink 已放行 Agent 在 ${v(p, "alias")} 上提交的 \`${v(p, "command")}\`（已标记风险）`
         : `CloudLink 已放行 Agent 在 ${v(p, "alias")} 上提交的 \`${v(p, "command")}\``,
+    "agent-op-asked": (p) =>
+      `已在 Claude Code 请求确认 ${v(p, "alias")} 上的 \`${v(p, "command")}\`（结果以客户端确认为准）`,
     "agent-op-denied": (p) =>
       p?.reason === "execution-consent-unverified"
         ? `无法核实单次许可，已暂停 ${v(p, "alias")} 上的 \`${v(p, "command")}\``
@@ -2306,6 +2308,14 @@ export const copy = {
       const retry = p?.retryable === "true" ? "可重试" : p?.retryable === "false" ? "需先处理问题" : ""
       const suffix = [stage && `阶段：${stage}`, code, retry].filter(Boolean).join(" · ")
       return suffix ? `在 ${v(p, "name")} 安装持续监测探针失败（${suffix}）` : `在 ${v(p, "name")} 安装持续监测探针失败`
+    },
+    "monitor-install-unverified": (p) => {
+      const stage = p?.stage ? (MONITOR_STAGE_LABEL[String(p.stage)] ?? String(p.stage)) : ""
+      const code = p?.errorCode ? String(p.errorCode) : ""
+      const suffix = [stage && `阶段：${stage}`, code].filter(Boolean).join(" · ")
+      return suffix
+        ? `在 ${v(p, "name")} 安装或切换持续监测探针后结果待核实（${suffix}）`
+        : `在 ${v(p, "name")} 安装或切换持续监测探针后结果待核实`
     },
     "monitor-upgraded": (p) => `已将 ${v(p, "name")} 的持续监测探针升级到 ${v(p, "version")}`,
     "monitor-rolled-back": (p) => {
@@ -2555,6 +2565,8 @@ export const copy = {
     assetFilter: "按资源筛选",
     allAssets: "全部资源",
     allowed: "已放行",
+    asked: "已请求确认",
+    askedHint: "Claude Code 端已弹出原生确认，当前记录仅表示发起请求，不包含用户在客户端内的最终选择与执行结果。",
     denied: "已拦截",
     unparsed: "未能解析，已放行",
     reasonShort: (id: GuardReasonId) =>
@@ -3572,6 +3584,8 @@ export const copy = {
       scopeSystem: "优先系统服务",
       scopeUser: "仅用户级服务",
       lastAttemptLabel: (stage: string) => `上次尝试失败 · ${stage}`,
+      settingsStateChangedTitle: (stateLabel: string) => `探针当前处于「${stateLabel}」，暂不能直接保存设置`,
+      settingsStateChangedHint: "后台同步或连接状态已变化，请先点击「立即核实」确认远端探针运行正常，再修改保留期；不会触发重复安装。",
       viewActivityLog: "查看活动日志",
       progressText: (step: number, total: number) => `安装中 ${step}/${total}`,
       verifyingText: "核实中…",

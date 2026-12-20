@@ -853,6 +853,23 @@ impl CliAsset {
                 })
         })
     }
+
+    /// Retains previously delivered targets when identity/owner remain consistent and only
+    /// repository enumeration timed out (`partial` / `scope-timeout`); never retains on `denied`.
+    pub fn github_scope_retained(&self, env_id: &EnvId) -> bool {
+        self.github.as_ref().is_some_and(|config| {
+            !config.migration_pending
+                && config.owner.as_ref().is_some_and(|owner| {
+                    config.env_states.get(env_id).is_some_and(|snapshot| {
+                        snapshot.status == super::github::GithubSnapshotStatus::Partial
+                            && snapshot.reason_id.as_deref() == Some("scope-timeout")
+                            && snapshot.last_complete_at.is_some()
+                            && snapshot.identity.is_some()
+                            && snapshot.owner.as_ref().is_some_and(|actual| actual.id == owner.id)
+                    })
+                })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

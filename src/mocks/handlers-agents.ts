@@ -15,9 +15,13 @@ function previewSkill(req: PreviewRequest) {
   let hasShared = false
   for (const t of matching) {
     const d = db.deliveries.find((x) => x.targetId === t.id)
-    if (d?.sharedAgentKeys && d.sharedAgentKeys.length > 1 && d.assetIds) {
-      hasShared = true
-      for (const id of d.assetIds) sharedAssetIds.add(id)
+    if (d?.sharedAgentKeys && d.sharedAgentKeys.length > 1) {
+      if (d.assetIds) {
+        hasShared = true
+        for (const id of d.assetIds) sharedAssetIds.add(id)
+      } else if (d.status !== "ok" || d.statusDetail?.id === "shared-selection-mismatch") {
+        hasShared = true
+      }
     }
   }
   if (hasShared) {

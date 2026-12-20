@@ -105,7 +105,7 @@ export type MemoryOrganizeReasonId = "index-near-line-limit" | "index-near-byte-
 /**
  * 桌面端共享记忆总览快照
  */
-export type MemoryOverview = { syncPending: boolean, entries: Array<MemoryEntry>, index: MemoryIndex, migration: MemoryMigrationStatus, };
+export type MemoryOverview = { syncPending: boolean, entries: Array<MemoryEntry>, links: Array<MemoryLink>, index: MemoryIndex, migration: MemoryMigrationStatus, };
 
 /**
  * 回退记忆修订请求

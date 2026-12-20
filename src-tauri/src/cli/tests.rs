@@ -721,3 +721,109 @@ fn cloudflare_checks_node_before_offering_install_or_detection() {
     // An unavailable node is not evidence of an outdated one.
     assert!(!detect(false, "").unwrap()[&EnvId::windows()].installed);
 }
+
+#[test]
+fn p16c_github_binary_missing_evicts_stale_path_cache_and_rediscovers() {
+    struct MovingGhRunner {
+        moved: AtomicBool,
+        uninstalled: AtomicBool,
+        discovers: std::sync::atomic::AtomicUsize,
+    }
+    impl Runner for MovingGhRunner {
+        fn run(&self, env: &EnvContext, query: &Query) -> Result<QueryOutput> {
+            let old_path = if env.is_windows() { "C:/old/gh.exe" } else { "/old/gh" };
+            let new_path = if env.is_windows() { "C:/new/gh.exe" } else { "/new/gh" };
+            match query {
+                Query::Discover { .. } => {
+                    self.discovers.fetch_add(1, Ordering::SeqCst);
+                    if self.uninstalled.load(Ordering::SeqCst) {
+                        Ok(QueryOutput::json(json!({ "installed": false })))
+                    } else {
+                        let p = if self.moved.load(Ordering::SeqCst) {
+                            new_path
+                        } else {
+                            old_path
+                        };
+                        Ok(QueryOutput::json(json!({ "installed": true, "path": p })))
+                    }
+                }
+                Query::Version { .. } => Ok(QueryOutput::json(json!({ "version": "2.60.0" }))),
+                Query::Github { path, .. } => {
+                    let active = if self.uninstalled.load(Ordering::SeqCst) {
+                        ""
+                    } else if self.moved.load(Ordering::SeqCst) {
+                        new_path
+                    } else {
+                        old_path
+                    };
+                    if path != active {
+                        return Ok(QueryOutput::json(json!({
+                            "status": "offline",
+                            "owners": [],
+                            "items": [],
+                            "reasonId": "cli-binary-missing"
+                        })));
+                    }
+                    Ok(QueryOutput::json(json!({
+                        "status": "complete",
+                        "identity": { "id": "U1", "login": "user", "host": "github.com" },
+                        "owner": { "id": "U1", "login": "user", "kind": "user" },
+                        "owners": [{ "id": "U1", "login": "user", "kind": "user" }],
+                        "items": [{
+                            "id": "repo:R1",
+                            "kind": "repo",
+                            "name": "user/demo",
+                            "ownerId": "U1",
+                            "defaultBranch": "main",
+                            "visibility": "private",
+                            "selected": false
+                        }]
+                    })))
+                }
+                _ => Err(AppError::ipc(IpcErrorId::CliCommandUnsupported)),
+            }
+        }
+        fn open_terminal(&self, _env: &EnvContext, _command: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let envs = vec![EnvContext::windows(&Paths::isolated_in(temp.path()))];
+    let runner = Arc::new(MovingGhRunner {
+        moved: AtomicBool::new(false),
+        uninstalled: AtomicBool::new(false),
+        discovers: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = Service::new(runner.clone());
+
+    // 1. Initial call discovers C:/old/gh.exe and caches it for 300s
+    let first = service.github_scope(&envs, "github.com", Some("user")).unwrap();
+    assert_eq!(
+        first.env_states[&EnvId::windows()].path.as_deref(),
+        Some("C:/old/gh.exe")
+    );
+    assert_eq!(runner.discovers.load(Ordering::SeqCst), 1);
+
+    // 2. Move gh to C:/new/gh.exe within 300s window: old path returns cli-binary-missing -> cache evicted -> rediscovered -> succeeds!
+    runner.moved.store(true, Ordering::SeqCst);
+    let second = service.github_scope(&envs, "github.com", Some("user")).unwrap();
+    assert_eq!(runner.discovers.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        second.env_states[&EnvId::windows()].path.as_deref(),
+        Some("C:/new/gh.exe")
+    );
+    assert_eq!(
+        second.config.env_states[&EnvId::windows()].status,
+        crate::model::github::GithubSnapshotStatus::Complete
+    );
+
+    // 3. Uninstall gh completely: cache evicted, rediscovery reports not installed -> installed=false & cli-not-installed
+    runner.uninstalled.store(true, Ordering::SeqCst);
+    let third = service.github_scope(&envs, "github.com", Some("user")).unwrap();
+    assert!(!third.env_states[&EnvId::windows()].installed);
+    assert_eq!(
+        third.config.env_states[&EnvId::windows()].reason_id.as_deref(),
+        Some("cli-not-installed")
+    );
+}

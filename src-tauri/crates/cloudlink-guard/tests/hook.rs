@@ -272,8 +272,9 @@ fn hook_response_asks_for_local_credentials_denies_runtime_tamper_and_redacts_se
     let records = fixture.records();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["assetId"], "ast-test");
-    assert_eq!(records[0]["decision"], "allowed");
+    assert_eq!(records[0]["decision"], "asked");
     assert_eq!(records[0]["reasonId"], "credential-read");
+    assert_eq!(records[0]["riskReasonId"], "credential-read");
     assert!(!records[0].to_string().contains("fixture-private"));
     assert!(records[0]["command"].as_str().unwrap().contains("[已隐藏]"));
     assert_eq!(records[1]["decision"], "denied");
@@ -338,6 +339,67 @@ fn p16f_local_cli_runs_heredocs_credentials_and_monotonic_entries_with_risk_audi
             && r["executionState"] == "succeeded"
             && r["reasonId"] == "firewall"
     }));
+}
+
+#[test]
+fn p16f_preflight_failure_still_audits_and_execution_failure_preserves_risk_reason() {
+    // 1. prepare() preflight failure (put with local path outside allowedRoots) must still write an audit record
+    let fixture = Fixture::new();
+    let outside = if cfg!(windows) {
+        "Z:/outside-allowed-root/secret.txt"
+    } else {
+        "/outside-allowed-root/secret.txt"
+    };
+    let put_out = fixture.run(
+        b"",
+        &["put", "--env", "windows", "--asset", "ast-test", "--", outside, "/srv/app/out.txt"],
+    );
+    assert_eq!(put_out.status.code(), Some(125));
+    let put_report: Value = serde_json::from_slice(&put_out.stderr).unwrap();
+    assert_eq!(put_report["state"], "failed");
+    assert_eq!(put_report["reasonId"], "execution-path-invalid");
+    let put_records = fixture.records();
+    assert_eq!(put_records.len(), 1, "preflight failure must be audited");
+    assert_eq!(put_records[0]["decision"], "allowed");
+    assert_eq!(put_records[0]["executionState"], "failed");
+    assert_eq!(put_records[0]["reasonId"], "execution-unavailable");
+
+    // 2. Execution spawn failure on a credential-read command preserves riskReasonId independently of reasonId
+    let broken_fixture = Fixture::new();
+    let manifest_path = broken_fixture.root.join("routes/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["resources"][0]["sshPath"] = broken_fixture
+        .root
+        .join("bin/missing-ssh-binary")
+        .to_string_lossy()
+        .into_owned()
+        .into();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let marker_path = broken_fixture.root.join("routes/.cloudlink.json");
+    let mut marker: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+    marker["manifestHash"] = runtime::digest(&manifest_bytes).into();
+    fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+
+    let fail_out = broken_fixture.run(
+        b"",
+        &["danger", "--env", "windows", "--asset", "ast-test", "--", "cat /srv/app/.env"],
+    );
+    assert_eq!(fail_out.status.code(), Some(125));
+    let fail_report: Value = serde_json::from_slice(&fail_out.stderr).unwrap();
+    assert_eq!(fail_report["state"], "failed");
+    assert_eq!(fail_report["reasonId"], "execution-unavailable");
+    assert_eq!(fail_report["riskReasonId"], "credential-read");
+    let fail_records = broken_fixture.records();
+    assert!(
+        fail_records.iter().any(|r| {
+            r["decision"] == "allowed"
+                && r["executionState"] == "failed"
+                && r["reasonId"] == "execution-unavailable"
+                && r["riskReasonId"] == "credential-read"
+        }),
+        "failed execution must retain riskReasonId alongside execution failure reasonId: {fail_records:?}"
+    );
 }
 
 #[test]

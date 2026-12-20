@@ -1029,10 +1029,17 @@ impl Backend {
             for t in matching_targets {
                 if let Some(d) = deliveries.iter().find(|d| d.target_id == t.id)
                     && d.shared_agent_keys.as_ref().is_some_and(|keys| keys.len() > 1)
-                    && let Some(asset_ids) = &d.asset_ids
                 {
-                    let set = ids.get_or_insert_with(BTreeSet::new);
-                    set.extend(asset_ids.iter().cloned());
+                    if let Some(asset_ids) = &d.asset_ids {
+                        let set = ids.get_or_insert_with(BTreeSet::new);
+                        set.extend(asset_ids.iter().cloned());
+                    } else if d.status != crate::model::delivery::DeliveryStatus::Ok
+                        || d.status_detail
+                            .as_ref()
+                            .is_some_and(|detail| detail.id == "shared-selection-mismatch")
+                    {
+                        ids.get_or_insert_with(BTreeSet::new);
+                    }
                 }
             }
             ids

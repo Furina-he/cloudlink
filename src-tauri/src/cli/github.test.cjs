@@ -29,6 +29,7 @@ def fake(args, **kwargs):
     if endpoint=='users/user': return reply(args,user)
     if endpoint.startswith('user/orgs?'): return reply(args,[org])
     if endpoint.startswith('user/repos?') and 'type=' in endpoint: return reply(args,code=1,stderr='HTTP 422: type cannot be combined with affiliation')
+    if MODE=='missing': raise FileNotFoundError(2, 'No such file or directory', '/isolated/gh')
     if MODE=='denied': return reply(args,code=1,stderr='403 '+MARKER)
     if MODE=='offline': return reply(args,code=1,stderr='error connecting to api.github.com')
     if MODE=='timeout': raise subprocess.TimeoutExpired(args,12)
@@ -136,6 +137,29 @@ for (const [name, bridge, options] of [
     assert.deepEqual(result.items,[]);
   });
 }
+
+test('Python missing gh binary reports cli-binary-missing rather than offline', () => {
+  const result = python('github-scope', 'acme', 'missing');
+  assert.equal(result.status, 'offline');
+  assert.equal(result.reasonId, 'cli-binary-missing');
+  assert.deepEqual(result.items, []);
+});
+
+test('Windows missing gh binary reports cli-binary-missing rather than offline', { skip: process.platform !== 'win32' }, () => {
+  const at = psSource.search(/\r?\ntry \{\r?\n  Update-ClPath\r?\n/);
+  assert.ok(at > 0);
+  const fake = `
+$clOperation='github-scope';$clProvider='github';$clBinary='D:/nonexistent-isolated/gh-missing.exe';$clAccount='acme';$clHost='github.com'
+function Get-ClSystemPath { @() }
+`;
+  const script = psSource.slice(0, at) + '\n' + fake + '\n' + psSource.slice(at);
+  const res = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { encoding:'utf8',timeout:8000,env:{...process.env,CLOUDLINK_HOME:'D:/isolated-github-bridge'} });
+  assert.equal(res.error, undefined);
+  const parsed = JSON.parse(res.stdout.split('__CLOUDLINK_CLI_METADATA__').at(-1).trim());
+  assert.equal(parsed.status, 'offline');
+  assert.equal(parsed.reasonId, 'cli-binary-missing');
+  assert.deepEqual(parsed.items, []);
+});
 
 test('Windows bridge injection accepts LF and CRLF checkouts', { skip: process.platform !== 'win32' }, () => {
   const lf = psSource.replace(/\r\n/g, '\n');

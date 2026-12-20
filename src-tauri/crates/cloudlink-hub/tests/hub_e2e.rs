@@ -249,6 +249,7 @@ fn sample_cloud(id: &str, provider: CliProvider, account: &str) -> CliAsset {
                         },
                     ],
                     checked_at: "2026-12-18T00:00:00Z".into(),
+                    last_complete_at: Some("2026-12-18T00:00:00Z".into()),
                     reason_id: None,
                 },
             );

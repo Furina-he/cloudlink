@@ -139,7 +139,33 @@ impl Backend {
             self.emit_guard_status()?;
             log::warn!("CloudLink guard policy could not be updated");
         }
-        let mut inclusions = deliver::compute_inclusions(&assets, &envs, &targets);
+        let prior_delivered: BTreeSet<(String, EnvId, String)> = {
+            let db = self.database()?;
+            let prev_deliveries = db.list_deliveries().unwrap_or_default();
+            let prev_inclusions = db.list_inclusions().unwrap_or_default();
+            let mut set = BTreeSet::new();
+            for delivery in &prev_deliveries {
+                if delivery.status != DeliveryStatus::Ok {
+                    continue;
+                }
+                let Some(target) = targets.iter().find(|t| t.id == delivery.target_id && t.enabled) else {
+                    continue;
+                };
+                if let Some(asset_ids) = &delivery.asset_ids {
+                    for asset_id in asset_ids {
+                        set.insert((asset_id.clone(), target.env_id.clone(), target.agent_key.clone()));
+                    }
+                } else {
+                    for inc in &prev_inclusions {
+                        if inc.included && inc.env_id == target.env_id && inc.agent_key == target.agent_key {
+                            set.insert((inc.asset_id.clone(), inc.env_id.clone(), inc.agent_key.clone()));
+                        }
+                    }
+                }
+            }
+            set
+        };
+        let mut inclusions = deliver::compute_inclusions_with_prior(&assets, &envs, &targets, &prior_delivered);
         plan.constrain_inclusions(&mut inclusions, &targets);
         // An exact generated file is necessary, but the user's other configuration can still override it.
         if !cfg!(test) {

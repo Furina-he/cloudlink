@@ -814,18 +814,18 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
         return
       }
       if (clustered) {
-        useMemoryStore.getState().resetGraphPositions()
-        useUIStore.getState().setMemoryViewport({
-          ...useUIStore.getState().memoryViewport,
-          autoFit: true,
-        })
+        simAnchorRef.current.clear()
+        simRef.current = []
+        useMemoryStore.getState().resetGraphPositions(next)
         return
       }
       simRef.current = buildSimNodes(layoutNodes, rawEdges, simAnchorRef.current)
       if (reducedMotion) {
-        runForceSettle(simRef.current, rawEdges, next, 150, localCenterKey)
+        const settleBudget = simRef.current.length > 120 ? 45 : undefined
+        const maxIter = simRef.current.length <= 80 ? 150 : simRef.current.length <= 200 ? 60 : 30
+        runForceSettle(simRef.current, rawEdges, next, maxIter, localCenterKey, settleBudget)
         const settled = new Map<string, Point>(simRef.current.map((s) => [s.key, { x: s.x, y: s.y }]))
-        useMemoryStore.getState().setGraphPositions(settled)
+        useMemoryStore.getState().setGraphPositions(settled, next)
         return
       }
       startMotion("layout", next)
@@ -838,7 +838,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
     simAnchorRef.current.clear()
     simRef.current = []
     useUIStore.getState().resetMemoryLayout()
-    useMemoryStore.getState().resetGraphPositions()
+    useMemoryStore.getState().resetGraphPositions(DEFAULT_MEMORY_LAYOUT)
     setSettingsOpen(false)
   }, [finishMotion])
 

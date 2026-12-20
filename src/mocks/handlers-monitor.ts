@@ -812,7 +812,11 @@ export const monitorHandlers: Record<string, (args: Record<string, unknown>) => 
       saveAndEmit(next)
       logActivity({
         kind: "monitor",
-        messageId: rolledBack ? "monitor-rolled-back" : "monitor-install-failed",
+        messageId: rolledBack
+          ? "monitor-rolled-back"
+          : isUnverified
+            ? "monitor-install-unverified"
+            : "monitor-install-failed",
         ok: false,
         assetId: server.id,
         durationMs,

@@ -241,4 +241,45 @@ describe("memory graph layout", () => {
     expect(many.labels.get("asset:hk")?.visible).toBe(true)
     expect(many.labels.get("memory:m1")?.visible).toBe(true)
   })
+
+  it("Review #08: length parameter visibly expands node and cluster spread", () => {
+    const nodes = [
+      mkNode("asset", "a1", "香港节点", { assetId: "a1" }),
+      mkNode("asset", "a2", "新加坡节点", { assetId: "a2" }),
+      mkNode("memory", "m1", "代理规则", { assetId: "a1" }),
+      mkNode("memory", "m2", "数据库备份", { assetId: "a2" }),
+    ]
+    const edges = [
+      mkEdge("e1", "memory:m1", "asset:a1"),
+      mkEdge("e2", "memory:m2", "asset:a2"),
+      mkEdge("e3", "asset:a1", "asset:a2"),
+    ]
+    const normal = layoutGraph(nodes, edges, undefined, undefined, { length: 1.0, repel: 1.0 })
+    const expanded = layoutGraph(nodes, edges, undefined, undefined, { length: 1.45, repel: 1.0 })
+    const span = (laid: typeof normal) => {
+      const xs = laid.nodes.map((n) => n.x)
+      const ys = laid.nodes.map((n) => n.y)
+      return Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys))
+    }
+    expect(span(expanded)).toBeGreaterThan(span(normal) * 1.15)
+  })
+
+  it("Review #09: handles 1000 memories within main-thread budget with finite coordinates", () => {
+    const nodes: MemoryGraphNode[] = []
+    const edges: MemoryGraphEdge[] = []
+    for (let a = 0; a < 5; a++) {
+      nodes.push(mkNode("asset", `a${a}`, `节点 ${a}`, { assetId: `a${a}` }))
+    }
+    for (let i = 0; i < 1000; i++) {
+      const assetId = `a${i % 5}`
+      nodes.push(mkNode("memory", `m${i}`, `知识条目 ${i}`, { assetId }))
+      edges.push(mkEdge(`e${i}`, `memory:m${i}`, `asset:${assetId}`))
+    }
+    const t0 = performance.now()
+    const laid = layoutGraph(nodes, edges)
+    const elapsed = performance.now() - t0
+    expect(laid.nodes).toHaveLength(1005)
+    expect(laid.nodes.every((n) => Number.isFinite(n.x) && Number.isFinite(n.y))).toBe(true)
+    expect(elapsed).toBeLessThan(500)
+  })
 })
