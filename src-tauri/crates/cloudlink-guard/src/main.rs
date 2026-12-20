@@ -76,7 +76,7 @@ fn record(root: &Path, env_id: &str, input: &Value, command: &str, decisions: &[
         }
         if let Some(reason_id) = decision.reason_id {
             item["reasonId"] = Value::String(reason_id.into());
-            if decision_str != "denied" && guard_rules::is_risk_reason(Some(reason_id)) {
+            if decision_str != "denied" && guard_rules::is_risk_reason(reason_id) {
                 item["riskReasonId"] = Value::String(reason_id.into());
             }
         }

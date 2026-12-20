@@ -312,7 +312,7 @@ fn audit(
     if let Some(reason) = detail {
         value["reasonId"] = map_guard_reason(reason).into();
     }
-    if let Some(risk) = risk_reason.filter(|r| guard_rules::is_risk_reason(Some(*r))) {
+    if let Some(risk) = risk_reason.filter(|r| guard_rules::is_risk_reason(r)) {
         value["riskReasonId"] = map_guard_reason(risk).into();
     }
     if let Ok(mut bytes) = serde_json::to_vec(&value) {
