@@ -639,7 +639,7 @@ fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
         .unwrap();
     {
         let mut st = x64_transport.state.lock().unwrap();
-        st.snapshot_fail = Some(ProbeErrorCode::SshTimeout);
+        st.snapshot_fail = Some(ProbeErrorCode::SshUnavailable);
         st.calls = 0;
     }
     let stayed_unverified = f
@@ -654,7 +654,7 @@ fn p16a_bundled_dual_arch_diagnostics_and_retry_reconciliation() {
     assert_eq!(stayed_unverified.status.state, ProbeLifecycleState::Unverified);
     assert_eq!(
         stayed_unverified.status.last_error.as_ref().unwrap().code,
-        ProbeErrorCode::SshTimeout
+        ProbeErrorCode::SshUnavailable
     );
     assert!(
         !stayed_unverified.steps.iter().any(|s| s.step == "transfer-binary"),

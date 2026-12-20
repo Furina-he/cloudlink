@@ -278,6 +278,7 @@ fn is_policy_denial_reason(reason: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audit(
     root: &Path,
     input: &Value,
