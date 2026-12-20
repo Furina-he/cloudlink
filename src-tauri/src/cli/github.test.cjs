@@ -30,7 +30,8 @@ def fake(args, **kwargs):
     if endpoint.startswith('user/orgs?'): return reply(args,[org])
     if endpoint.startswith('user/repos?') and 'type=' in endpoint: return reply(args,code=1,stderr='HTTP 422: type cannot be combined with affiliation')
     if MODE=='denied': return reply(args,code=1,stderr='403 '+MARKER)
-    if MODE=='offline': raise subprocess.TimeoutExpired(args,1)
+    if MODE=='offline': return reply(args,code=1,stderr='error connecting to api.github.com')
+    if MODE=='timeout': raise subprocess.TimeoutExpired(args,12)
     page=int(endpoint.rsplit('page=',1)[1])
     if MODE=='rate' and page==2: return reply(args,code=1,stderr='API rate limit exceeded '+MARKER)
     count=100 if page==1 and MODE in ('pages','rate','overflow') or MODE=='overflow' else 1
@@ -66,6 +67,8 @@ function ClFake {
   if ($endpoint -like 'user/orgs?*') { ConvertTo-Json -InputObject @($org) -Compress;return }
   if ($endpoint -like 'user/repos?*' -and $endpoint.Contains('type=')) {$global:LASTEXITCODE=1;Write-Error 'HTTP 422: type cannot be combined with affiliation' -ErrorAction Continue;return}
   if ($script:mode -eq 'denied') { $global:LASTEXITCODE=1; Write-Error '403 ${marker}' -ErrorAction Continue;return }
+  if ($script:mode -eq 'offline') { $global:LASTEXITCODE=1; Write-Error 'error connecting to api.github.com' -ErrorAction Continue;return }
+  if ($script:mode -eq 'timeout') { $script:clStarted = [DateTime]::UtcNow.AddSeconds(-40); Get-ClTimeout > $null; return }
   $page=[int]($endpoint -replace '^.*page=','')
   if ($script:mode -eq 'rate' -and $page -eq 2) { $global:LASTEXITCODE=1;Write-Error 'API rate limit exceeded ${marker}' -ErrorAction Continue;return }
   $count=if (($page -eq 1 -and $script:mode -in @('pages','rate','overflow')) -or $script:mode -eq 'overflow') {100} else {1}
@@ -117,6 +120,19 @@ for (const [name, bridge, options] of [
     const result=bridge('acme','overflow');
     assert.equal(result.status,'partial');
     assert.equal(result.reasonId,'pagination-incomplete');
+    assert.deepEqual(result.items,[]);
+  });
+  test(name+' scope timeout reports partial scope-timeout while keeping valid identity', options, () => {
+    const result=bridge('acme','timeout');
+    assert.equal(result.status,'partial');
+    assert.equal(result.reasonId,'scope-timeout');
+    assert.equal(result.identity.id,'U1');
+    assert.deepEqual(result.items,[]);
+  });
+  test(name+' offline failure reports offline explicitly rather than timeout', options, () => {
+    const result=bridge('acme','offline');
+    assert.equal(result.status,'offline');
+    assert.equal(result.reasonId,'offline');
     assert.deepEqual(result.items,[]);
   });
 }

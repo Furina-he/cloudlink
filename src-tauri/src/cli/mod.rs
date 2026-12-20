@@ -94,10 +94,13 @@ pub trait Runner: Send + Sync {
 #[derive(Default)]
 struct Cache {
     states: BTreeMap<(CliProvider, EnvId), CliEnvState>,
+    binaries: BTreeMap<(CliProvider, EnvId), (String, Option<String>, i64)>,
     catalogs: BTreeMap<(CliProvider, String), Vec<CliScopeItem>>,
     scope_errors: BTreeMap<(CliProvider, String), IpcErrorId>,
     github: BTreeMap<(String, String), crate::model::github::GithubScopeResult>,
 }
+
+const BINARY_CACHE_TTL_SECS: i64 = 300;
 
 pub struct Service {
     runner: Arc<dyn Runner>,
@@ -518,55 +521,146 @@ impl Service {
                 accounts: None,
                 checked_at: checked_at.clone(),
             };
+            let cached_binary = self
+                .cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.binaries.get(&(CliProvider::Github, env.id.clone())).cloned())
+                .filter(|(_, _, at)| {
+                    let now = crate::time::now_secs();
+                    *at <= now && now - *at < BINARY_CACHE_TTL_SECS
+                });
             let queried = (|| {
-                let discovery = json_output(&self.runner.run(
-                    env,
-                    &Query::Discover {
-                        provider: CliProvider::Github,
-                    },
-                )?)?;
-                if discovery["installed"] != true {
-                    return Err(AppError::ipc(IpcErrorId::CliCommandUnsupported));
-                }
-                let path = discovery["path"]
-                    .as_str()
-                    .filter(|path| valid_path(path, env))
-                    .ok_or_else(|| AppError::ipc(IpcErrorId::CliCommandUnsupported))?
-                    .to_string();
+                let (path, version, from_cache) = if let Some((path, version, _)) = cached_binary {
+                    (path, version, true)
+                } else {
+                    let discovery = json_output(&self.runner.run(
+                        env,
+                        &Query::Discover {
+                            provider: CliProvider::Github,
+                        },
+                    )?)?;
+                    if discovery["installed"] != true {
+                        return Err(AppError::ipc(IpcErrorId::CliCommandUnsupported));
+                    }
+                    let path = discovery["path"]
+                        .as_str()
+                        .filter(|path| valid_path(path, env))
+                        .ok_or_else(|| AppError::ipc(IpcErrorId::CliCommandUnsupported))?
+                        .to_string();
+                    let version = self
+                        .runner
+                        .run(
+                            env,
+                            &Query::Version {
+                                provider: CliProvider::Github,
+                                path: path.clone(),
+                            },
+                        )
+                        .ok()
+                        .and_then(|output| parse_version(&output.stdout));
+                    (path, version, false)
+                };
                 state.installed = true;
                 state.path = Some(path.clone());
-                state.version = self
-                    .runner
-                    .run(
-                        env,
-                        &Query::Version {
-                            provider: CliProvider::Github,
-                            path: path.clone(),
-                        },
-                    )
-                    .ok()
-                    .and_then(|output| parse_version(&output.stdout));
-                json_output(&self.runner.run(
+                state.version = version.clone();
+                let run_res = self.runner.run(
                     env,
                     &Query::Github {
-                        path,
+                        path: path.clone(),
                         host: host.clone(),
                         owner: owner_login.map(String::from),
                     },
-                )?)
+                );
+                let output = match run_res {
+                    Ok(out) => {
+                        if let Ok(mut cache) = self.cache.lock() {
+                            cache.binaries.insert(
+                                (CliProvider::Github, env.id.clone()),
+                                (path, version, crate::time::now_secs()),
+                            );
+                        }
+                        out
+                    }
+                    Err(err) if from_cache && err.is_ipc(IpcErrorId::CliCommandUnsupported) => {
+                        if let Ok(mut cache) = self.cache.lock() {
+                            cache.binaries.remove(&(CliProvider::Github, env.id.clone()));
+                        }
+                        let discovery = json_output(&self.runner.run(
+                            env,
+                            &Query::Discover {
+                                provider: CliProvider::Github,
+                            },
+                        )?)?;
+                        if discovery["installed"] != true {
+                            state.installed = false;
+                            state.path = None;
+                            state.version = None;
+                            return Err(AppError::ipc(IpcErrorId::CliCommandUnsupported));
+                        }
+                        let fresh_path = discovery["path"]
+                            .as_str()
+                            .filter(|p| valid_path(p, env))
+                            .ok_or_else(|| AppError::ipc(IpcErrorId::CliCommandUnsupported))?
+                            .to_string();
+                        let fresh_ver = self
+                            .runner
+                            .run(
+                                env,
+                                &Query::Version {
+                                    provider: CliProvider::Github,
+                                    path: fresh_path.clone(),
+                                },
+                            )
+                            .ok()
+                            .and_then(|o| parse_version(&o.stdout));
+                        state.path = Some(fresh_path.clone());
+                        state.version = fresh_ver.clone();
+                        let out = self.runner.run(
+                            env,
+                            &Query::Github {
+                                path: fresh_path.clone(),
+                                host: host.clone(),
+                                owner: owner_login.map(String::from),
+                            },
+                        )?;
+                        if let Ok(mut cache) = self.cache.lock() {
+                            cache.binaries.insert(
+                                (CliProvider::Github, env.id.clone()),
+                                (fresh_path, fresh_ver, crate::time::now_secs()),
+                            );
+                        }
+                        out
+                    }
+                    Err(err) => return Err(err),
+                };
+                json_output(&output)
             })();
-            let (mut snapshot, owners) =
-                match queried.and_then(|value| parse_github_snapshot(&value, &host, &checked_at)) {
-                    Ok(parsed) => parsed,
-                    Err(_) => (
+            let (mut snapshot, owners) = match queried
+                .and_then(|value| parse_github_snapshot(&value, &host, &checked_at))
+            {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let timed_out = matches!(
+                        &err,
+                        AppError::Ipc { id: IpcErrorId::CliScopeFailed, params }
+                            if matches!(params.get("reason"), Some(crate::model::ParamValue::Str(s)) if s == "scope-timeout")
+                    );
+                    (
                         GithubSnapshot {
-                            status: GithubSnapshotStatus::Offline,
+                            status: if timed_out {
+                                GithubSnapshotStatus::Partial
+                            } else {
+                                GithubSnapshotStatus::Offline
+                            },
                             identity: None,
                             owner: None,
                             repos: Vec::new(),
                             checked_at,
                             reason_id: Some(
-                                if state.installed {
+                                if timed_out {
+                                    "scope-timeout"
+                                } else if state.installed {
                                     "offline"
                                 } else {
                                     "cli-not-installed"
@@ -575,8 +669,9 @@ impl Service {
                             ),
                         },
                         Vec::new(),
-                    ),
-                };
+                    )
+                }
+            };
             if let Some(owner) = &snapshot.owner {
                 if owner_login.is_some_and(|login| !owner.login.eq_ignore_ascii_case(login))
                     || result.config.owner.as_ref().is_some_and(|known| known.id != owner.id)
@@ -826,6 +921,7 @@ fn parse_github_snapshot(
         .and_then(Value::as_str)
         .filter(|reason| {
             [
+                "scope-timeout",
                 "pagination-incomplete",
                 "invalid-metadata",
                 "permission-denied",

@@ -7,9 +7,22 @@ import { compileSkill } from "./lint"
 import { deriveRelations, withHidden } from "./relations"
 import { agentKeyOf, db, directoryMembers, draftToAsset, emitCompiled, emitDeliveries, fail, includedIn, logActivity, newId, now, physicalUnit, recompile, sleep } from "./state"
 
-/** 预览（F-204）：带 asset 时，这台服务器按「已列入」计算（2026-10-31 用户确认）；带 config 时预览全局内容草稿 */
+/** 预览（F-204 / P16c）：带 asset 时，这台服务器按「已列入」计算；共用物理目录的非草稿资源按实际交集送达清单计算 */
 function previewSkill(req: PreviewRequest) {
-  const list = includedIn(req.envId, req.agentKey)
+  let list = includedIn(req.envId, req.agentKey)
+  const matching = db.targets.filter((t) => t.enabled && t.envId === req.envId && t.agentKey === req.agentKey)
+  const sharedAssetIds = new Set<string>()
+  let hasShared = false
+  for (const t of matching) {
+    const d = db.deliveries.find((x) => x.targetId === t.id)
+    if (d?.sharedAgentKeys && d.sharedAgentKeys.length > 1 && d.assetIds) {
+      hasShared = true
+      for (const id of d.assetIds) sharedAssetIds.add(id)
+    }
+  }
+  if (hasShared) {
+    list = list.filter((a) => sharedAssetIds.has(a.id))
+  }
   const assets = req.asset ? [...list.filter((a) => a.id !== req.asset!.id), draftToAsset(req.asset)] : list
   return compileSkill(req.envId, req.agentKey, assets, req.config ?? db.skillConfig, db.settings, db.projects)
 }

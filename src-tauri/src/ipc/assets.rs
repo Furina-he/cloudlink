@@ -584,9 +584,11 @@ impl Backend {
         let epoch = self.reset_epoch.load(Ordering::SeqCst);
         if on && !affected_agent_keys.is_empty() {
             let snapshot = self.database()?.require_asset(asset_id)?;
-            // 仅在 CLI 当前未就绪时尝试重新检测一次；已就绪时直接分发，避免每次点击都阻塞在联网检测与二次发布上。
+            // 仅在 CLI 当前未就绪时尝试重新检测一次；已就绪或 GitHub 仅缺范围核对时不再偷偷重检，
+            // 避免点击分发目标时重复触发联网查询或越过前端的「先核对、再点选」交互（P16c）。
             if let Some(cli) = snapshot.as_cli()
-                && cli_distribute_block_reason(cli).is_some()
+                && let Some(block_reason) = cli_distribute_block_reason(cli)
+                && block_reason != "github-scope-unverified"
             {
                 self.detect_cli_environment(super::requests::CliRequest {
                     provider: cli.cli_provider,

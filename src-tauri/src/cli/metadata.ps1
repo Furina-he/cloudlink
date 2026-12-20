@@ -29,17 +29,56 @@ function Update-ClPath {
   } catch {}
 }
 function Get-ClTimeout {
-  $left = 25 - ([DateTime]::UtcNow - $clStarted).TotalSeconds
-  if ($left -le 0) { Throw-Cl 'cli-scope-failed' }
-  return [Math]::Max(1,[Math]::Min(8,[int]$left))
+  $left = 35 - ([DateTime]::UtcNow - $clStarted).TotalSeconds
+  if ($left -le 0) { Throw-Cl 'scope-timeout' }
+  return [Math]::Max(1,[Math]::Min(12,[int]$left))
 }
 function Clean-Cl($text) {
   if ($text -isnot [string]) { return '' }
   $text = $text -replace '[\x00-\x1f\x7f]',''
   return $text.Substring(0,[Math]::Min(128,$text.Length))
 }
+function Quote-ClArg([string]$arg) {
+  if ($arg -eq '') { return '""' }
+  if ($arg -notmatch '[\s"]') { return $arg }
+  $escaped = $arg -replace '(\\*)"','$1$1\"' -replace '(\\+)$','$1$1'
+  return '"' + $escaped + '"'
+}
 function Invoke-ClCapture([string[]]$arguments) {
-  Get-ClTimeout > $null
+  $timeoutSec = Get-ClTimeout
+  $cmdInfo = Get-Command -Name $clBinary -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($cmdInfo -and $cmdInfo.CommandType -eq 'Application' -and $cmdInfo.Source -and ($cmdInfo.Source -notmatch '\.(cmd|bat)$')) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $cmdInfo.Source
+    $psi.Arguments = (@($arguments | ForEach-Object { Quote-ClArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+      if (-not $proc.Start()) { Throw-Cl 'offline' }
+      $proc.StandardInput.Close()
+      $outTask = $proc.StandardOutput.ReadToEndAsync()
+      $errTask = $proc.StandardError.ReadToEndAsync()
+      if (-not $proc.WaitForExit($timeoutSec * 1000)) {
+        try { $proc.Kill() } catch {}
+        Throw-Cl 'scope-timeout'
+      }
+      $raw = $outTask.GetAwaiter().GetResult()
+      $err = $errTask.GetAwaiter().GetResult()
+      if (([Text.Encoding]::UTF8.GetByteCount($raw) + [Text.Encoding]::UTF8.GetByteCount($err)) -gt $clMaxBytes) {
+        Throw-Cl 'pagination-incomplete'
+      }
+      return @{code=$proc.ExitCode; raw=$raw; diagnostic=($err + $raw)}
+    } finally {
+      $proc.Dispose()
+    }
+  }
   $old = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   $stdout = [Text.StringBuilder]::new()
@@ -242,7 +281,7 @@ function Get-ClGithub {
       $result.owners=@($personal)+@($orgs)
     } else {
       if ($clAccount -cnotmatch $clGhOwner) { Throw-Cl 'invalid-owner' }
-      $owner=Project-ClGhOwner (Get-ClGhApi ('users/'+$clAccount))
+      $owner = if ($clAccount -ieq $identity.login) { $personal } else { Project-ClGhOwner (Get-ClGhApi ('users/'+$clAccount)) }
       if ($owner.kind -eq 'user' -and $owner.id -cne $identity.id) { Throw-Cl 'permission-denied' }
       $result.owner=$owner
       if ($owner.id -cne $personal.id) { $result.owners+=@($owner) }
@@ -253,8 +292,8 @@ function Get-ClGithub {
     if ($after.id -cne $identity.id -or $after.login -cne $identity.login) { Throw-Cl 'identity-changed' }
   } catch {
     $reason=$_.Exception.Message
-    $result.status=if ($reason -in @('permission-denied','identity-changed','invalid-owner')) { 'denied' } elseif ($reason -in @('pagination-incomplete','rate-limited','invalid-metadata','owner-changed','cli-scope-failed')) { 'partial' } else { 'offline' }
-    $result.reasonId=if ($reason -in @('permission-denied','identity-changed','invalid-owner','pagination-incomplete','rate-limited','invalid-metadata','owner-changed','offline')) { $reason } else { 'offline' }
+    $result.status=if ($reason -in @('permission-denied','identity-changed','invalid-owner')) { 'denied' } elseif ($reason -in @('scope-timeout','pagination-incomplete','rate-limited','invalid-metadata','owner-changed','cli-scope-failed')) { 'partial' } else { 'offline' }
+    $result.reasonId=if ($reason -in @('permission-denied','identity-changed','invalid-owner','scope-timeout','pagination-incomplete','rate-limited','invalid-metadata','owner-changed','offline')) { $reason } elseif ($reason -eq 'cli-scope-failed') { 'scope-timeout' } else { 'offline' }
     $result.items=@()
   }
   return $result

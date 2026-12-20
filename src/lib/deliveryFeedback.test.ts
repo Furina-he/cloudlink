@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { CompileStatus, Delivery, Inclusion, Target } from "@/bindings"
-import { countDeliveredForAsset, deliveryOutcome, sharingKeys, targetSyncOutcome } from "./deliveryFeedback"
+import { assetDeliverySummary, countDeliveredForAsset, deliveryOutcome, sharingKeys, targetSyncOutcome } from "./deliveryFeedback"
 
 const target = (id: string, agentKey = id): Target => ({ id, envId: "windows", agent: "custom", agentKey, label: id, path: `C:\\test\\${id}`, enabled: true, detected: true })
 const inclusion = (t: Target, included = true): Inclusion => ({ assetId: "asset", envId: t.envId, agentKey: t.agentKey, included })
@@ -83,5 +83,30 @@ describe("P8 真实送达反馈", () => {
     expect(deliveryOutcome("asset", ["a"], true, empty, []).complete).toBe(false)
     expect(targetSyncOutcome([a], empty)).toEqual({ resources: 0, problems: [] })
     expect(targetSyncOutcome([a], { ...empty, statuses: [blocked(a)] }).problems[0].id).toBe("compile-blocked")
+  })
+
+  it("P16c：共用目录选择不一致时分别统计已选目标数、已送达目录数、待送达标记与缺选成员", () => {
+    const claude: Target = { id: "t-claude", envId: "windows", agent: "claude-code", agentKey: "claude-code", label: "Claude Code", path: "C:\\shared", enabled: true, detected: true }
+    const universal: Target = { id: "t-uni", envId: "windows", agent: "universal", agentKey: "universal", label: "通用目录", path: "C:\\shared", enabled: true, detected: true }
+    const antigravity: Target = { id: "t-agy", envId: "windows", agent: "antigravity", agentKey: "antigravity", label: "Antigravity", path: "C:\\agy", enabled: true, detected: true }
+    const targets = [claude, universal, antigravity]
+    const asset = { id: "asset", agent: { agents: ["universal", "antigravity"], mode: "confirm-changes" as const } }
+    const inclusions = [inclusion(universal), inclusion(antigravity)]
+    const deliveries: Delivery[] = [
+      { ...delivery(claude, "ok", "unit-shared"), sharedAgentKeys: ["claude-code", "universal"], assetIds: ["other"], statusDetail: { id: "shared-selection-mismatch" } },
+      { ...delivery(universal, "ok", "unit-shared"), sharedAgentKeys: ["claude-code", "universal"], assetIds: ["other"], statusDetail: { id: "shared-selection-mismatch" } },
+      { ...delivery(antigravity, "ok", "unit-agy"), assetIds: ["asset", "other"] },
+    ]
+    const summary = assetDeliverySummary(asset, inclusions, deliveries, targets)
+    expect(summary.selectedCount).toBe(2)
+    expect(summary.deliveredDirCount).toBe(1)
+    expect(summary.undeliveredKeys.has("universal")).toBe(true)
+    expect(summary.undeliveredKeys.get("universal")).toContain("Claude Code")
+    expect(summary.undeliveredKeys.has("antigravity")).toBe(false)
+    expect(summary.sharedReasons).toHaveLength(1)
+    expect(summary.sharedReasons[0].missingNames).toContain("Claude Code")
+    // targetSyncOutcome 也按 assetIds 交集计数，不虚报未送达资源
+    expect(targetSyncOutcome([universal], { inclusions, deliveries, statuses: [] }).resources).toBe(0)
+    expect(targetSyncOutcome([antigravity], { inclusions, deliveries, statuses: [] }).resources).toBe(1)
   })
 })

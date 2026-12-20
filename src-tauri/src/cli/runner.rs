@@ -9,12 +9,13 @@ use crate::env::EnvContext;
 use crate::error::{AppError, Result};
 use crate::model::asset::CliProvider;
 use crate::model::misc::IpcErrorId;
+use crate::params;
 use crate::paths::Paths;
 use crate::proc::{self, Ended, RunOpts};
 
 const SENTINEL: &str = "__CLOUDLINK_CLI_METADATA__";
 const MAX_METADATA: u64 = 256 * 1024;
-const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Default for isolated sessions. It does not read real environment variables, profiles,
 /// credentials, or executable paths; tests replace it with a metadata fixture runner.
@@ -90,6 +91,12 @@ impl Runner for SystemRunner {
             },
         )
         .map_err(|_| AppError::ipc(IpcErrorId::CliScopeFailed))?;
+        if output.ended == Ended::TimedOut {
+            return Err(AppError::ipc_with(
+                IpcErrorId::CliScopeFailed,
+                params! { "reason" => "scope-timeout" },
+            ));
+        }
         if output.ended != Ended::Exited {
             return Err(AppError::ipc(IpcErrorId::CliScopeFailed));
         }

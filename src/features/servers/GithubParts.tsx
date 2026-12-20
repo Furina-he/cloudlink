@@ -50,7 +50,15 @@ export function GithubOwnerPicker({ owners, value, taken = [], onChange }: { own
 
 export function GithubSnapshotNote({ config, error, loading, onRetry }: { config?: GithubConfig; error?: IpcError | null; loading?: boolean; onRetry?: () => void }) {
   const problem = Object.values(config?.envStates ?? {}).find((snapshot) => snapshot && snapshot.status !== "complete")
-  const text = error ? ipcErrorText(error.id, error.params) : problem ? copy.github.status[problem.status] : config?.migrationPending ? copy.github.migrationPending : null
+  const text = error
+    ? ipcErrorText(error.id, error.params)
+    : problem
+      ? problem.reasonId === "scope-timeout"
+        ? copy.github.timeoutStatus
+        : copy.github.status[problem.status]
+      : config?.migrationPending
+        ? copy.github.migrationPending
+        : null
   if (!text) return null
   return (
     <Alert variant={error ? "destructive" : "default"}>

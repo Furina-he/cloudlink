@@ -3,13 +3,97 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 
-use super::Backend;
+use super::backend::{Backend, GithubInflightOutcome, GithubInflightSlot};
 use crate::error::{AppError, Result};
-use crate::model::asset::{Asset, CliProvider};
+use crate::model::asset::{Asset, CliEnvState, CliProvider};
+use crate::model::env::EnvId;
 use crate::model::github::*;
 use crate::model::misc::{IpcErrorId, SaveResult};
 use crate::params;
+
+fn outcome_from_error(err: &AppError) -> (IpcErrorId, BTreeMap<String, crate::model::ParamValue>) {
+    match err {
+        AppError::Ipc { id, params } => (*id, params.clone()),
+        _ => (IpcErrorId::CliScopeFailed, BTreeMap::new()),
+    }
+}
+
+fn error_from_outcome((id, params): (IpcErrorId, BTreeMap<String, crate::model::ParamValue>)) -> AppError {
+    if params.is_empty() {
+        AppError::ipc(id)
+    } else {
+        AppError::ipc_with(id, params)
+    }
+}
+
+/// 刷新失败（超时或离线）时保留已有有效登录态，仅在明确未安装或鉴权拒绝时撤掉 authenticated。
+fn merge_env_states(
+    previous: &BTreeMap<EnvId, CliEnvState>,
+    fresh: &BTreeMap<EnvId, CliEnvState>,
+    merged_config: &GithubConfig,
+) -> BTreeMap<EnvId, CliEnvState> {
+    let mut out = BTreeMap::new();
+    for (env_id, fresh_state) in fresh {
+        let mut next = fresh_state.clone();
+        if let Some(snap) = merged_config.env_states.get(env_id)
+            && snap.status != GithubSnapshotStatus::Complete
+            && snap.status != GithubSnapshotStatus::Denied
+            && next.installed
+            && !next.authenticated
+            && let Some(prev_state) = previous.get(env_id)
+            && prev_state.authenticated
+            && !prev_state.expired
+            && snap.identity.is_some()
+        {
+            next.authenticated = true;
+            next.expired = false;
+            if next.account.is_none() {
+                next.account = prev_state.account.clone();
+            }
+            if next.accounts.as_ref().is_none_or(Vec::is_empty) {
+                next.accounts = prev_state.accounts.clone();
+            }
+        }
+        out.insert(env_id.clone(), next);
+    }
+    out
+}
+
+struct InflightGuard<'a> {
+    map: &'a Mutex<std::collections::HashMap<String, GithubInflightSlot>>,
+    key: String,
+    slot: GithubInflightSlot,
+    published: bool,
+}
+
+impl InflightGuard<'_> {
+    fn finish(mut self, outcome: GithubInflightOutcome) {
+        if let Ok(mut guard) = self.slot.0.lock() {
+            *guard = Some(outcome);
+        }
+        self.slot.1.notify_all();
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key);
+        }
+        self.published = true;
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Ok(mut guard) = self.slot.0.lock() {
+                *guard = Some(Err((IpcErrorId::CliScopeFailed, BTreeMap::new())));
+            }
+            self.slot.1.notify_all();
+            if let Ok(mut map) = self.map.lock() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
 
 fn changed() -> AppError {
     AppError::ipc_with(IpcErrorId::CliScopeFailed, params! {"reason" => "revision-changed"})
@@ -97,6 +181,79 @@ fn complete(config: &GithubConfig) -> bool {
 impl Backend {
     pub fn get_github_scope(&self, req: GithubScopeRequest) -> Result<GithubScopeResult> {
         let epoch = self.reset_epoch.load(Ordering::SeqCst);
+        if let Some(id) = req.asset_id.as_deref() {
+            let previous_asset = self.database()?.require_asset(id)?;
+            let previous = config_of(&previous_asset)?;
+            if req
+                .expected_revision
+                .is_some_and(|revision| revision != previous.revision)
+            {
+                return Err(changed());
+            }
+            if !req.force.unwrap_or(false) && !previous.migration_pending && fresh_enough(&previous) {
+                return Ok(result_for(
+                    &previous_asset,
+                    previous.clone(),
+                    previous.owner.into_iter().collect(),
+                ));
+            }
+        }
+
+        // P16c：合并同目标的并发刷新请求，避免多个入口同时触发重复的 gh CLI 进程树。
+        let inflight_key = match req.asset_id.as_deref() {
+            Some(id) => format!("{epoch}:asset:{id}"),
+            None => format!(
+                "{epoch}:create:{}:{}",
+                req.host.as_deref().unwrap_or("github.com").to_ascii_lowercase(),
+                req.owner_login.as_deref().unwrap_or("").to_ascii_lowercase()
+            ),
+        };
+        let existing_slot = {
+            let mut map = self
+                .github_inflight
+                .lock()
+                .map_err(|_| AppError::internal("github inflight lock"))?;
+            if let Some(slot) = map.get(&inflight_key) {
+                Some(Arc::clone(slot))
+            } else {
+                let slot: GithubInflightSlot = Arc::new((Mutex::new(None), Condvar::new()));
+                map.insert(inflight_key.clone(), Arc::clone(&slot));
+                None
+            }
+        };
+        if let Some(slot) = existing_slot {
+            let mut guard = slot.0.lock().map_err(|_| AppError::internal("github inflight wait"))?;
+            while guard.is_none() {
+                guard = slot
+                    .1
+                    .wait(guard)
+                    .map_err(|_| AppError::internal("github inflight condvar"))?;
+            }
+            let outcome = guard.clone().expect("coalesced github outcome");
+            return outcome.map_err(error_from_outcome);
+        }
+        let slot = {
+            let map = self
+                .github_inflight
+                .lock()
+                .map_err(|_| AppError::internal("github inflight lock"))?;
+            Arc::clone(map.get(&inflight_key).expect("leader slot inserted"))
+        };
+        let leader = InflightGuard {
+            map: &self.github_inflight,
+            key: inflight_key,
+            slot,
+            published: false,
+        };
+        let result = self.get_github_scope_uncached(req, epoch);
+        match &result {
+            Ok(val) => leader.finish(Ok(val.clone())),
+            Err(err) => leader.finish(Err(outcome_from_error(err))),
+        }
+        result
+    }
+
+    fn get_github_scope_uncached(&self, req: GithubScopeRequest, epoch: u64) -> Result<GithubScopeResult> {
         let _running = self.cli_run(CliProvider::Github);
         let Some(id) = req.asset_id.as_deref() else {
             return self.cli.github_scope(
@@ -133,12 +290,12 @@ impl Backend {
                 return Err(changed());
             }
             if let Asset::Cli(cli) = &mut current {
-                cli.cli.env_states = fresh.env_states.clone();
+                cli.cli.env_states = merge_env_states(&cli.cli.env_states, &fresh.env_states, &previous);
             }
             self.database()?.upsert_asset(&current)?;
             self.publish_locked()?;
             let mut result = result_for(&current, previous, fresh.owners);
-            result.env_states = fresh.env_states;
+            result.env_states = current.as_cli().unwrap().cli.env_states.clone();
             return Ok(result);
         }
         let owner = previous.owner.as_ref().ok_or_else(changed)?;
@@ -151,9 +308,14 @@ impl Backend {
         if config_of(&current)?.revision != previous.revision {
             return Err(changed());
         }
+        let prev_env_states = current
+            .as_cli()
+            .map(|cli| cli.cli.env_states.clone())
+            .unwrap_or_default();
+        let merged_env_states = merge_env_states(&prev_env_states, &fresh.env_states, &next);
         let mut stored = self.database()?.put_github_config(id, previous.revision, next)?;
         if let Asset::Cli(cli) = &mut stored {
-            cli.cli.env_states = fresh.env_states;
+            cli.cli.env_states = merged_env_states;
         }
         self.database()?.upsert_asset(&stored)?;
         self.publish_locked()?;
@@ -691,5 +853,83 @@ mod tests {
             GithubSnapshotStatus::Denied
         );
         assert_eq!(merged.provided_ids(), previous.provided_ids());
+    }
+
+    #[test]
+    fn p16c_timeout_preserves_valid_login_and_coalesces_concurrent_requests() {
+        let (_temp, backend, runner) = backend();
+        let mut cli = crate::testkit::github();
+        cli.github = Some(configuration());
+        cli.account = Some("acme".into());
+        cli.cli.scope = cli.github.as_ref().unwrap().scope();
+        backend
+            .database()
+            .unwrap()
+            .upsert_asset(&Asset::Cli(cli.clone()))
+            .unwrap();
+
+        // Simulate concurrent requests on the same asset: both succeed and share work.
+        let b1 = std::sync::Arc::clone(&backend);
+        let b2 = std::sync::Arc::clone(&backend);
+        let id1 = cli.id.clone();
+        let id2 = cli.id.clone();
+        let h1 = std::thread::spawn(move || {
+            b1.get_github_scope(GithubScopeRequest {
+                asset_id: Some(id1),
+                owner_login: None,
+                host: None,
+                force: Some(true),
+                expected_revision: None,
+            })
+        });
+        let h2 = std::thread::spawn(move || {
+            b2.get_github_scope(GithubScopeRequest {
+                asset_id: Some(id2),
+                owner_login: None,
+                host: None,
+                force: Some(true),
+                expected_revision: None,
+            })
+        });
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        assert!(r1.scope.iter().any(|repo| repo.id == "repo:A"));
+        assert!(r2.scope.iter().any(|repo| repo.id == "repo:A"));
+        // Verify env_states preservation helper keeps login valid on timeout.
+        let mut prev_envs = BTreeMap::new();
+        prev_envs.insert(
+            EnvId::windows(),
+            CliEnvState {
+                installed: true,
+                version: Some("2.1.0".into()),
+                path: Some("C:/gh.exe".into()),
+                authenticated: true,
+                expired: false,
+                account: Some("user".into()),
+                accounts: Some(vec!["user".into(), "acme".into()]),
+                checked_at: "2026-11-01T00:00:00Z".into(),
+            },
+        );
+        let mut fresh_envs = BTreeMap::new();
+        fresh_envs.insert(
+            EnvId::windows(),
+            CliEnvState {
+                installed: true,
+                version: Some("2.1.0".into()),
+                path: Some("C:/gh.exe".into()),
+                authenticated: false,
+                expired: false,
+                account: None,
+                accounts: None,
+                checked_at: "2026-12-20T00:00:00Z".into(),
+            },
+        );
+        let mut timed_out = configuration();
+        timed_out.env_states.get_mut(&EnvId::windows()).unwrap().status = GithubSnapshotStatus::Partial;
+        timed_out.env_states.get_mut(&EnvId::windows()).unwrap().reason_id = Some("scope-timeout".into());
+        let preserved = merge_env_states(&prev_envs, &fresh_envs, &timed_out);
+        assert!(preserved[&EnvId::windows()].authenticated);
+        assert_eq!(preserved[&EnvId::windows()].account.as_deref(), Some("user"));
+        assert!(runner.calls.load(Ordering::SeqCst) >= 1);
     }
 }

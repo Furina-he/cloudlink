@@ -1,16 +1,16 @@
 // 全宽资源详情的公共部分：资料以查看为主，权限仍独立即时控制（P8 D6）。
 import { ChevronLeftIcon, ChevronRightIcon, InfoIcon } from "lucide-react"
-import { useEffect, useState, type ReactNode, type RefObject } from "react"
-import { useShallow } from "zustand/react/shallow"
+import { useEffect, useMemo, useState, type ReactNode, type RefObject } from "react"
 import type { Asset, Operation } from "@/bindings"
-import { ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
+import { FoldRow, ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
 import { Button } from "@/components/ui/button"
 import { Item } from "@/components/ui/item"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Trace } from "@/components/ui/trace"
 import { useAgentOptions } from "@/features/agents/agentKeys"
 import { copy } from "@/lib/copy"
-import { countDeliveredForAsset, useDeliveryStore } from "@/stores/deliveries"
+import { assetDeliverySummary } from "@/lib/deliveryFeedback"
+import { useDeliveryStore } from "@/stores/deliveries"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
 import { selectAssetRemoteSummary, useRemoteStore } from "@/stores/remote"
@@ -70,28 +70,29 @@ export function DetailTitle({ mark, name, nameControl, handle, titleRef, actions
   )
 }
 
-function useSyncedCount(asset: Asset): number {
-  const targets = useTargetStore((s) => s.targets)
-  const statuses = useSkillStore((s) => s.statusByKey)
-  return useDeliveryStore(useShallow((s) => countDeliveredForAsset(asset.id, s.inclusions, Object.values(s.byId), targets, Object.values(statuses))))
-}
-
 export function PermissionGroup({ asset, problems }: { asset: Asset; problems?: ReactNode }) {
   const { known, agents } = useAgentOptions()
-  const synced = useSyncedCount(asset)
   const targets = useTargetStore((state) => state.targets)
   const deliveries = useDeliveryStore((state) => state.byId)
+  const inclusions = useDeliveryStore((state) => state.inclusions)
+  const statuses = useSkillStore((state) => state.statusByKey)
   const remoteOverview = useRemoteStore((state) => state.overview)
   const [remoteDialogOpen, setRemoteDialogOpen] = useState(false)
-  const sharedProblems = new Map<string, string>()
-  for (const delivery of Object.values(deliveries)) {
-    if (delivery.statusDetail?.id !== "shared-selection-mismatch" || delivery.assetIds?.includes(asset.id)) continue
-    const target = targets.find((item) => item.id === delivery.targetId && item.enabled && asset.agent.agents.includes(item.agentKey))
-    if (!target) continue
-    const names = targets.filter((item) => item.enabled && item.envId === target.envId && delivery.sharedAgentKeys?.includes(item.agentKey)).map((item) => item.agent === "custom" ? item.label : copy.agent[item.agent]).join("、")
-    sharedProblems.set(`${delivery.envId}|${delivery.unitId ?? delivery.targetId}`, copy.deliveryFeedback.envReason(copy.env.long(delivery.envId), copy.detail.rows.sharedUnavailableHint(names)))
-  }
-  const selected = agents.some((agent) => asset.agent.agents.includes(agent.key))
+  const { selectedCount, deliveredDirCount, sharedReasons } = useMemo(
+    () =>
+      assetDeliverySummary(
+        asset,
+        inclusions,
+        Object.values(deliveries),
+        targets,
+        Object.values(statuses)
+      ),
+    [asset, inclusions, deliveries, targets, statuses]
+  )
+  const agentsHint =
+    selectedCount > 0
+      ? copy.detail.rows.agentsSelectedDelivered(selectedCount, deliveredDirCount)
+      : copy.detail.rows.agentsSynced(0)
   const remoteEnabled = Boolean(remoteOverview?.config.enabled)
   const remoteSummary = remoteEnabled
     ? selectAssetRemoteSummary(remoteOverview?.clients ?? [], asset.id)
@@ -100,7 +101,7 @@ export function PermissionGroup({ asset, problems }: { asset: Asset; problems?: 
     <>
       <ListGroup id="detail-permission" title={copy.detail.groups.permission}>
         <PrefRow label={copy.detail.rows.mode} labelId="detail-mode-label" hint={copy.row.modeShort[asset.agent.mode]}><ModeToggle asset={asset} labelledBy="detail-mode-label" /></PrefRow>
-        <PrefRow label={copy.detail.rows.agents} labelId="detail-agents-label" hint={selected && synced === 0 ? copy.detail.rows.selectedNotSynced : copy.detail.rows.agentsSynced(synced)}>
+        <PrefRow label={copy.detail.rows.agents} labelId="detail-agents-label" hint={agentsHint}>
           {agents.length > 0 ? <AgentPicker asset={asset} agents={agents} compact labelledBy="detail-agents-label" /> : known ? <Button variant="link" size="xs" className="h-auto p-0" onClick={() => useUIStore.getState().setView("agents")}>{copy.agentSection.goAgents}</Button> : null}
         </PrefRow>
         {remoteEnabled && remoteSummary && (
@@ -113,7 +114,20 @@ export function PermissionGroup({ asset, problems }: { asset: Asset; problems?: 
             </Button>
           </PrefRow>
         )}
-        {[...sharedProblems].map(([key, reason]) => <ProblemRow key={key} title={copy.detail.rows.sharedUnavailable} reason={reason} />)}
+        {sharedReasons.length > 0 && (
+          <FoldRow
+            label={copy.detail.rows.sharedUnavailable}
+            hint={copy.detail.rows.sharedViewReason}
+          >
+            {sharedReasons.map((item) => (
+              <ProblemRow
+                key={item.key}
+                title={copy.env.long(item.envId)}
+                reason={copy.detail.rows.sharedPendingMissing(item.sharedNames, item.missingNames)}
+              />
+            ))}
+          </FoldRow>
+        )}
         {problems}
       </ListGroup>
       {remoteDialogOpen && <RemoteAssetGrantDialog asset={asset} onClose={() => setRemoteDialogOpen(false)} />}

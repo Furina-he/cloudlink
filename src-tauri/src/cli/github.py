@@ -28,10 +28,10 @@ def fail(reason, status="offline"):
 
 
 def timeout():
-    left = 25 - (time.monotonic() - STARTED)
+    left = 35 - (time.monotonic() - STARTED)
     if left <= 0:
-        fail("pagination-incomplete", "partial")
-    return min(left, 8)
+        fail("scope-timeout", "partial")
+    return min(left, 12)
 
 
 def run(arguments):
@@ -41,6 +41,8 @@ def run(arguments):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=timeout(), check=False,
         )
+    except subprocess.TimeoutExpired:
+        fail("scope-timeout", "partial")
     except (OSError, subprocess.SubprocessError):
         fail("offline")
     if len(result.stdout) > MAX_BYTES or len(result.stderr) > MAX_BYTES:
@@ -151,7 +153,7 @@ def github_scope():
         else:
             if not OWNER.fullmatch(ACCOUNT):
                 fail("invalid-owner", "denied")
-            owner = project_owner(api("users/" + ACCOUNT))
+            owner = personal if ACCOUNT.lower() == current["login"].lower() else project_owner(api("users/" + ACCOUNT))
             if owner["kind"] == "user" and owner["id"] != current["id"]:
                 fail("permission-denied", "denied")
             result["owner"] = owner

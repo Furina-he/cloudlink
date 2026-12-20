@@ -352,6 +352,39 @@ export function selectCliAccount(asset: Pick<CliAsset, "cli" | "account">): stri
   return ready && (asset.account ?? ready.account)
 }
 
+/** GitHub 登录有效但范围尚未完整核对时，提取具体异常分类（超时 / 部分 / 离线 / 权限不足） */
+export type GithubScopeProblemKind = "timeout" | "partial" | "offline" | "denied"
+
+export function selectGithubScopeProblem(
+  asset: Pick<CliAsset, "cliProvider" | "cli" | "github">
+): { kind: GithubScopeProblemKind; reasonId?: string } | null {
+  if (asset.cliProvider !== "github") return null
+  const readyEnvs = (Object.entries(asset.cli.envStates) as [EnvId, CliEnvState | undefined][])
+    .filter(([, state]) => state && cliEnvStatus(state) === "ready")
+    .sort(([a], [b]) => (a === "windows" ? -1 : b === "windows" ? 1 : a.localeCompare(b)))
+  if (readyEnvs.length === 0) return null
+  const envStates = asset.github?.envStates ?? {}
+  if (
+    asset.github?.owner &&
+    !asset.github.migrationPending &&
+    readyEnvs.some(([envId]) => {
+      const snap = envStates[envId]
+      return snap?.status === "complete" && !!snap.identity && snap.owner?.id === asset.github?.owner?.id
+    })
+  ) {
+    return null
+  }
+  for (const [envId] of readyEnvs) {
+    const snap = envStates[envId]
+    if (!snap || snap.status === "complete") continue
+    if (snap.reasonId === "scope-timeout") return { kind: "timeout", reasonId: snap.reasonId }
+    if (snap.status === "denied") return { kind: "denied", reasonId: snap.reasonId }
+    if (snap.status === "offline") return { kind: "offline", reasonId: snap.reasonId }
+    return { kind: "partial", reasonId: snap.reasonId }
+  }
+  return null
+}
+
 /**
  * 资源能否分发给新的 Agent（F-303 AC1）。纯函数，单元测试见 assets.test.ts。
  * 服务器：只用密码排在最前，改用密钥登录会顺带重新测试连接。云平台：至少一个运行环境已就绪

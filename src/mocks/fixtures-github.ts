@@ -7,8 +7,19 @@ export const githubOwners: GithubOwner[] = [
 ]
 
 const parameter = new URLSearchParams(window.location.search).get("github")
-export const githubFixture = {
-  status: (["partial", "offline", "denied"].includes(parameter ?? "") ? parameter : "complete") as GithubSnapshotStatus,
+export const githubFixture: {
+  status: GithubSnapshotStatus
+  reasonId?: string
+  extra: boolean
+  renamed: boolean
+  transferred: boolean
+} = {
+  status: (parameter === "timeout"
+    ? "partial"
+    : ["partial", "offline", "denied"].includes(parameter ?? "")
+      ? parameter
+      : "complete") as GithubSnapshotStatus,
+  reasonId: parameter === "timeout" ? "scope-timeout" : undefined,
   extra: parameter === "new",
   renamed: parameter === "renamed",
   transferred: parameter === "transferred",

@@ -22,6 +22,7 @@ import { cliEnvStatus, selectCanDistribute, selectCliAccount, selectCliProblem }
 import { useCliStore } from "@/stores/cli"
 import { emptyGithubScope, useGithubStore } from "@/stores/github"
 import { selectInclusionsByAsset, useDeliveryStore } from "@/stores/deliveries"
+import { useTargetStore } from "@/stores/targets"
 import { useUIStore } from "@/stores/ui"
 import { serverActions } from "./actions"
 import { useLinkedAliases } from "./cliSummary"
@@ -40,6 +41,8 @@ import { CompileSummary, useInclusionProblems } from "./InspectorParts"
 function CliPreview({ asset, control, dirty }: { asset: CliAsset; control: Control<CliFormValues>; dirty: boolean }) {
   const values = useWatch({ control }) as CliFormValues
   const inclusions = useDeliveryStore(useShallow((s) => selectInclusionsByAsset(s.inclusions, asset.id)))
+  const deliveriesById = useDeliveryStore((s) => s.byId)
+  const targets = useTargetStore((s) => s.targets)
   const own = detailFileOf(asset.handle)
   return (
     <PreviewSheet
@@ -49,7 +52,17 @@ function CliPreview({ asset, control, dirty }: { asset: CliAsset; control: Contr
       defaultFile={own}
       note={(target) => {
         const inc = inclusions.find((i) => i.envId === target.envId && i.agentKey === target.agentKey)
-        if (inc?.included) return null
+        if (inc?.included) {
+          const matchedTarget = targets.find((t) => t.enabled && t.envId === target.envId && t.agentKey === target.agentKey)
+          const dlv = matchedTarget ? deliveriesById[matchedTarget.id] : undefined
+          if (dlv?.sharedAgentKeys && dlv.sharedAgentKeys.length > 1 && dlv.assetIds && !dlv.assetIds.includes(asset.id)) {
+            const missing = targets
+              .filter((t) => t.enabled && t.envId === target.envId && dlv.sharedAgentKeys!.includes(t.agentKey) && !asset.agent.agents.includes(t.agentKey))
+              .map((t) => (t.agent === "custom" ? t.label : copy.agent[t.agent]))
+            if (missing.length > 0) return copy.preview.sharedNotDelivered(asset.name, target.label, [...new Set(missing)].join("、"))
+          }
+          return null
+        }
         const reason = inc?.reason ? copy.inclusionReason[inc.reason.id](inc.reason.params) : copy.inclusionReason["agent-off"](undefined)
         return copy.preview.notIncluded(asset.name, target.label, reason)
       }}

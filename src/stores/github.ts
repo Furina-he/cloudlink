@@ -24,7 +24,7 @@ interface GithubState {
 
 export const useGithubStore = create<GithubState>()((set, get) => {
   const versions = new Map<string, number>()
-  const inflight = new Map<string, { signature: string; version: number; promise: Promise<GithubScopeResult | null> }>()
+  const inflight = new Map<string, { signature: string; force: boolean; version: number; promise: Promise<GithubScopeResult | null> }>()
   const next = (key: string) => {
     const version = (versions.get(key) ?? 0) + 1
     versions.set(key, version)
@@ -36,14 +36,15 @@ export const useGithubStore = create<GithubState>()((set, get) => {
     byKey: {},
     load: (request) => {
       const key = githubQueryKey(request)
+      const force = Boolean(request.force)
       const signature = JSON.stringify([request.assetId, request.host, request.ownerLogin, request.expectedRevision])
       const current = inflight.get(key)
-      if (!request.force && current?.signature === signature) return current.promise
+      if (current && current.signature === signature && (current.force || !force)) return current.promise
       const version = next(key)
       patch(key, { loading: true, error: null })
       const work = (async () => {
       try {
-        const result = await ipc.getGithubScope({ ...request, force: request.force ?? false })
+        const result = await ipc.getGithubScope({ ...request, force })
         if (versions.get(key) !== version) return null
         // Legacy migration can split one record into multiple verified owner resources.
         // Refresh the complete asset list rather than overwriting only the original row.
@@ -67,7 +68,7 @@ export const useGithubStore = create<GithubState>()((set, get) => {
       }
       })()
       const promise = work.finally(() => { if (inflight.get(key)?.version === version) inflight.delete(key) })
-      inflight.set(key, { signature, version, promise })
+      inflight.set(key, { signature, force, version, promise })
       return promise
     },
     save: async (request) => {

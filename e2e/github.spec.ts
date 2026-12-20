@@ -40,6 +40,7 @@ async function fixture(
   page: Page,
   patch: {
     status?: GithubSnapshotStatus
+    reasonId?: string
     extra?: boolean
     renamed?: boolean
     transferred?: boolean
@@ -88,7 +89,11 @@ test.describe("P8c GitHub 归属与范围", () => {
       await expect(page.getByText("登录有效", { exact: true })).toBeVisible()
       await expect(page.getByRole("button", { name: "重新核对", exact: true })).toHaveCount(1)
       await expect(page.getByRole("button", { name: "去登录", exact: true })).toHaveCount(0)
-      await expect(page.getByRole("button", { name: "将 GitHub 分发给 通用目录", exact: true })).toBeDisabled()
+      // P16c：登录有效且仅缺范围核对时，未选目标可点击以触发就地范围重查，但不自动勾选
+      const unselectedTarget = page.getByRole("button", { name: "将 GitHub 分发给 通用目录", exact: true })
+      await expect(unselectedTarget).toBeEnabled()
+      await unselectedTarget.click()
+      await expect(unselectedTarget).toHaveAttribute("aria-pressed", "false")
       const after = await github(page)
       expect(after.cli.envStates.windows?.authenticated).toBe(true)
       expect(after.agent.agents).toEqual(before.agent.agents)
@@ -96,6 +101,38 @@ test.describe("P8c GitHub 归属与范围", () => {
       expect(after.cli.scope.filter((repo) => repo.selected).map((repo) => repo.id)).toEqual(before.cli.scope.filter((repo) => repo.selected).map((repo) => repo.id))
     })
   }
+
+  test("P16c：范围核对超时区分离线，点击未选目标就地核对后回焦由用户再次点选，共用目录展示送达数量与可展开原因", async ({ page }) => {
+    const errors = collectConsoleErrors(page)
+    await ready(page)
+    await openServer(page, "github")
+    await verifiedGithub(page)
+    // 1. 触发超时状态（保留登录有效与历史范围）
+    await fixture(page, { status: "partial", reasonId: "scope-timeout" })
+    await page.getByRole("button", { name: "重新核对", exact: true }).click()
+    await expect(page.getByText(/仓库范围核对超时/)).toBeVisible()
+    await expect(page.getByText("登录有效", { exact: true })).toBeVisible()
+
+    // 2. 切回列表页也看到「范围核对超时」而非「未登录」
+    await back(page)
+    const ghRow = row(page, "github").locator("..")
+    await expect(ghRow).toContainText("范围核对超时")
+    await openServer(page, "github")
+
+    // 3. 恢复正常后点击未选目标：先就地核对并把焦点放回原目标，不自动选中；再次点击才真正选中
+    await fixture(page, { status: "complete", reasonId: undefined })
+    const universalBtn = page.getByRole("button", { name: "将 GitHub 分发给 通用目录", exact: true })
+    await universalBtn.click()
+    await expect(page.getByText(/已核对仓库范围，请再次点击选择/)).toBeVisible()
+    await expect(universalBtn).toHaveAttribute("aria-pressed", "false")
+    await expect(universalBtn).toBeFocused()
+
+    // 4. 再次点击选择「通用目录」，显示「已选 X 个目标 · 已送达 Y 个目录」
+    await universalBtn.click()
+    await expect(universalBtn).toHaveAttribute("aria-pressed", "true")
+    await expect(page.locator('section[aria-labelledby="detail-permission"]')).toContainText(/已选 \d+ 个目标 · 已送达 \d+ 个目录/)
+    expect(errors).toEqual([])
+  })
 
   test("旧手选核实owner后仍manual，四列表区分登录身份且不扩第三个仓库", async ({
     page,

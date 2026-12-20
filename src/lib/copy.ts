@@ -917,6 +917,15 @@ export const copy = {
       offline: "暂时无法连接 GitHub，保留上次范围；重新核对前不能新增。",
       denied: "当前登录身份无法完整访问此归属，保留上次范围；重新核对前不能新增。",
     },
+    timeoutStatus: "仓库范围核对超时。已保留上次的仓库列表和分发选择。重新核对后可新增分发目标。",
+    rowState: {
+      timeout: "范围核对超时",
+      partial: "部分结果",
+      offline: "无法刷新",
+      denied: "权限不足",
+    },
+    recheckToSelectTip: "点击重新核对仓库范围，成功后可选择新目标",
+    recheckDoneClickAgain: (agentLabel: string) => `已核对仓库范围，请再次点击选择 ${agentLabel}`,
     migrationPending: "旧的手选范围已保留。需要完整核对仓库归属后才能自动跟随。",
     legacyOwnerMismatch: "旧选择包含不属于此归属的仓库，不能合并到这里。请先完整核对各仓库归属。",
     expansionBlocked: "仓库没有完整核对，暂时不能扩大范围。可以取消已有选择或切为手动保留已知范围。",
@@ -1121,9 +1130,14 @@ export const copy = {
       mode: "执行模式",
       agents: "给哪些 Agent",
       agentsSynced: (n: number) => (n ? `${n} 个目录已同步` : "还没有同步给任何 Agent"),
+      agentsSelectedDelivered: (selected: number, delivered: number) =>
+        `已选 ${selected} 个目标 · 已送达 ${delivered} 个目录`,
       selectedNotSynced: "已选择，尚未同步",
-      sharedUnavailable: "共用目录无法单独提供这项资源",
+      sharedUnavailable: "共用目录尚未收到",
+      sharedViewReason: "查看原因",
       sharedUnavailableHint: (names: string) => `${names} 共用同一目录；只有明确选择的交集会写入，其他选择没有改变。`,
+      sharedPendingMissing: (sharedNames: string, missingNames: string) =>
+        `${sharedNames} 共用同一目录；尚未选择 ${missingNames}，该共用目录暂未写入此资源，其他目录的选择不变。`,
       sshHost: "SSH Host",
       address: "地址",
       auth: "登录方式",
@@ -1206,6 +1220,8 @@ export const copy = {
     withdrawPartial: (name: string) => `${name} 的选择已关闭，部分目录尚未完成撤回`,
     shared: (names: string[], name: string, on: boolean) => `${names.join(" 与 ")} 共用同一目录，${name}${on ? "已一起提供" : "已一起撤回"}`,
     sharedHint: (names: string[]) => `${names.join("、")} 共用同一目录；只修改当前选择，副本只提供共同选择的资源`,
+    pendingDotTip: (missingNames: string) =>
+      missingNames ? `共用目录尚未收到（还需选择 ${missingNames}）` : "共用目录尚未收到",
     mismatchWith: (names: string[]) => `与 ${names.join("、")} 共用同一目录，资源选择不一致`,
     envReason: (env: string, reason: string) => `${env}：${reason}`,
     addedPartial: (name: string, n: number) => `${name} 已添加，${n ? `${n} 个目录已同步，其余尚未完成` : "但还没有同步成功"}`,
@@ -1705,6 +1721,8 @@ export const copy = {
     pathCopied: "已复制编译目录",
     notIncluded: (alias: string, target: string, reason: string) =>
       `${alias} 目前未列入 ${target}的总 Skill：${reason}。下面按已列入计算。`,
+    sharedNotDelivered: (alias: string, target: string, missingNames: string) =>
+      `${alias} 尚未写入 ${target} 所在的共用目录（还需选择 ${missingNames}）。下面按已列入计算。`,
     noTargets: "还没有启用的 Agent，下面按 Claude Code（Windows）计算。",
     emptyTitle: "没有可预览的内容",
     emptyDescription:

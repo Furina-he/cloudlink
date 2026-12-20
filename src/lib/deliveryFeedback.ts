@@ -1,5 +1,5 @@
 // 选择、列入、编译与物理副本不是同一个状态。仅当前成功副本能算已同步（P8a）。
-import type { CompileStatus, Delivery, Inclusion, Target } from "@/bindings"
+import type { Asset, CompileStatus, Delivery, EnvId, Inclusion, Target } from "@/bindings"
 import { copy } from "@/lib/copy"
 
 export interface DeliverySnapshot {
@@ -11,6 +11,83 @@ export interface DeliveryProblem {
   target: Target
   id: string
   params?: Record<string, string | number>
+}
+
+export interface SharedDeliveryReason {
+  key: string
+  envId: EnvId
+  sharedNames: string
+  missingNames: string
+}
+
+const targetLabel = (t: Target) => (t.agent === "custom" ? t.label : copy.agent[t.agent])
+
+/** P16c：按资源分别统计已选目标数、实际送达物理目录数、待送达的已选目标与共用目录缺选原因 */
+export function assetDeliverySummary(
+  asset: Pick<Asset, "id" | "agent">,
+  inclusions: Inclusion[],
+  deliveries: Delivery[],
+  targets: Target[],
+  statuses: CompileStatus[] = []
+): {
+  selectedCount: number
+  deliveredDirCount: number
+  undeliveredKeys: Map<string, string>
+  sharedReasons: SharedDeliveryReason[]
+} {
+  const enabledTargets = targets.filter((t) => t.enabled)
+  const enabledKeys = new Set(enabledTargets.map((t) => t.agentKey))
+  const selectedKeys = [...new Set(asset.agent.agents.filter((k) => enabledKeys.has(k)))]
+  const deliveredDirCount = countDeliveredForAsset(asset.id, inclusions, deliveries, enabledTargets, statuses)
+
+  const undeliveredKeys = new Map<string, string>()
+  const sharedReasonsMap = new Map<string, SharedDeliveryReason>()
+
+  for (const agentKey of selectedKeys) {
+    const keyTargets = enabledTargets.filter((t) => t.agentKey === agentKey)
+    let anyDelivered = false
+    const missingForKey = new Set<string>()
+    for (const target of keyTargets) {
+      const inc = inclusions.find((i) => i.assetId === asset.id && i.envId === target.envId && i.agentKey === target.agentKey)
+      const blocked = statuses.some((s) => s.envId === target.envId && s.agentKey === target.agentKey && s.blocked)
+      const d = deliveries.find((item) => item.targetId === target.id)
+      const ok = Boolean(inc?.included && !blocked && d?.status === "ok" && (!d.assetIds || d.assetIds.includes(asset.id)))
+      if (ok) {
+        anyDelivered = true
+        continue
+      }
+      if (d?.sharedAgentKeys && d.sharedAgentKeys.length > 1 && (!d.assetIds || !d.assetIds.includes(asset.id))) {
+        const peerTargets = enabledTargets.filter(
+          (item) => item.envId === target.envId && d.sharedAgentKeys!.includes(item.agentKey)
+        )
+        const missingPeers = peerTargets.filter((item) => !asset.agent.agents.includes(item.agentKey))
+        if (missingPeers.length > 0) {
+          const sharedNames = [...new Set(peerTargets.map(targetLabel))].join("、")
+          const missingNames = [...new Set(missingPeers.map(targetLabel))].join("、")
+          missingPeers.forEach((p) => missingForKey.add(targetLabel(p)))
+          const unitKey = `${d.envId}|${d.unitId ?? d.targetId}`
+          if (!sharedReasonsMap.has(unitKey)) {
+            sharedReasonsMap.set(unitKey, {
+              key: unitKey,
+              envId: d.envId,
+              sharedNames,
+              missingNames,
+            })
+          }
+        }
+      }
+    }
+    if (!anyDelivered) {
+      undeliveredKeys.set(agentKey, [...missingForKey].join("、"))
+    }
+  }
+
+  return {
+    selectedCount: selectedKeys.length,
+    deliveredDirCount,
+    undeliveredKeys,
+    sharedReasons: [...sharedReasonsMap.values()],
+  }
 }
 
 export function countDeliveredForAsset(assetId: string, inclusions: Inclusion[], deliveries: Delivery[], targets: Target[], statuses: CompileStatus[] = []): number {
@@ -68,7 +145,11 @@ export function targetSyncOutcome(targets: Target[], snapshot: DeliverySnapshot)
       : blocked ? "compile-blocked"
       : included.length && d?.status !== "ok" ? "missing" : undefined
     if (id) problems.push({ target, id, params: d?.statusDetail?.params })
-    if (!blocked && d?.status === "ok") included.forEach((i) => resources.add(i.assetId))
+    if (!blocked && d?.status === "ok") {
+      included
+        .filter((i) => !d.assetIds || d.assetIds.includes(i.assetId))
+        .forEach((i) => resources.add(i.assetId))
+    }
   }
   return { resources: resources.size, problems }
 }

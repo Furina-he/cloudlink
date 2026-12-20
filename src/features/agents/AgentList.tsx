@@ -296,7 +296,27 @@ export function AgentList() {
         targets: list,
         deliveries: list.map((t) => deliveries.find((d) => d.targetId === t.id)),
         readers: [...new Set(envIds.flatMap((envId) => readersOf(envs, envId, list[0].agent)))],
-        resources: new Set(inclusions.filter((i) => i.included && i.agentKey === key && list.some((t) => t.enabled && t.envId === i.envId && deliveries.some((d) => d.targetId === t.id && d.status === "ok")) && !Object.values(statusByKey).some((s) => s.envId === i.envId && s.agentKey === key && s.blocked)).map((i) => i.assetId)).size,
+        resources: new Set(
+          inclusions
+            .filter(
+              (i) =>
+                i.included &&
+                i.agentKey === key &&
+                list.some(
+                  (t) =>
+                    t.enabled &&
+                    t.envId === i.envId &&
+                    deliveries.some(
+                      (d) =>
+                        d.targetId === t.id &&
+                        d.status === "ok" &&
+                        (!d.assetIds || d.assetIds.includes(i.assetId))
+                    )
+                ) &&
+                !Object.values(statusByKey).some((s) => s.envId === i.envId && s.agentKey === key && s.blocked)
+            )
+            .map((i) => i.assetId)
+        ).size,
         blocked: Object.values(statusByKey).some((s) => s.agentKey === key && s.blocked && list.some((t) => t.enabled && t.envId === s.envId)),
       }
     })

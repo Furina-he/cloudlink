@@ -103,4 +103,15 @@ describe("GitHub 查询快照", () => {
     await loading
     expect(useGithubStore.getState().byKey[key]).toBeUndefined()
   })
+
+  it("P16c：并发 force 刷新同目标合并为一次调用", async () => {
+    const later = deferred<GithubScopeResult>()
+    fake.getScope.mockReturnValue(later.promise)
+    const a = useGithubStore.getState().load({ assetId: "existing", force: true })
+    const b = useGithubStore.getState().load({ assetId: "existing", force: true })
+    expect(fake.getScope).toHaveBeenCalledTimes(1)
+    later.resolve(result(5))
+    await Promise.all([a, b])
+    expect(useGithubStore.getState().byKey.existing.result?.config.revision).toBe(5)
+  })
 })

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -66,6 +66,12 @@ pub(super) fn file_stamp(path: &Path) -> Option<(u64, u128)> {
     Some((meta.len(), modified))
 }
 
+pub(super) type GithubInflightOutcome = std::result::Result<
+    crate::model::github::GithubScopeResult,
+    (IpcErrorId, BTreeMap<String, crate::model::ParamValue>),
+>;
+pub(super) type GithubInflightSlot = Arc<(Mutex<Option<GithubInflightOutcome>>, Condvar)>;
+
 pub struct Backend {
     pub paths: Paths,
     pub(super) db: Arc<Mutex<Db>>,
@@ -93,6 +99,8 @@ pub struct Backend {
     pub(super) updates: Arc<crate::update::Updates>,
     /// 进行中的 CLI 检测与范围拉取（F-406 AC4 的忙碌判定）
     pub(super) cli_runs: Mutex<Vec<CliProvider>>,
+    /// P16c：合并同目标并发 GitHub 范围核对请求，避免重复拉起子进程与 API 限流
+    pub(super) github_inflight: Mutex<HashMap<String, GithubInflightSlot>>,
     /// 冷启动：启动工作做完之前 IPC 命令在这里等（见 `startup.rs`）
     pub(super) startup: StartupGate,
     pub(super) startup_environments: Mutex<Option<StartupEnvironments>>,
@@ -296,6 +304,7 @@ impl Backend {
             vault_writes: Mutex::new(()),
             updates,
             cli_runs: Mutex::new(Vec::new()),
+            github_inflight: Mutex::new(HashMap::new()),
             startup: StartupGate::closed(),
             startup_environments: Mutex::new(None),
             autostart: std::sync::OnceLock::new(),
@@ -1009,6 +1018,25 @@ impl Backend {
         };
         // A draft must not invalidate the managed-file proof of unrelated saved resources.
         let inclusions = deliver::compute_inclusions(&assets, std::slice::from_ref(&env), &[target]);
+        let shared_delivered_ids: Option<BTreeSet<String>> = {
+            let targets = self.list_targets().unwrap_or_default();
+            let deliveries = self.list_deliveries().unwrap_or_default();
+            let matching_targets: Vec<&Target> = targets
+                .iter()
+                .filter(|t| t.enabled && t.env_id == req.env_id && t.agent_key == req.agent_key)
+                .collect();
+            let mut ids: Option<BTreeSet<String>> = None;
+            for t in matching_targets {
+                if let Some(d) = deliveries.iter().find(|d| d.target_id == t.id)
+                    && d.shared_agent_keys.as_ref().is_some_and(|keys| keys.len() > 1)
+                    && let Some(asset_ids) = &d.asset_ids
+                {
+                    let set = ids.get_or_insert_with(BTreeSet::new);
+                    set.extend(asset_ids.iter().cloned());
+                }
+            }
+            ids
+        };
         let mut force_id = None;
         if let Some(input) = req.asset {
             let draft = self.build_asset(input, false)?;
@@ -1022,7 +1050,9 @@ impl Backend {
         let included: Vec<_> = assets
             .iter()
             .filter(|a| {
-                force_id.as_deref() == Some(a.id()) || inclusions.iter().any(|i| i.asset_id == a.id() && i.included)
+                force_id.as_deref() == Some(a.id())
+                    || (inclusions.iter().any(|i| i.asset_id == a.id() && i.included)
+                        && shared_delivered_ids.as_ref().is_none_or(|ids| ids.contains(a.id())))
             })
             .collect();
         let config = req.config.unwrap_or(self.get_skill_config()?);

@@ -4,6 +4,7 @@ import { githubFixture, githubOwners, githubRepositories } from "./fixtures-gith
 import { cliById, compileUnits, db, fail, logActivity, now, saveSnapshot, sleep } from "./state"
 
 const cached = new Map<string, { at: number; result: GithubScopeResult }>()
+const inflightMock = new Map<string, Promise<GithubScopeResult>>()
 const queryKey = (request: GithubScopeRequest) => request.assetId ?? `${request.host ?? "github.com"}:${request.ownerLogin ?? ""}`
 
 function envStates(): Partial<Record<EnvId, CliEnvState>> {
@@ -41,11 +42,24 @@ function snapshot(config: GithubConfig, envId: EnvId, state: CliEnvState, oldSco
     owner,
     repos,
     checkedAt: now(),
-    reasonId: status === "complete" ? undefined : `github-${status}`,
+    reasonId: status === "complete" ? undefined : (githubFixture.reasonId ?? `github-${status}`),
   }
 }
 
 async function getScope(request: GithubScopeRequest): Promise<GithubScopeResult> {
+  const key = queryKey(request)
+  const existing = inflightMock.get(key)
+  if (existing) return structuredClone(await existing)
+  const task = getScopeUncached(request)
+  inflightMock.set(key, task)
+  try {
+    return structuredClone(await task)
+  } finally {
+    if (inflightMock.get(key) === task) inflightMock.delete(key)
+  }
+}
+
+async function getScopeUncached(request: GithubScopeRequest): Promise<GithubScopeResult> {
   const asset = request.assetId ? cliById(request.assetId) : undefined
   if (asset && asset.cliProvider !== "github") fail("not-found")
   const key = queryKey(request)

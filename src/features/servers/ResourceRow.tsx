@@ -11,7 +11,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useAgentOptions } from "@/features/agents/agentKeys"
 import { copy } from "@/lib/copy"
 import { cn } from "@/lib/utils"
-import { connState, handleOf, selectCanDistribute, selectCliAccount, selectCliProblem, useAssetStore, type ConnState } from "@/stores/assets"
+import { connState, handleOf, selectCanDistribute, selectCliAccount, selectCliProblem, selectGithubScopeProblem, useAssetStore, type ConnState } from "@/stores/assets"
 import { useCliStore } from "@/stores/cli"
 import { useGithubStore } from "@/stores/github"
 import { useConnectionStore } from "@/stores/connection"
@@ -355,12 +355,25 @@ export function CliRow({ asset, fresh }: { asset: CliAsset; fresh: boolean }) {
     else serverActions.recheckCli(asset)
   }
   const problem = selectCliProblem(asset)
+  const ghProblem = !problem ? selectGithubScopeProblem(asset) : null
   const account = selectCliAccount(asset)
   const none = Object.keys(asset.cli.envStates).length === 0
   const run = setup && setup.assetId === asset.id && problem && setup.envId === problem.envId ? setup : undefined
   const waiting = run?.state === "waiting-install" || run?.state === "waiting-login"
-  const state: ConnState = none ? "unverified" : problem ? (problem.status === "not-installed" ? "failed" : "changed") : "connected"
-  const word = none ? copy.cli.unchecked : problem ? copy.cli.envProblem(copy.env.short(problem.envId), copy.cli.status[problem.status]) : copy.row.loggedIn(account ?? null)
+  const state: ConnState = none
+    ? "unverified"
+    : problem
+      ? (problem.status === "not-installed" ? "failed" : "changed")
+      : ghProblem
+        ? "changed"
+        : "connected"
+  const word = none
+    ? copy.cli.unchecked
+    : problem
+      ? copy.cli.envProblem(copy.env.short(problem.envId), copy.cli.status[problem.status])
+      : ghProblem
+        ? copy.github.rowState[ghProblem.kind]
+        : copy.row.loggedIn(account ?? null)
 
   return (
     <RowShell
@@ -380,6 +393,8 @@ export function CliRow({ asset, fresh }: { asset: CliAsset; fresh: boolean }) {
           <FixButton onClick={() => serverActions.openCliTerminal(asset, problem.envId)}>
             {run?.state === "failed" || run?.state === "timed-out" ? copy.common.retry : copy.cli.fix[problem.status]}
           </FixButton>
+        ) : ghProblem ? (
+          <FixButton onClick={recheck}>{copy.github.recheck}</FixButton>
         ) : none ? (
           <FixButton onClick={recheck}>{copy.cli.recheck}</FixButton>
         ) : undefined
