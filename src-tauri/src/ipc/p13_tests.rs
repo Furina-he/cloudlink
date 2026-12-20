@@ -250,6 +250,8 @@ fn p13b_p13c_offline_cloud_vault_isolation_and_remote_orca_executors() {
         while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 2048];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
