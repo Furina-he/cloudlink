@@ -177,12 +177,49 @@ test.describe("P11c 自动记忆与任务交接", () => {
     await page.getByRole("button", { name: /排查官网 Windows 安装包下载失败/ }).click()
     await expect(page.locator("h2#detail-title")).toHaveText("排查官网 Windows 安装包下载失败")
 
-    // 回到资源页打开服务器详情，确认展示该资源的共享记忆
+    // 回到资源页打开服务器详情，确认「资料与记忆」默认折叠且展开后展示该资源的共享记忆（P16d）
     await page.keyboard.press("Control+1")
     await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
     await openServer(page, "hk-edge")
-    await expect(page.getByRole("heading", { name: "共享记忆" })).toBeVisible()
-    await expect(page.getByText("API 容器部署目录与重载顺序")).toBeVisible()
+    await expect(page.getByRole("heading", { name: "资料与记忆" })).toBeVisible()
+    const profileFold = page.getByTestId("fold-resource-profile")
+    const memoryFold = page.getByTestId("fold-resource-memory")
+    await expect(profileFold).toHaveAttribute("aria-expanded", "false")
+    await expect(memoryFold).toHaveAttribute("aria-expanded", "false")
+    // 展开资源资料：完整资料与本地笔记保留
+    await profileFold.click()
+    await expect(profileFold).toHaveAttribute("aria-expanded", "true")
+    // 展开共享记忆：点击进入独立知识详情，验证返回路径恢复折叠与焦点
+    await memoryFold.click()
+    await expect(memoryFold).toHaveAttribute("aria-expanded", "true")
+    const memLink = page.locator('[data-asset-memory-link="mem_hk_deploy"]')
+    await expect(memLink).toContainText("API 容器部署目录与重载顺序")
+    await memLink.click()
+    await expect(page.locator("h2#detail-title")).toHaveText("API 容器部署目录与重载顺序")
+    await expect(page.getByTestId("memory-detail-back-btn")).toContainText("返回 香港边缘节点")
+    await page.keyboard.press("Escape")
+    // 返回资源详情后，两个折叠行保持展开、焦点回到原知识行
+    await expect(page.locator("h2#detail-title")).toHaveText("香港边缘节点")
+    await expect(page.getByTestId("fold-resource-profile")).toHaveAttribute("aria-expanded", "true")
+    await expect(page.getByTestId("fold-resource-memory")).toHaveAttribute("aria-expanded", "true")
+    await expect(page.locator('[data-asset-memory-link="mem_hk_deploy"]')).toBeFocused()
+
+    // 从图谱进入同一知识页，验证图谱返回路径与资源返回路径完全独立
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "记忆", exact: true }).click()
+    const stage = page.locator('[data-mg-stage="true"]')
+    await expect(stage).toBeVisible()
+    await stage.locator('[data-mg-node="memory:mem_hk_deploy"]').click()
+    await expect(page.getByTestId("memory-detail-back-btn")).toContainText("回到图谱")
+    await page.keyboard.press("Escape")
+    await expect(stage).toBeVisible()
+
+    // 验证云平台详情同样收起「资料与记忆」
+    await page.keyboard.press("Control+1")
+    await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
+    await openServer(page, "cloudflare")
+    await expect(page.getByRole("heading", { name: "资料与记忆" })).toBeVisible()
+    await expect(page.getByTestId("fold-resource-profile")).toHaveAttribute("aria-expanded", "false")
+    await expect(page.getByTestId("fold-resource-memory")).toHaveAttribute("aria-expanded", "false")
     expect(errors).toEqual([])
   })
 

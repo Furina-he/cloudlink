@@ -151,7 +151,7 @@ test.describe("P14c 全画布记忆图谱与独立知识详情", () => {
     await page.keyboard.press("Control+1")
     await page.locator("main").getByRole("button", { name: "资源", exact: true }).click()
     await openServer(page, "hk-edge")
-    await page.locator("section:has(#detail-shared-memory)").getByRole("button", { name: "局部图谱" }).click()
+    await page.getByTestId("asset-local-graph-btn").click()
     await expect(stage.getByText("局部：香港边缘节点")).toBeVisible()
     await expect(stage.locator('[data-mg-node="asset:ast_hk_edge"]')).toBeVisible()
 

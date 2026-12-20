@@ -10,6 +10,7 @@ import { Trace } from "@/components/ui/trace"
 import { useAgentOptions } from "@/features/agents/agentKeys"
 import { copy } from "@/lib/copy"
 import { assetDeliverySummary } from "@/lib/deliveryFeedback"
+import { useAssetStore } from "@/stores/assets"
 import { useDeliveryStore } from "@/stores/deliveries"
 import { useNotesStore } from "@/stores/notes"
 import { useOperationStore } from "@/stores/operations"
@@ -34,6 +35,8 @@ export function DetailPage({ children, onBlurCapture }: { children: ReactNode; o
 
 export function BackLink() {
   const fromMemory = useUIStore((s) => s.view === "memory" && s.memoryNode !== null)
+  const assetReturn = useUIStore((s) => s.memoryAssetReturn)
+  const returnAssetName = useAssetStore((s) => (assetReturn ? s.byId[assetReturn.assetId]?.name : undefined))
   return (
     <Button
       variant="ghost"
@@ -41,12 +44,16 @@ export function BackLink() {
       className="-ml-2 w-fit text-muted-foreground"
       onClick={() =>
         fromMemory
-          ? useUIStore.getState().backToMemoryGraph()
+          ? useUIStore.getState().backFromMemory()
           : useUIStore.getState().closeInspector()
       }
     >
       <ChevronLeftIcon data-icon="inline-start" />
-      {fromMemory ? copy.memory.graph.backToGraph : copy.detail.back}
+      {fromMemory
+        ? assetReturn && returnAssetName
+          ? copy.memory.graph.backToResource(returnAssetName)
+          : copy.memory.graph.backToGraph
+        : copy.detail.back}
     </Button>
   )
 }
@@ -54,7 +61,11 @@ export function BackLink() {
 export function DetailTitle({ mark, name, nameControl, handle, titleRef, actions, status }: {
   mark: ReactNode; name: string; nameControl?: ReactNode; handle: string; titleRef: RefObject<HTMLHeadingElement | null>; actions: ReactNode; status: ReactNode
 }) {
-  useEffect(() => titleRef.current?.focus({ preventScroll: true }), [titleRef])
+  useEffect(() => {
+    // P16d：从知识页返回资源详情时由折叠与焦点恢复接管，不抢占焦点到标题
+    if (useUIStore.getState().assetRestorePending) return
+    titleRef.current?.focus({ preventScroll: true })
+  }, [titleRef])
   return (
     <header className="flex flex-col gap-1.5">
       <BackLink />

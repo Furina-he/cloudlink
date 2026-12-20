@@ -128,7 +128,7 @@ test.describe("资源视图：PRD 6.10 状态", () => {
     await expect(panel.getByRole("switch", { name: "生产环境" })).toHaveCount(0)
     // 没有 Tab：一路向下是分组的设置式列表
     await expect(panel.getByRole("tab")).toHaveCount(0)
-    for (const g of ["Agent 权限", "连接", "Agent 需要知道的", "服务与目录", "红线", "最近动态"]) {
+    for (const g of ["Agent 权限", "连接", "资料与记忆", "服务与目录", "红线", "最近动态"]) {
       await expect(panel.getByRole("heading", { level: 3, name: new RegExp(`^${g}`) })).toBeVisible()
     }
     await page.keyboard.press("Escape")

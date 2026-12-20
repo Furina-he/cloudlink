@@ -87,6 +87,8 @@ export function MemoryDetailView({
     (s) => s.graph?.nodes.find((n) => n.kind === "memory" && n.id === entryId)?.recent ?? false
   )
   const overview = useMemoryStore((s) => s.overview)
+  const assetReturn = useUIStore((s) => s.memoryAssetReturn)
+  const returnAssetName = useAssetStore((s) => (assetReturn ? s.byId[assetReturn.assetId]?.name : undefined))
   const totalCount = useMemoryStore((s) => s.entries.filter((e) => e.status !== "archived").length)
 
   const [loading, setLoading] = useState(!cachedDetail)
@@ -256,10 +258,13 @@ export function MemoryDetailView({
             variant="ghost"
             size="sm"
             className="-ml-2 w-fit text-muted-foreground"
-            onClick={() => useUIStore.getState().backToMemoryGraph()}
+            onClick={() => useUIStore.getState().backFromMemory()}
+            data-testid="memory-detail-back-btn"
           >
             <ChevronLeftIcon data-icon="inline-start" />
-            {copy.memory.graph.backToGraph}
+            {assetReturn && returnAssetName
+              ? copy.memory.graph.backToResource(returnAssetName)
+              : copy.memory.graph.backToGraph}
           </Button>
           <div className="flex min-w-0 items-center gap-3">
             <div className="mg-diamond-tile size-10 shrink-0 rounded-[10px]">

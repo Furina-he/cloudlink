@@ -2,12 +2,11 @@ import { PencilIcon, RadarIcon } from "lucide-react"
 import { useRef, useState } from "react"
 import { FormProvider } from "react-hook-form"
 import type { ServerAsset } from "@/bindings"
-import { CommandChip } from "@/components/app/CommandChip"
 import { CopyValue, FoldRow, ListGroup, PrefRow } from "@/components/app/SettingsList"
 import { PROBE_STATE, TONE_TEXT } from "@/components/app/StateBadge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
-import { AssetMemoryGroup } from "@/features/activity/AssetMemoryGroup"
+import { ResourceKnowledgeMemoryGroup } from "@/features/activity/AssetMemoryGroup"
 import { AssetProjectsGroup } from "@/features/projects/AssetProjectsGroup"
 import { useMinuteTick } from "@/hooks/use-minute-tick"
 import { copy } from "@/lib/copy"
@@ -19,7 +18,7 @@ import { serverActions } from "./actions"
 import { ConnectionDialog } from "./ConnectionDialog"
 import { TestResult, useConnectionTest } from "./ConnectionTest"
 import { DetailHeader, ServerProblems } from "./DetailHeader"
-import { DetailPage, NotesRow, PermissionGroup, RecentActivityGroup, RulesGroup, SummaryRow } from "./DetailParts"
+import { DetailPage, PermissionGroup, RecentActivityGroup, RulesGroup } from "./DetailParts"
 import { DraftPreview } from "./DraftPreview"
 import { CompileSummary } from "./InspectorParts"
 import { MonitorGroup } from "./MonitorGroup"
@@ -47,24 +46,6 @@ function ConnectionGroup({ asset, onEdit }: { asset: ServerAsset; onEdit: () => 
       <PrefRow label={copy.detail.rows.address} hint={imported ? copy.connection.importedFrom(sortEnvs(c.definedIn).map(copy.env.long).join("、")) : undefined}><CopyValue value={address} label={copy.detail.rows.address} className="max-w-80" /></PrefRow>
       {method && <PrefRow label={copy.detail.rows.auth}>{method === "key" && keyPath ? <CopyValue value={keyPath} label={copy.detail.rows.auth} className="max-w-80" /> : <span className="text-xs text-fg-2">{copy.detail.authMethod[method]}</span>}</PrefRow>}
       <PrefRow label={copy.detail.rows.jump}>{jump ? <CopyValue value={jump} label={copy.detail.rows.jump} className="max-w-80" /> : <span className="text-xs text-muted-foreground">{copy.common.none}</span>}</PrefRow>
-    </ListGroup>
-  )
-}
-
-function KnowledgeGroup({ asset }: { asset: ServerAsset }) {
-  const summary = [asset.tags.length > 0 && copy.basic.tagCount(asset.tags.length), asset.provider, asset.region, asset.notes.trim() && copy.detail.hasNotes].filter((x): x is string => !!x)
-  return (
-    <ListGroup id="detail-knowledge" title={copy.detail.groups.knowledge}>
-      <SummaryRow summary={asset.summary} />
-      <PrefRow label={copy.basic.servedHostnames} hint={copy.basic.servedHostnamesHint}>
-        {asset.servedHostnames.length ? <ul className="flex max-w-80 flex-wrap justify-end gap-1.5">{asset.servedHostnames.map((s) => <li key={s}><CommandChip>{s}</CommandChip></li>)}</ul> : <span className="text-xs text-muted-foreground">{copy.common.none}</span>}
-      </PrefRow>
-      <FoldRow label={copy.detail.more} hint={summary.length ? copy.basic.summaryLine(summary) : copy.detail.moreEmpty}>
-        <PrefRow label={copy.basic.tags}><span className="text-xs text-fg-2">{asset.tags.join("、") || copy.common.none}</span></PrefRow>
-        <PrefRow label={copy.basic.provider}><span className="text-xs text-fg-2">{asset.provider || copy.common.none}</span></PrefRow>
-        <PrefRow label={copy.basic.region}><span className="text-xs text-fg-2">{asset.region || copy.common.none}</span></PrefRow>
-        <NotesRow notes={asset.notes} />
-      </FoldRow>
     </ListGroup>
   )
 }
@@ -128,8 +109,7 @@ export function ServerDetail({ asset }: { asset: ServerAsset }) {
         <PermissionGroup asset={asset} problems={<ServerProblems asset={asset} onTest={runTest} onConvert={convert} onEdit={edit} />} />
         <AssetProjectsGroup assetId={asset.id} />
         <ConnectionGroup asset={asset} onEdit={edit} />
-        <KnowledgeGroup asset={asset} />
-        <AssetMemoryGroup assetId={asset.id} />
+        <ResourceKnowledgeMemoryGroup asset={asset} onEditProfile={() => setEditor("profile")} />
         <ProbedGroup asset={asset} />
         <MonitorGroup asset={asset} />
         <RulesGroup rules={asset.guardrails.rules} />

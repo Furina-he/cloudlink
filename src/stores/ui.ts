@@ -93,6 +93,17 @@ export interface MemoryReturnSnapshot {
   localFocus: MemoryNodeRef | null
 }
 
+/** P16d：从资源详情进入知识页前保存的上下文，返回时还原折叠、滚动位置与焦点 */
+export interface MemoryAssetReturnSnapshot {
+  assetId: string
+  entryId: string
+  scrollTop: number
+  folds: {
+    profile: boolean
+    memory: boolean
+  }
+}
+
 export type HealthTimeRange = "1h" | "6h" | "24h" | "7d" | "30d"
 
 export interface HealthFocusedEvent {
@@ -128,6 +139,10 @@ interface UIState {
   memoryFocusKey: string | null
   /** P14：首次离开图谱进入详情前保存的快照（多跳访问不覆盖，回到图谱时完整恢复） */
   memoryReturn: MemoryReturnSnapshot | null
+  /** P16d：从资源详情进入知识页前保存的快照（与图谱返回路径相互独立） */
+  memoryAssetReturn: MemoryAssetReturnSnapshot | null
+  /** P16d：返回资源详情后待消费的折叠/滚动/焦点恢复上下文 */
+  assetRestorePending: MemoryAssetReturnSnapshot | null
   /** P14：递增触发聚焦记忆搜索框（Ctrl+F / `/`） */
   memorySearchFocusSeq: number
   /** P14：从详情回到图谱后待消费的焦点恢复标记 */
@@ -183,10 +198,13 @@ interface UIState {
   /** 在详情内沿关联连续跳转（保留首次离开图谱时的返回快照） */
   traverseMemoryNode: (node: MemoryNodeRef) => void
   /** 从动态、项目详情或资源详情直达独立知识详情 */
-  openMemoryEntry: (entryId: string) => void
+  openMemoryEntry: (entryId: string, fromAsset?: MemoryAssetReturnSnapshot) => void
+  /** 从独立知识详情返回：若来自资源详情则返回原资源并恢复状态，否则回到图谱 */
+  backFromMemory: (overrideFocusKey?: string | null) => void
   /** 回到记忆图谱并还原进入详情前的视野、搜索和焦点（节点已删除时可传入替代焦点） */
   backToMemoryGraph: (overrideFocusKey?: string | null) => void
   consumeMemoryRestore: () => void
+  consumeAssetRestore: (assetId: string) => MemoryAssetReturnSnapshot | null
   startCreate: (kind?: CreateKind, opts?: NavOptions & { prefill?: CreatePrefill }) => void
   /** 回到资源列表（详情的「← 返回」、Esc、关闭添加弹窗） */
   closeInspector: (opts?: NavOptions) => void
@@ -232,6 +250,8 @@ export const useUIStore = create<UIState>()((set, get) => ({
       memorySearch: "",
       memoryFocusKey: null,
       memoryReturn: null,
+      memoryAssetReturn: null,
+      assetRestorePending: null,
       memorySearchFocusSeq: 0,
       memoryRestorePending: false,
       creating: null,
@@ -314,6 +334,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
             memorySearch: "",
             memoryFocusKey: null,
             memoryReturn: null,
+            memoryAssetReturn: null,
             previewOpen: false,
             probeSheetAssetId: null,
           }))
@@ -328,6 +349,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
         set((s) => ({
           memoryNode: node,
           memoryFocusKey: `${node.kind}:${node.id}`,
+          memoryAssetReturn: null,
           memoryReturn: s.memoryReturn ?? {
             viewport: { ...s.memoryViewport, autoFit: false },
             query: s.memorySearch,
@@ -342,18 +364,21 @@ export const useUIStore = create<UIState>()((set, get) => ({
             view: "memory",
             viewSwitches: st.view === "memory" ? st.viewSwitches : st.viewSwitches + 1,
             memoryNode: node,
-            memoryReturn: st.memoryReturn ?? {
-              viewport: { ...st.memoryViewport, autoFit: st.memoryViewport.autoFit },
-              query: st.memorySearch,
-              focusKey: st.memoryFocusKey ?? `${node.kind}:${node.id}`,
-              localFocus: st.memoryLocalFocus,
-            },
+            memoryReturn:
+              st.memoryAssetReturn
+                ? null
+                : (st.memoryReturn ?? {
+                    viewport: { ...st.memoryViewport, autoFit: st.memoryViewport.autoFit },
+                    query: st.memorySearch,
+                    focusKey: st.memoryFocusKey ?? `${node.kind}:${node.id}`,
+                    localFocus: st.memoryLocalFocus,
+                  }),
             previewOpen: false,
             probeSheetAssetId: null,
           }))
         )
       },
-      openMemoryEntry: (entryId) => {
+      openMemoryEntry: (entryId, fromAsset) => {
         const stay = get().view === "memory"
         guarded({ force: stay }, () =>
           set((st) => ({
@@ -361,11 +386,33 @@ export const useUIStore = create<UIState>()((set, get) => ({
             viewSwitches: st.view === "memory" ? st.viewSwitches : st.viewSwitches + 1,
             memoryNode: { kind: "memory", id: entryId },
             memoryFocusKey: `memory:${entryId}`,
-            memoryReturn: st.memoryReturn,
+            memoryReturn: fromAsset ? null : st.memoryReturn,
+            memoryAssetReturn: fromAsset ?? null,
             previewOpen: false,
             probeSheetAssetId: null,
           }))
         )
+      },
+      backFromMemory: (overrideFocusKey) => {
+        const snap = get().memoryAssetReturn
+        if (snap) {
+          set((s) => ({
+            view: "servers",
+            viewSwitches: s.view === "servers" ? s.viewSwitches : s.viewSwitches + 1,
+            selectedAssetId: snap.assetId,
+            selectedProjectId: null,
+            creating: null,
+            createPrefill: null,
+            pendingEdit: null,
+            memoryNode: null,
+            memoryAssetReturn: null,
+            assetRestorePending: snap,
+            previewOpen: false,
+            probeSheetAssetId: null,
+          }))
+          return
+        }
+        get().backToMemoryGraph(overrideFocusKey)
       },
       backToMemoryGraph: (overrideFocusKey) =>
         set((s) => {
@@ -376,6 +423,7 @@ export const useUIStore = create<UIState>()((set, get) => ({
           return {
             memoryNode: null,
             memoryReturn: null,
+            memoryAssetReturn: null,
             memoryViewport: snap ? snap.viewport : s.memoryViewport,
             memorySearch: snap ? snap.query : s.memorySearch,
             memoryLocalFocus: snap ? snap.localFocus : s.memoryLocalFocus,
@@ -384,6 +432,12 @@ export const useUIStore = create<UIState>()((set, get) => ({
           }
         }),
       consumeMemoryRestore: () => set({ memoryRestorePending: false }),
+      consumeAssetRestore: (assetId) => {
+        const pending = get().assetRestorePending
+        if (!pending || pending.assetId !== assetId) return null
+        set({ assetRestorePending: null })
+        return pending
+      },
       selectAsset: (selectedAssetId, opts) => {
         const s = get()
         if (s.selectedAssetId === selectedAssetId && !s.selectedProjectId && !s.creating) return

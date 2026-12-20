@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { AssetMemoryGroup } from "@/features/activity/AssetMemoryGroup"
+import { ResourceKnowledgeMemoryGroup } from "@/features/activity/AssetMemoryGroup"
 import { AssetProjectsGroup } from "@/features/projects/AssetProjectsGroup"
 import { copy } from "@/lib/copy"
 import { detailFileOf } from "@/lib/paths"
@@ -31,7 +31,7 @@ import { CloudAccountGroup, CloudResourcesGroup, CloudSnapshotNote } from "./Clo
 import { CloudScopeDialog } from "./CloudScopeDialog"
 import { GithubAccountGroup, GithubReposGroup, GithubSnapshotNote } from "./GithubParts"
 import { GithubScopeDialog } from "./GithubScopeDialog"
-import { DetailPage, DetailTitle, NotesRow, PermissionGroup, ProblemRow, RecentActivityGroup, RulesGroup, SummaryRow } from "./DetailParts"
+import { DetailPage, DetailTitle, PermissionGroup, ProblemRow, RecentActivityGroup, RulesGroup } from "./DetailParts"
 import { ProfileDialog } from "./ProfileDialog"
 import { ResourceName } from "./ResourceName"
 import { cliInputOf, cliValuesOf } from "./profileForm"
@@ -246,11 +246,7 @@ export function CliDetail({ asset }: { asset: CliAsset }) {
             <p className="text-xs text-muted-foreground">{copy.cli.setupNoteIdle}</p>
           </div>
         </ListGroup>
-        <ListGroup id="detail-knowledge" title={copy.detail.groups.knowledge}>
-          <SummaryRow summary={asset.summary} />
-          <NotesRow notes={asset.notes} />
-        </ListGroup>
-        <AssetMemoryGroup assetId={asset.id} />
+        <ResourceKnowledgeMemoryGroup asset={asset} onEditProfile={() => setProfileOpen(true)} />
         <RulesGroup rules={asset.guardrails.rules} />
         <RecentActivityGroup assetId={asset.id} />
       </DetailPage>

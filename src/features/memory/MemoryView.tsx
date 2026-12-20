@@ -44,6 +44,14 @@ export function MemoryView({ focusTitle }: { focusTitle: boolean }) {
 
   const recoverRemovedNode = useCallback(
     (removedKey: string, notify: boolean) => {
+      const ui = useUIStore.getState()
+      if (ui.memoryAssetReturn) {
+        if (notify) {
+          toast.add({ title: copy.memory.graph.nodeRemovedToResourceToast })
+        }
+        ui.backFromMemory()
+        return
+      }
       const memState = useMemoryStore.getState()
       const visible = (memState.graph?.nodes ?? []).filter((n) => n.key !== removedKey)
       const nearest = findNearestVisibleNode(
@@ -55,7 +63,7 @@ export function MemoryView({ focusTitle }: { focusTitle: boolean }) {
       if (notify) {
         toast.add({ title: copy.memory.graph.nodeRemovedToast })
       }
-      useUIStore.getState().backToMemoryGraph(nearest)
+      ui.backToMemoryGraph(nearest)
     },
     []
   )

@@ -93,6 +93,7 @@ export function FoldRow({
   defaultOpen,
   onOpenChange,
   plain,
+  triggerTestId,
 }: {
   label: ReactNode
   hint?: ReactNode
@@ -102,6 +103,7 @@ export function FoldRow({
   onOpenChange?: (open: boolean) => void
   /** 内容不是一行行的设置（表单字段、表格）时不加行间发丝线 */
   plain?: boolean
+  triggerTestId?: string
 }) {
   const ref = useRef<HTMLDivElement>(null)
   return (
@@ -123,7 +125,10 @@ export function FoldRow({
         }
       }}
     >
-      <CollapsibleTrigger className="group/fold flex min-h-[50px] w-full items-center gap-4 px-3.5 py-2.5 text-left outline-none hover:bg-card-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+      <CollapsibleTrigger
+        data-testid={triggerTestId}
+        className="group/fold flex min-h-[50px] w-full items-center gap-4 px-3.5 py-2.5 text-left outline-none hover:bg-card-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      >
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="text-[13px] font-medium">{label}</span>
           {hint && <span className="truncate text-xs leading-normal text-muted-foreground">{hint}</span>}

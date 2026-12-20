@@ -152,7 +152,7 @@ const SCREENS: { name: string; query?: string; open: (page: Page) => Promise<voi
     name: "15-detail-folded",
     open: async (page) => {
       await openServer(page, "hk-edge")
-      await inspector(page).getByRole("button", { name: /^更多信息/ }).scrollIntoViewIfNeeded()
+      await inspector(page).getByTestId("fold-resource-profile").scrollIntoViewIfNeeded()
     },
   },
   {

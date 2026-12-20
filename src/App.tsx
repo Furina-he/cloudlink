@@ -146,7 +146,7 @@ function useGlobalHotkeys() {
       if (isModalOpen()) return
       if (ui().view === "servers") ui().closeInspector()
       else if (ui().view === "health" && ui().selectedHealthAssetId) ui().closeHealthServer()
-      else if (ui().view === "memory" && ui().memoryNode) ui().backToMemoryGraph()
+      else if (ui().view === "memory" && ui().memoryNode) ui().backFromMemory()
       else if (ui().view === "activity" && ui().selectedTaskId) ui().closeTask()
     },
     SINGLE_KEY_OPTIONS
