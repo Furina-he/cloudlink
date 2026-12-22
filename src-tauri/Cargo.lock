@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlink"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "cloudlink-core",
  "guard-rules",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlink-hub"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "bytes",
  "cloudlink-core",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "cloudlink-probe"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "cloudlink-core",
  "futures-util",
