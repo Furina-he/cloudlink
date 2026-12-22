@@ -1671,8 +1671,8 @@ export const copy = {
         note: "现场情况与文档不一致时，先向用户报告，不要自行「修正」服务器去迎合文档",
       },
       {
-        text: "If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.",
-        note: "命令因越界、账号不符或运行态保护被拦下时告诉用户，不要设法绕过",
+        text: "If CloudLink's guard hard-denies a command (hardDenied: true, such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user and never work around it. An execution-entry-mismatch (hardDenied: false) is NOT a hard block: once the user confirms in chat (or immediately for auto), re-run the same CloudLink runner with suggestedEntry instead of asking the user to run it manually.",
+        note: "命令因越界、账号不符或运行态保护被硬拦截时告诉用户且不绕过；仅入口等级不够（execution-entry-mismatch）不算硬拦截，经用户确认后直接换建议入口重跑",
       },
     ],
   },

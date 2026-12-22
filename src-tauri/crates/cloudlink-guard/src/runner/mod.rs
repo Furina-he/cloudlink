@@ -651,10 +651,11 @@ fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) ->
     } else {
         None
     };
+    let report_risk = risk.or_else(|| suggested.and(verdict.risk_reason.as_deref()));
     let detail = reason.as_deref().or(output.reason).or(risk);
     audit(root, input, &id, epoch(&session), &output, decision, detail, risk);
     let mut report = json!({"source":"cloudlink","checked":true,"requestId":id,"operationId":format!("exec_{id}"),"state":output.state,"exitCode":output.exit_code,"durationMs":output.duration_ms,"reasonId":detail});
-    if let Some(risk_id) = risk {
+    if let Some(risk_id) = report_risk {
         report["riskReasonId"] = risk_id.into();
     }
     if host.is_some() {
@@ -663,6 +664,21 @@ fn execute(mut parsed: Parsed, root: &Path, host: Option<&consent::Host<'_>>) ->
     }
     if let Some(entry) = suggested {
         report["suggestedEntry"] = entry.into();
+        if local_cli {
+            report["hardDenied"] = false.into();
+            if entry == "auto" {
+                report["nextAction"] = "retry-with-suggested-entry".into();
+                report["hint"] = "Entry tier too low, NOT a hard guard block. This resource is in auto-ops: re-run this exact CloudLink runner with entry 'auto' directly.".into();
+            } else {
+                report["nextAction"] = "confirm-then-run-suggested-entry".into();
+                report["hint"] = format!(
+                    "Entry tier too low, NOT a hard guard block. Local CLI runs '{entry}' directly without any external approval channel. Explain the target and risk in chat; once the user confirms (or if they already confirmed this exact action), immediately re-run this exact CloudLink runner with entry '{entry}' instead of asking the user to run it manually."
+                )
+                .into();
+            }
+        }
+    } else if local_cli && output.state == "denied" {
+        report["hardDenied"] = true.into();
     }
     if output.state == "paused" {
         report["availableEntry"] = "query".into();

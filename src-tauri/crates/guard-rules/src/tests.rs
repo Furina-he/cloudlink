@@ -313,3 +313,50 @@ fn p16f_local_hook_asks_on_writes_and_credentials_but_denies_scope_and_runtime()
         "deny"
     );
 }
+
+#[test]
+fn auto_ops_does_not_false_flag_docker_rm_flag_nginx_root_or_config_words() {
+    let auto = json!({"kind":"vps","mode":"auto-ops","criticalServices":[]});
+    let certbot_nginx = concat!(
+        "sudo mkdir -p /opt/1panel/www/sites/social.blessc.com/index /opt/1panel/www/sites/social.blessc.com/acme && ",
+        "printf \"server {\\n    listen 80;\\n    location / {\\n        return 308 https://social.blessc.com\\$request_uri;\\n    }\\n}\\n\" ",
+        "| sudo tee /opt/1panel/www/conf.d/social.blessc.com.conf >/dev/null && ",
+        "docker exec 1Panel-openresty-LuoC openresty -t && ",
+        "docker exec 1Panel-openresty-LuoC openresty -s reload && ",
+        "docker run --rm --name social-acme-issue -v /opt/1panel/www/sites/social.blessc.com/acme:/etc/letsencrypt ",
+        "certbot/certbot:v5.10.0 certonly --webroot -w /var/www/acme -d social.blessc.com --register-unsafely-without-email"
+    );
+    let certbot_heredoc = concat!(
+        "sudo tee /opt/1panel/www/conf.d/social.blessc.com.conf >/dev/null <<'EOF'\n",
+        "server {\n",
+        "    # graceful_shutdown note: remove old headers and delete stale cache\n",
+        "    location / {\n",
+        "        proxy_pass http://127.0.0.1:8788;\n",
+        "    }\n",
+        "}\n",
+        "EOF\n",
+        "docker run --rm -v /var/lib/acme:/etc/letsencrypt certbot/certbot:v5.10.0 certonly"
+    );
+    for cmd in [
+        certbot_nginx,
+        certbot_heredoc,
+        "echo 'remove old temp file and graceful_shutdown' > /tmp/note.txt",
+    ] {
+        let verdict = evaluate_execution_for(ExecutionChannel::LocalCli, &auto, "exec", &[cmd.into()], None);
+        assert_eq!(verdict["decision"], "allow", "unexpected block for: {cmd} -> {verdict}");
+    }
+
+    // Real destructive/reboot/firewall commands inside unparsed shells still require danger (`ask`).
+    for (cmd, expected_reason) in [
+        ("if true; then rm -rf /; fi", "data-delete"),
+        ("cat <<'EOF' > /tmp/a\nhi\nEOF\nsudo /bin/rm -rf /var/lib/mysql", "data-delete"),
+        ("echo $(reboot)", "host-reboot"),
+        ("if true; then sudo shutdown -h now; fi", "host-reboot"),
+        ("if true; then ufw allow 80; fi", "firewall"),
+        ("psql -c 'DELETE FROM users'", "data-delete"),
+    ] {
+        let verdict = evaluate_execution_for(ExecutionChannel::LocalCli, &auto, "exec", &[cmd.into()], None);
+        assert_eq!(verdict["decision"], "ask", "missed danger for: {cmd} -> {verdict}");
+        assert_eq!(verdict["reasonId"], expected_reason, "wrong reason for: {cmd} -> {verdict}");
+    }
+}

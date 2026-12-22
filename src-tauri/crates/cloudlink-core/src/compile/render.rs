@@ -13,7 +13,7 @@ use crate::model::env::EnvId;
 use crate::model::github::GithubScopeMode;
 use crate::model::project::{Project, ProjectLinkStatus, ProjectLinkVerification};
 
-pub const TEMPLATE_VERSION: u32 = 14;
+pub const TEMPLATE_VERSION: u32 = 15;
 pub const DESCRIPTION_LIMIT: usize = 1024;
 pub const HEALTH_CHECK: &str = include_str!("templates/health-check.md");
 /// 等待审批、超时和结果不明时怎么办；正文只留一句指向它
@@ -588,7 +588,7 @@ pub const BUILTIN_RULES: [&str; 4] = [
     "Before accessing, inspecting, or migrating credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`, `docker inspect`, `env`, CLI secret exports), explain the target and risk to the user and get confirmation first. Never echo secrets unnecessarily, and never write secrets or credentials into this Skill, shared memory, or task handoffs.",
     "Never ask for or record passwords, private keys or IP addresses in documentation; use the Connect entry in the resource's details file.",
     "If a host does not match its details file, report the difference to the user instead of \"fixing\" the server to match the document.",
-    "If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.",
+    "If CloudLink's guard hard-denies a command (`hardDenied: true`, such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user and never work around it. An `execution-entry-mismatch` (`hardDenied: false`) is NOT a hard block: once the user confirms in chat (or immediately for `auto`), re-run the same CloudLink runner with `suggestedEntry` instead of asking the user to run it manually.",
 ];
 
 /// Windows Agent 可用 Git Bash 或 PowerShell；分别引用，不截断路径、不拼远端 shell。

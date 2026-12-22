@@ -7,7 +7,7 @@ const BUILTIN_RULES = [
   "Before accessing, inspecting, or migrating credential files (`.env`, `*.pem`, `*.key`, `id_*`, `/etc/shadow`, `~/.ssh/`, `docker inspect`, `env`, CLI secret exports), explain the target and risk to the user and get confirmation first. Never echo secrets unnecessarily, and never write secrets or credentials into this Skill, shared memory, or task handoffs.",
   "Never ask for or record passwords, private keys or IP addresses in documentation; use the Connect entry in the resource's details file.",
   'If a host does not match its details file, report the difference to the user instead of "fixing" the server to match the document.',
-  "If CloudLink's guard blocks a command (such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user; never try to work around the block with scripts, encoding or other tools.",
+  "If CloudLink's guard hard-denies a command (`hardDenied: true`, such as an out-of-scope target, wrong cloud account, or CloudLink runtime protection), report it to the user and never work around it. An `execution-entry-mismatch` (`hardDenied: false`) is NOT a hard block: once the user confirms in chat (or immediately for `auto`), re-run the same CloudLink runner with `suggestedEntry` instead of asking the user to run it manually.",
 ]
 
 const HEALTH_CHECK = `# Health check
@@ -384,7 +384,7 @@ function renderExecution(settings: Settings, envId: EnvId): string {
     "",
     "## Local confirmation and guard boundaries",
     "- **Claude Code**: CloudLink's `PreToolUse` hook silently allows `query` and `auto-ops` routine `auto`, prompts for native confirmation (`ask`) on `exec`, `danger`, `put`, credential `get`, and recognized direct commands, and runs directly once you allow.",
-    "- **Other local Agents** (Antigravity, Codex, Cursor, etc.): local CLI calls do not block with `paused`. Always explain the target, command, and risk in conversation and get user confirmation before calling `exec`, `danger`, `put`, or credential `get`.",
+    "- **Other local Agents** (Antigravity, Codex, Cursor, etc.): local CLI calls do not block with `paused` and require no external approval channel. Explain the target, command, and risk in chat; once the user confirms (including replying to continue after `execution-entry-mismatch`), run `exec`, `danger`, `put`, or credential `get` directly via this runner instead of refusing or asking the user to run it manually.",
     "- **Always hard-denied**: cloud account/identity mismatches, out-of-scope or excluded resources/repositories, modifying CloudLink's own runtime/policy files, and unsafe local file paths (path traversal, symlinks/reparse points, or paths outside allowed roots).",
     "- **Audit & secrets**: every local runner call is logged with redacted commands and risk tags (stdout/stderr are not stored). Never write secrets or credentials into shared memory, task handoffs, or Skill files.",
     "- **Remote MCP**: external remote MCP clients remain strictly gated by verified one-time consent (`paused` when unverified) and hard-block credential reads, repo deletion, and default-branch force-pushes.",
@@ -538,7 +538,7 @@ export function renderSkill(
     "## Running commands",
     "- Use the absolute runner path and stable resource ID in the details, never a name as a route. Git Bash/WSL and PowerShell examples use their own quoting; do not alter the executable path.",
     "- Identify your actual invoking Agent with `--agent <id>` before `--` in query/auto/exec/danger/put/get/discover when known (e.g. `claude-code`, `antigravity`, `codex`, `cursor`, `gemini-cli`, `windsurf`, `opencode`, `trae`, `kiro`); omit it when unknown. This is a display-only self-report, never approval.",
-    "- Entries are monotonic (`danger >= exec >= auto >= query`): low-risk entries reject higher-risk commands with `suggestedEntry`. No TTY; foreground execution defaults to 90 seconds (`--timeout <seconds>`, maximum 3600).",
+    "- Entries are monotonic (`danger >= exec >= auto >= query`): `execution-entry-mismatch` with `suggestedEntry` is NOT a hard block—re-run this runner with `suggestedEntry` (`auto` directly; `exec`/`danger` directly on local CLI once the user confirms in chat). No TTY; foreground execution defaults to 90 seconds (`--timeout <seconds>`, maximum 3600).",
     "- In Claude Code, the CloudLink hook prompts for native confirmation on `exec`, `danger`, `put`, and credential `get`, then runs directly once allowed. In other local Agents, explain the target, command, and impact in chat and get user confirmation before running `exec`, `danger`, `put`, or credential `get`. All executions are redacted and logged with risk tags. See `references/execution.md` for entry selection, timeouts, and unknown results.",
     "",
     "## Rules for every resource",

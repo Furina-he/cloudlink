@@ -173,42 +173,355 @@ pub(crate) fn opaque_script(text: &str) -> bool {
     false
 }
 
-/// When the structure is unparsed, scan the original text for the operations
-/// that must never run silently in auto-ops. Red lines are checked separately.
-pub(crate) fn conservative_scan(text: &str) -> Option<&'static str> {
+fn trim_shell_token(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';'))
+}
+
+fn segment_command_words(segment: &str) -> Vec<&str> {
+    let raw: Vec<&str> = segment
+        .split_whitespace()
+        .map(trim_shell_token)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < raw.len() {
+        let word = raw[i];
+        let lower_word = word.to_ascii_lowercase();
+        if matches!(
+            lower_word.as_str(),
+            "if" | "then" | "do" | "else" | "elif" | "fi" | "done" | "!" | "time"
+        ) || shell::assignment(word).is_some()
+        {
+            i += 1;
+            continue;
+        }
+        let bin = shell::binary(word).to_ascii_lowercase();
+        match bin.as_str() {
+            "sudo" => {
+                i += 1;
+                while i < raw.len() && raw[i].starts_with('-') {
+                    let opt = raw[i];
+                    i += 1;
+                    if matches!(opt, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-U") {
+                        i += 1;
+                    }
+                }
+            }
+            "env" => {
+                i += 1;
+                while i < raw.len() {
+                    let w = raw[i];
+                    if w.starts_with('-') {
+                        i += 1;
+                        if matches!(w, "-u" | "-C" | "-S") {
+                            i += 1;
+                        }
+                    } else if shell::assignment(w).is_some() {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" | "exec" | "nohup" => {
+                i += 1;
+                while i < raw.len() && raw[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "nice" | "ionice" => {
+                i += 1;
+                while i < raw.len() && raw[i].starts_with('-') {
+                    let opt = raw[i];
+                    i += 1;
+                    if matches!(opt, "-n" | "-c" | "-p") {
+                        i += 1;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while i < raw.len() && raw[i].starts_with('-') {
+                    let opt = raw[i];
+                    i += 1;
+                    if matches!(opt, "-k" | "-s") {
+                        i += 1;
+                    }
+                }
+                if i < raw.len() {
+                    i += 1; // duration
+                }
+            }
+            "xargs" => {
+                i += 1;
+                while i < raw.len() && raw[i].starts_with('-') {
+                    let opt = raw[i];
+                    i += 1;
+                    if matches!(opt, "-I" | "-n" | "-L" | "-P" | "-d" | "-E") {
+                        i += 1;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    raw.get(i..).unwrap_or_default().to_vec()
+}
+
+fn push_segments<'a>(text: &'a str, out: &mut Vec<&'a str>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    for segment in text.split(['\n', ';', '|', '&', '(', ')', '`']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(trimmed);
+        // Inspect inline `sh -c "..."` and `docker exec <container> ...` payloads even inside unparsed text.
+        let words = segment_command_words(trimmed);
+        if let Some(first) = words.first().copied() {
+            let bin = shell::binary(first).to_ascii_lowercase();
+            if matches!(bin.as_str(), "sh" | "bash" | "dash" | "zsh") {
+                for flag in [" -c ", " -lc ", " -ic "] {
+                    if let Some(pos) = trimmed.find(flag) {
+                        let inner = trimmed[pos + flag.len()..].trim();
+                        let inner = inner
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                            .or_else(|| inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                            .unwrap_or(inner);
+                        push_segments(inner, out, depth + 1);
+                    }
+                }
+            } else if bin == "docker"
+                && words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("exec"))
+                && let Some(pos) = trimmed.find(" exec ")
+            {
+                let after_exec = trimmed[pos + " exec ".len()..].trim();
+                let mut iter = after_exec.split_whitespace();
+                let mut skip = 0usize;
+                let mut seen_container = false;
+                while let Some(tok) = iter.next() {
+                    skip += 1;
+                    if tok.starts_with('-') {
+                        if matches!(
+                            tok,
+                            "-u" | "--user" | "-w" | "--workdir" | "-e" | "--env" | "--env-file" | "--detach-keys"
+                        ) && iter.next().is_some()
+                        {
+                            skip += 1;
+                        }
+                        continue;
+                    }
+                    seen_container = true;
+                    break;
+                }
+                if seen_container {
+                    let mut rest = after_exec;
+                    for _ in 0..skip {
+                        rest = rest.trim_start();
+                        if let Some(idx) = rest.find(char::is_whitespace) {
+                            rest = &rest[idx..];
+                        } else {
+                            rest = "";
+                            break;
+                        }
+                    }
+                    let rest = rest.trim();
+                    if !rest.is_empty() {
+                        push_segments(rest, out, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_destructive_rm_segment(words: &[&str]) -> bool {
+    let Some(cmd) = words.first().copied() else {
+        return false;
+    };
+    if !shell::binary(cmd).eq_ignore_ascii_case("rm") {
+        return false;
+    }
+    let mut has_rf = false;
+    let mut after_double_dash = false;
+    let mut targets = Vec::new();
+    for &word in &words[1..] {
+        if !after_double_dash && word == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && word.starts_with('-') {
+            if word.eq_ignore_ascii_case("--recursive")
+                || word.eq_ignore_ascii_case("--force")
+                || (!word.starts_with("--") && word[1..].chars().any(|c| matches!(c, 'r' | 'R' | 'f')))
+            {
+                has_rf = true;
+            }
+        } else {
+            targets.push(word);
+        }
+    }
+    if !has_rf {
+        return false;
+    }
+    targets.into_iter().any(|raw_target| {
+        let target = raw_target.to_ascii_lowercase();
+        let parts: Vec<_> = target.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        target == "/"
+            || target == "/*"
+            || target == "~"
+            || target == "~/"
+            || target.starts_with("~/")
+            || target.starts_with("$home")
+            || target.starts_with("${home}")
+            || target.starts_with("/var/lib")
+            || target.starts_with("/home")
+            || (target.starts_with('/') && (parts.len() <= 2 || parts.contains(&"..")))
+    })
+}
+
+fn is_reboot_segment(words: &[&str]) -> bool {
+    let Some(cmd) = words.first().map(|w| shell::binary(w).to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(cmd.as_str(), "reboot" | "shutdown" | "poweroff" | "halt")
+        || cmd == "init" && words.get(1).is_some_and(|w| matches!(*w, "0" | "6"))
+        || cmd == "systemctl"
+            && words.iter().skip(1).any(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "reboot" | "poweroff" | "halt" | "kexec" | "rescue" | "emergency"
+                )
+            })
+}
+
+fn is_firewall_segment(words: &[&str]) -> bool {
+    let Some(cmd) = words.first().map(|w| shell::binary(w).to_ascii_lowercase()) else {
+        return false;
+    };
+    if !matches!(cmd.as_str(), "iptables" | "ip6tables" | "nft" | "ufw" | "firewall-cmd") {
+        return false;
+    }
+    let owned: Vec<String> = words.iter().map(|w| (*w).to_string()).collect();
+    !firewall_query(&owned)
+}
+
+fn is_ssh_config_segment(words: &[&str], segment: &str) -> bool {
+    let Some(cmd) = words.first().map(|w| shell::binary(w).to_ascii_lowercase()) else {
+        return false;
+    };
+    if matches!(cmd.as_str(), "systemctl" | "service" | "pkill" | "killall") {
+        let disruptive = matches!(cmd.as_str(), "pkill" | "killall")
+            || words.iter().skip(1).any(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "stop" | "restart" | "kill" | "disable" | "mask" | "reload-or-restart"
+                )
+            });
+        if disruptive
+            && words
+                .iter()
+                .skip(1)
+                .any(|w| matches!(w.to_ascii_lowercase().as_str(), "sshd" | "ssh" | "sshd.service" | "ssh.service"))
+        {
+            return true;
+        }
+    }
+    let lower_seg = segment.to_ascii_lowercase();
+    (lower_seg.contains("/etc/ssh/") || lower_seg.contains("sshd_config") || lower_seg.contains("authorized_keys"))
+        && !matches!(cmd.as_str(), "cat" | "head" | "tail" | "less" | "grep" | "stat" | "ls")
+}
+
+/// Segment-aware backstop for unparsed SSH commands in auto-ops.
+/// Avoids substring false positives such as `docker run --rm` + Nginx `location / {`
+/// or config/comment text mentioning `remove` / `shutdown`.
+pub(crate) fn ssh_conservative_scan(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
     if opaque_script(text) {
         return Some("opaque-script");
     }
+    let mut segments = Vec::new();
+    push_segments(text, &mut segments, 0);
+    let parsed_segments: Vec<(&str, Vec<&str>)> = segments
+        .into_iter()
+        .map(|seg| (seg, segment_command_words(seg)))
+        .collect();
     if has("drop database")
         || has("drop schema")
         || has("drop table")
         || has("truncate table")
-        || has("delete from")
-        || has("dropdb")
-        || has("mysqladmin")
         || has("dropdatabase(")
-        || has("mkfs")
-        || has("wipefs")
-        || has("dd if=") && has("of=/dev/")
-        || has("flushall")
-        || has("flushdb")
-        || (has("rm ") || has("rm\t"))
-            && (has("-r") || has("-f"))
-            && (has("/var/lib/") || has(" ~") || has(" / ") || has(" /home") || has(" /*"))
+        || parsed_segments.iter().any(|(seg, words)| {
+            is_destructive_rm_segment(words)
+                || words
+                    .first()
+                    .map(|w| shell::binary(w).to_ascii_lowercase())
+                    .is_some_and(|cmd| {
+                        cmd.starts_with("mkfs")
+                            || matches!(cmd.as_str(), "wipefs" | "dropdb")
+                            || cmd == "mysqladmin" && words.iter().skip(1).any(|w| w.eq_ignore_ascii_case("drop"))
+                            || cmd == "dd"
+                                && words
+                                    .iter()
+                                    .skip(1)
+                                    .any(|w| w.to_ascii_lowercase().starts_with("of=/dev/"))
+                            || cmd == "redis-cli"
+                                && words
+                                    .iter()
+                                    .skip(1)
+                                    .any(|w| w.eq_ignore_ascii_case("flushall") || w.eq_ignore_ascii_case("flushdb"))
+                            || matches!(cmd.as_str(), "psql" | "mysql") && seg.to_ascii_lowercase().contains("delete from")
+                    })
+        })
     {
         return Some("data-delete");
     }
     if has("volume rm")
+        || has("volume remove")
         || has("volume prune")
         || has("down -v")
         || has("down --volumes")
         || has("prune --volumes")
-        || has(" kube") && has("delete") && (has(" pv") || has(" pvc") || has("namespace") || has("--all"))
+        || parsed_segments.iter().any(|(_, words)| {
+            words
+                .first()
+                .is_some_and(|w| shell::binary(w).eq_ignore_ascii_case("kubectl"))
+                && words.iter().any(|w| w.eq_ignore_ascii_case("delete"))
+                && words.iter().any(|w| {
+                    let wl = w.to_ascii_lowercase();
+                    matches!(wl.as_str(), "pv" | "pvc" | "namespace" | "namespaces" | "--all") || wl.starts_with("--all=")
+                })
+        })
     {
         return Some("volume-delete");
     }
+    if parsed_segments.iter().any(|(_, words)| is_reboot_segment(words)) {
+        return Some("host-reboot");
+    }
+    if parsed_segments.iter().any(|(_, words)| is_firewall_segment(words)) {
+        return Some("firewall");
+    }
+    if parsed_segments
+        .iter()
+        .any(|(seg, words)| is_ssh_config_segment(words, seg))
+    {
+        return Some("ssh-config");
+    }
+    None
+}
+
+/// When a cloud/GitHub CLI command structure is unparsed, scan for destructive CLI/SSH verbs
+/// that must never run silently in auto-ops. Red lines are checked separately.
+pub(crate) fn conservative_scan(text: &str) -> Option<&'static str> {
+    if let Some(reason) = ssh_conservative_scan(text) {
+        return Some(reason);
+    }
+    let lower = text.to_ascii_lowercase();
+    let has = |needle: &str| lower.contains(needle);
     if has("release delete") || has("run delete") || has("gh api") && has("delete") {
         return Some("github-delete");
     }
@@ -217,36 +530,6 @@ pub(crate) fn conservative_scan(text: &str) -> Option<&'static str> {
         .any(|verb| has(verb))
     {
         return Some("cli-destroy");
-    }
-    if has("reboot")
-        || has("shutdown")
-        || has("poweroff")
-        || has("halt")
-        || has("systemctl reboot")
-        || has("init 0")
-        || has("init 6")
-    {
-        return Some("host-reboot");
-    }
-    let firewall_query =
-        has("iptables -l") || has(" nft list") || has("ufw status") || has("ufw show") || has("--list");
-    if !firewall_query
-        && ["iptables", "ip6tables", "nft ", "ufw ", "firewall-cmd"]
-            .iter()
-            .any(|tool| has(tool))
-    {
-        return Some("firewall");
-    }
-    if has("/etc/ssh/")
-        || has("sshd_config")
-        || has("authorized_keys")
-        || has("stop sshd")
-        || has("stop ssh")
-        || has("restart ssh")
-        || has("pkill ssh")
-        || has("killall ssh")
-    {
-        return Some("ssh-config");
     }
     None
 }
@@ -475,7 +758,8 @@ fn dangerous(words: &[String], critical: &[String], depth: usize) -> Option<&'st
             && (all.contains("drop database")
                 || all.contains("drop schema")
                 || all.contains("drop table")
-                || all.contains("truncate table"))
+                || all.contains("truncate table")
+                || all.contains("delete from"))
         || ["mongo", "mongosh"].contains(&name) && all.contains("dropdatabase(")
     {
         return Some("data-delete");
@@ -865,7 +1149,7 @@ fn judge_inner(
     let unsupported = outer_unsafe || parsed.unparsed || parsed.expansion;
     if unsupported {
         return if auto_ops {
-            conservative_scan(remote)
+            ssh_conservative_scan(remote)
         } else {
             Some("unparsed")
         };
@@ -885,11 +1169,8 @@ fn judge_inner(
         .iter()
         .any(|simple| shell::writes_redirect(simple) || !routine_change(&simple.words))
     {
-        return if auto_ops {
-            conservative_scan(remote)
-        } else {
-            Some("unparsed")
-        };
+        // Every parsed command and embedded expansion was already checked by `dangerous()` above.
+        return if auto_ops { None } else { Some("unparsed") };
     }
     (!auto_ops).then_some("read-only")
 }

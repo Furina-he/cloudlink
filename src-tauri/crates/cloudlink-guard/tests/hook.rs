@@ -306,7 +306,7 @@ fn p16f_local_cli_runs_heredocs_credentials_and_monotonic_entries_with_risk_audi
         }
     }
 
-    // Low-risk entry elevation is rejected with suggestedEntry; runtime tamper stays hard-denied.
+    // Low-risk entry elevation is rejected with suggestedEntry + local guidance; runtime tamper stays hard-denied.
     let mismatch = fixture.run(
         b"",
         &["query", "--env", "windows", "--asset", "ast-test", "--", "docker restart api"],
@@ -316,6 +316,21 @@ fn p16f_local_cli_runs_heredocs_credentials_and_monotonic_entries_with_risk_audi
     assert_eq!(mismatch_report["state"], "denied");
     assert_eq!(mismatch_report["reasonId"], "execution-entry-mismatch");
     assert_eq!(mismatch_report["suggestedEntry"], "exec");
+    assert_eq!(mismatch_report["hardDenied"], false);
+    assert_eq!(mismatch_report["nextAction"], "confirm-then-run-suggested-entry");
+    assert!(mismatch_report["hint"].as_str().is_some_and(|h| h.contains("NOT a hard guard block") && h.contains("'exec'")));
+
+    let danger_mismatch = fixture.run(
+        b"",
+        &["auto", "--env", "windows", "--asset", "ast-test", "--", "ufw allow 80"],
+    );
+    assert_eq!(danger_mismatch.status.code(), Some(125));
+    let danger_report: Value = serde_json::from_slice(&danger_mismatch.stderr).unwrap();
+    assert_eq!(danger_report["reasonId"], "execution-entry-mismatch");
+    assert_eq!(danger_report["riskReasonId"], "firewall");
+    assert_eq!(danger_report["suggestedEntry"], "danger");
+    assert_eq!(danger_report["hardDenied"], false);
+    assert_eq!(danger_report["nextAction"], "confirm-then-run-suggested-entry");
 
     let tamper = fixture.run(
         b"",
@@ -325,6 +340,28 @@ fn p16f_local_cli_runs_heredocs_credentials_and_monotonic_entries_with_risk_audi
     let tamper_report: Value = serde_json::from_slice(&tamper.stderr).unwrap();
     assert_eq!(tamper_report["state"], "denied");
     assert_eq!(tamper_report["reasonId"], "runtime-protected");
+    assert_eq!(tamper_report["hardDenied"], true);
+
+    // Auto-ops allows `docker run --rm` + Nginx `location / {` directly via `auto`.
+    fixture.policy(json!({"version":1,"resources":[{"id":"ast-test","kind":"vps","handle":"test-vps","mode":"auto-ops","envIds":["windows"],"hosts":[],"criticalServices":[]}]}));
+    let nginx_certbot = "printf \"server {\\n location / { return 308 https://example.com; }\\n}\\n\" | sudo tee /tmp/test.conf >/dev/null && docker run --rm certbot/certbot certonly";
+    let auto_ok = fixture.run(
+        b"",
+        &["auto", "--env", "windows", "--asset", "ast-test", "--", nginx_certbot],
+    );
+    assert_eq!(auto_ok.status.code(), Some(0), "{:?}", String::from_utf8_lossy(&auto_ok.stderr));
+    let auto_report: Value = serde_json::from_slice(&auto_ok.stderr).unwrap();
+    assert_eq!(auto_report["state"], "succeeded", "{auto_report}");
+
+    let query_to_auto = fixture.run(
+        b"",
+        &["query", "--env", "windows", "--asset", "ast-test", "--", "docker restart api"],
+    );
+    assert_eq!(query_to_auto.status.code(), Some(125));
+    let query_to_auto_report: Value = serde_json::from_slice(&query_to_auto.stderr).unwrap();
+    assert_eq!(query_to_auto_report["suggestedEntry"], "auto");
+    assert_eq!(query_to_auto_report["hardDenied"], false);
+    assert_eq!(query_to_auto_report["nextAction"], "retry-with-suggested-entry");
 
     // Verify audit records preserved risk tags on allowed local runs.
     let records = fixture.records();
