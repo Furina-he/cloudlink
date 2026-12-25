@@ -2557,84 +2557,102 @@ mod tests {
 
     #[test]
     fn classify_ssh_failure_maps_desensitized_diagnostics() {
-        let cases: &[(&str, Option<i32>, bool, bool, ProbeErrorCode, &str)] = &[
-            (
-                "ssh: connect to host 203.0.113.10 port 22: Connection timed out",
-                Some(255),
-                false,
-                false,
-                ProbeErrorCode::SshUnavailable,
-                DIAG_TCP_TIMEOUT,
-            ),
-            (
-                "kex_exchange_identification: read: Connection reset by peer",
-                Some(255),
-                false,
-                false,
-                ProbeErrorCode::SshUnavailable,
-                DIAG_SSH_HANDSHAKE_TIMEOUT,
-            ),
-            (
-                "ssh: connect to host 203.0.113.10 port 22: Connection refused",
-                Some(255),
-                false,
-                false,
-                ProbeErrorCode::SshUnavailable,
-                DIAG_CONNECTION_REFUSED,
-            ),
-            (
-                "root@203.0.113.10: Permission denied (publickey,password).",
-                Some(255),
-                false,
-                false,
-                ProbeErrorCode::SshUnavailable,
-                DIAG_AUTH_FAILED,
-            ),
-            (
-                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
-                Some(255),
-                false,
-                false,
-                ProbeErrorCode::ServerIdentityMismatch,
-                DIAG_HOST_KEY_CHANGED,
-            ),
-            (
-                "sudo: a password is required",
-                Some(1),
-                false,
-                false,
-                ProbeErrorCode::PermissionDenied,
-                DIAG_REMOTE_PERMISSION_DENIED,
-            ),
-            (
-                "CLOUDLINK_ERR=READBACK_FAILED",
-                Some(48),
-                false,
-                false,
-                ProbeErrorCode::ReadbackFailed,
-                DIAG_PROBE_READBACK_FAILED,
-            ),
-            (
-                "",
-                None,
-                true,
-                false,
-                ProbeErrorCode::SshUnavailable,
-                DIAG_SSH_HANDSHAKE_TIMEOUT,
-            ),
-            (
-                "",
-                None,
-                true,
-                true,
-                ProbeErrorCode::SshUnavailable,
-                DIAG_BACKFILL_TIMEOUT,
-            ),
+        struct FailureCase {
+            stderr: &'static str,
+            code: Option<i32>,
+            timed_out: bool,
+            first_line: bool,
+            expected_code: ProbeErrorCode,
+            expected_diag: &'static str,
+        }
+        let cases = [
+            FailureCase {
+                stderr: "ssh: connect to host 203.0.113.10 port 22: Connection timed out",
+                code: Some(255),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::SshUnavailable,
+                expected_diag: DIAG_TCP_TIMEOUT,
+            },
+            FailureCase {
+                stderr: "kex_exchange_identification: read: Connection reset by peer",
+                code: Some(255),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::SshUnavailable,
+                expected_diag: DIAG_SSH_HANDSHAKE_TIMEOUT,
+            },
+            FailureCase {
+                stderr: "ssh: connect to host 203.0.113.10 port 22: Connection refused",
+                code: Some(255),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::SshUnavailable,
+                expected_diag: DIAG_CONNECTION_REFUSED,
+            },
+            FailureCase {
+                stderr: "root@203.0.113.10: Permission denied (publickey,password).",
+                code: Some(255),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::SshUnavailable,
+                expected_diag: DIAG_AUTH_FAILED,
+            },
+            FailureCase {
+                stderr: "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
+                code: Some(255),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::ServerIdentityMismatch,
+                expected_diag: DIAG_HOST_KEY_CHANGED,
+            },
+            FailureCase {
+                stderr: "sudo: a password is required",
+                code: Some(1),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::PermissionDenied,
+                expected_diag: DIAG_REMOTE_PERMISSION_DENIED,
+            },
+            FailureCase {
+                stderr: "CLOUDLINK_ERR=READBACK_FAILED",
+                code: Some(48),
+                timed_out: false,
+                first_line: false,
+                expected_code: ProbeErrorCode::ReadbackFailed,
+                expected_diag: DIAG_PROBE_READBACK_FAILED,
+            },
+            FailureCase {
+                stderr: "",
+                code: None,
+                timed_out: true,
+                first_line: false,
+                expected_code: ProbeErrorCode::SshUnavailable,
+                expected_diag: DIAG_SSH_HANDSHAKE_TIMEOUT,
+            },
+            FailureCase {
+                stderr: "",
+                code: None,
+                timed_out: true,
+                first_line: true,
+                expected_code: ProbeErrorCode::SshUnavailable,
+                expected_diag: DIAG_BACKFILL_TIMEOUT,
+            },
         ];
-        for (stderr, code, timed_out, first_line, expected_code, expected_diag) in cases {
-            let err = classify_ssh_failure(*code, stderr.as_bytes(), *timed_out, *first_line);
-            assert_eq!(err.code, *expected_code, "stderr={stderr}");
-            assert_eq!(err.diagnostic.as_deref(), Some(*expected_diag), "stderr={stderr}");
+        for case in cases {
+            let err = classify_ssh_failure(
+                case.code,
+                case.stderr.as_bytes(),
+                case.timed_out,
+                case.first_line,
+            );
+            assert_eq!(err.code, case.expected_code, "stderr={}", case.stderr);
+            assert_eq!(
+                err.diagnostic.as_deref(),
+                Some(case.expected_diag),
+                "stderr={}",
+                case.stderr
+            );
             // Must never leak IP addresses or raw stderr text into diagnostic IDs
             assert!(!err.diagnostic.as_deref().unwrap().contains("203.0.113.10"));
         }

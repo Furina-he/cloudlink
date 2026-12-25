@@ -795,6 +795,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
 
   const handleZoomDelta = useCallback(
     (delta: number) => {
+      if (graphStatus !== "ready" || layoutNodes.length === 0) return
       finishMotion(false)
       const cur = useUIStore.getState().memoryViewport
       const pivotX = stageSize.w > 0 ? stageSize.w / 2 : 400
@@ -802,7 +803,7 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
       const next = zoomAroundPoint(cur, cur.scale + delta, pivotX, pivotY)
       useUIStore.getState().setMemoryViewport({ ...next, autoFit: false })
     },
-    [finishMotion, stageSize.w, stageSize.h]
+    [finishMotion, graphStatus, layoutNodes.length, stageSize.w, stageSize.h]
   )
 
   const handleLayoutSettingChange = useCallback(

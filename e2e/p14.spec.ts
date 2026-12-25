@@ -174,6 +174,7 @@ test.describe("P14c 全画布记忆图谱与独立知识详情", () => {
 
     const stage = page.locator('[data-mg-stage="true"]')
     await expect(stage).toBeVisible()
+    await expect(stage.locator('[data-mg-node="project:prj_website"]')).toBeVisible()
     // 连续缩小触发按项目聚合（scale < 0.72，落在约 60% 的清晰聚类比例）
     const zoomOut = stage.getByRole("button", { name: "缩小" })
     for (let i = 0; i < 2; i++) {
@@ -341,7 +342,8 @@ for (const [width, height] of [[1000, 680], [760, 520]]) {
         await expect(page.locator("html")).toHaveClass(new RegExp(theme))
         await expect(stage.locator('[data-mg-node="memory:mem_prj_release"]')).toBeInViewport()
         const box = (await stage.boundingBox())!
-        expect(box.width).toBe(nav === "top" ? width : width - 200)
+        const expectedSideWidth = width < 860 ? 184 : 208
+        expect(box.width).toBe(nav === "top" ? width : width - expectedSideWidth)
         expect(box.x + box.width).toBeLessThanOrEqual(width)
         expect(box.y + box.height).toBeLessThanOrEqual(height)
         await p14Shot(page, `p14c-graph-${theme}-${nav}-${width}`)
