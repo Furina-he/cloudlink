@@ -1083,3 +1083,221 @@ fn p15b_same_timestamp_multi_records_disconnect_resume_and_realignment() {
             .any(|a| a.message_id == ActivityMessageId::MonitorPolicyUpdated)
     );
 }
+
+#[test]
+fn p17a_backoff_preemption_diagnostics_and_target_version_alignment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use super::monitor::PollBackoffState;
+    use crate::monitor::lifecycle::{DIAG_SSH_HANDSHAKE_TIMEOUT, TransportError};
+
+    // 1. Exponential backoff schedule: 1m -> 2m -> 5m -> 15m (capped)
+    assert_eq!(PollBackoffState::interval_for_failures(0), Duration::from_secs(60));
+    assert_eq!(PollBackoffState::interval_for_failures(1), Duration::from_secs(120));
+    assert_eq!(PollBackoffState::interval_for_failures(2), Duration::from_secs(300));
+    assert_eq!(PollBackoffState::interval_for_failures(3), Duration::from_secs(900));
+    assert_eq!(PollBackoffState::interval_for_failures(8), Duration::from_secs(900));
+
+    let f = Fixture::new();
+    let srv = f.seed_ready_server();
+    let asset_id = srv.id().to_string();
+    seed_running_monitor(&f, &asset_id, "host-p17a", "pdb-p17a");
+
+    struct PreemptableTransport {
+        bg_entered: Mutex<Option<mpsc::Sender<()>>>,
+        fail_with_diag: AtomicBool,
+        block_streaming: AtomicBool,
+        bg_saw_cancel: AtomicBool,
+    }
+
+    impl ProbeSshTransport for PreemptableTransport {
+        fn run_remote(
+            &self,
+            _target: &RemoteSshTarget,
+            _remote_cmd: &str,
+            stdin: &[u8],
+            _timeout: Duration,
+        ) -> Result<RemoteExecOutput, ProbeErrorCode> {
+            let script = String::from_utf8_lossy(stdin);
+            if script.contains("SYS_INFO=$(check_scope") {
+                return Ok(RemoteExecOutput {
+                    exit_code: 0,
+                    stdout: b"OS=Linux\nARCH=x86_64\nHOST_ID=host-p17a\nUID=1000\nCAN_SUDO=1\nSYSTEMD_SYSTEM=1\nSYSTEMD_USER=1\nUSER_LINGER=yes\nSYS_INFO=1 0 1\nUSR_INFO=0 0 0\nSYS_ACTIVE=1\nUSR_ACTIVE=0\n".to_vec(),
+                    stderr: Vec::new(),
+                });
+            }
+            if script.contains("snapshot --db") {
+                let sample = sample_at(crate::time::now_secs() * 1000, "p17:verify:1", 14.0, 1_000_000_000);
+                let report = ProbeHealthReport {
+                    ok: true,
+                    version: "0.10.0".into(),
+                    protocol_version: PROBE_PROTOCOL_VERSION,
+                    platform: "linux".into(),
+                    arch: ProbeArch::X86_64,
+                    db_schema_version: 2,
+                    db_bytes: 16_384,
+                    sample_count: 1,
+                    latest_sample: Some(sample),
+                    capabilities: mock_caps(),
+                    checked_at: crate::time::now_rfc3339(),
+                    source_db_id: Some("pdb-p17a".into()),
+                    host_identity: Some("host-p17a".into()),
+                    rollup_revision: Some(1),
+                    coverage: None,
+                };
+                return Ok(RemoteExecOutput {
+                    exit_code: 0,
+                    stdout: serde_json::to_vec(&report).unwrap(),
+                    stderr: Vec::new(),
+                });
+            }
+            // On-demand SSH snapshot script
+            Ok(RemoteExecOutput {
+                exit_code: 0,
+                stdout: b"BOOT_ID=boot-p17\nCORES=4\nCPU1=100 0 50 850 0 0 0 0\nCPU2=120 0 60 920 0 0 0 0\nUPTIME=1200\nLOAD=0.25 0.20 0.15\nMEM=4194304 2097152 0 0\nDISK=41943040 10485760\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+
+        fn run_remote_streaming_phased(
+            &self,
+            _target: &RemoteSshTarget,
+            _remote_cmd: &str,
+            _stdin: &[u8],
+            _first_line_timeout: Duration,
+            _total_timeout: Duration,
+            cancel: Option<&AtomicBool>,
+            _on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
+        ) -> Result<i32, TransportError> {
+            if let Some(tx) = self.bg_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if self.block_streaming.load(Ordering::SeqCst) {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        self.bg_saw_cancel.store(true, Ordering::SeqCst);
+                        return Err(TransportError::cancelled());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if self.fail_with_diag.load(Ordering::SeqCst) {
+                return Err(TransportError::with_diagnostic(
+                    ProbeErrorCode::SshUnavailable,
+                    DIAG_SSH_HANDSHAKE_TIMEOUT,
+                ));
+            }
+            Err(TransportError::new(ProbeErrorCode::SshUnavailable))
+        }
+    }
+
+    let transport = Arc::new(PreemptableTransport {
+        bg_entered: Mutex::new(None),
+        fail_with_diag: AtomicBool::new(true),
+        block_streaming: AtomicBool::new(false),
+        bg_saw_cancel: AtomicBool::new(false),
+    });
+    let empty_dir = tempfile::tempdir().unwrap();
+    f.backend.set_monitor_harness(
+        transport.clone(),
+        Arc::new(LocalDirArtifactSource::new(empty_dir.path())),
+        "unused",
+        "0.12.0",
+    );
+
+    // 2. Built-in targetVersion aligns to desktop version without overwriting older installedVersion
+    let aligned = f.backend.get_server_monitor(&asset_id).unwrap();
+    assert_eq!(aligned.installed_version.as_deref(), Some("0.9.0"));
+    assert_eq!(aligned.target_version.as_deref(), Some("0.12.0"));
+    let listed = f.backend.list_server_monitors().unwrap();
+    assert_eq!(listed[0].installed_version.as_deref(), Some("0.9.0"));
+    assert_eq!(listed[0].target_version.as_deref(), Some("0.12.0"));
+
+    // 3. Consecutive background failures escalate backoff (1 -> 2 -> 3) and record desensitized diagnostic
+    let _ = f.backend.poll_server_monitor(asset_id.clone()).unwrap_err();
+    let st1 = f.backend.monitor.poll_backoff_state(&asset_id).unwrap();
+    assert_eq!(st1.consecutive_failures, 1);
+    assert_eq!(st1.next_interval(), Duration::from_secs(120));
+
+    let failed = f.backend.get_server_monitor(&asset_id).unwrap();
+    assert_eq!(failed.state, ProbeLifecycleState::Unverified);
+    assert_eq!(
+        failed.last_error.as_ref().and_then(|e| e.detail.as_deref()),
+        Some(DIAG_SSH_HANDSHAKE_TIMEOUT)
+    );
+    let acts = f
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 10,
+            kinds: Some(vec![ActivityKind::Monitor]),
+            asset_id: Some(asset_id.clone()),
+        })
+        .unwrap();
+    assert!(acts.iter().any(|a| {
+        a.message_id == ActivityMessageId::MonitorSynced
+            && a.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("reason=ssh-handshake-timeout"))
+    }));
+
+    let _ = f.backend.poll_server_monitor(asset_id.clone()).unwrap_err();
+    assert_eq!(
+        f.backend.monitor.poll_backoff_state(&asset_id).unwrap().next_interval(),
+        Duration::from_secs(300)
+    );
+    let _ = f.backend.poll_server_monitor(asset_id.clone()).unwrap_err();
+    assert_eq!(
+        f.backend.monitor.poll_backoff_state(&asset_id).unwrap().next_interval(),
+        Duration::from_secs(900)
+    );
+
+    // 4. Foreground verify preempts an in-flight background poll instead of returning MonitorBusy,
+    //    and clears backoff upon success!
+    let (entered_tx, entered_rx) = mpsc::channel();
+    transport.block_streaming.store(true, Ordering::SeqCst);
+    *transport.bg_entered.lock().unwrap() = Some(entered_tx);
+    let bg_backend = Arc::clone(&f.backend);
+    let bg_id = asset_id.clone();
+    let bg_handle = std::thread::spawn(move || bg_backend.poll_server_monitor(bg_id));
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background poll should enter streaming transport");
+
+    let verify_res = f
+        .backend
+        .verify_server_monitor(&asset_id)
+        .expect("foreground verify preempts background");
+    assert_eq!(verify_res.status.state, ProbeLifecycleState::Running);
+    assert_eq!(verify_res.status.installed_version.as_deref(), Some("0.10.0"));
+    assert_eq!(verify_res.status.target_version.as_deref(), Some("0.12.0"));
+    assert!(transport.bg_saw_cancel.load(Ordering::SeqCst));
+    let _ = bg_handle.join().unwrap();
+
+    // Backoff reset to 0 failures (60s normal interval) after successful foreground verify
+    let after_ok = f.backend.monitor.poll_backoff_state(&asset_id).unwrap();
+    assert_eq!(after_ok.consecutive_failures, 0);
+    assert_eq!(after_ok.next_interval(), Duration::from_secs(60));
+
+    // 5. Foreground read_server_ssh_snapshot also preempts an in-flight background poll
+    let (entered_tx2, entered_rx2) = mpsc::channel();
+    *transport.bg_entered.lock().unwrap() = Some(entered_tx2);
+    transport.bg_saw_cancel.store(false, Ordering::SeqCst);
+    let bg_backend2 = Arc::clone(&f.backend);
+    let bg_id2 = asset_id.clone();
+    let bg_handle2 = std::thread::spawn(move || bg_backend2.poll_server_monitor(bg_id2));
+
+    entered_rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second background poll should enter streaming transport");
+    let snap = f
+        .backend
+        .read_server_ssh_snapshot(&asset_id)
+        .expect("foreground snapshot preempts background");
+    assert_eq!(snap.source, "ssh-snapshot");
+    assert!(transport.bg_saw_cancel.load(Ordering::SeqCst));
+    let _ = bg_handle2.join().unwrap();
+}

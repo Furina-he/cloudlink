@@ -23,7 +23,12 @@ import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
 import { useMonitorStore } from "@/stores/monitor"
 import { useUIStore } from "@/stores/ui"
-import { rangeWindowMs } from "./formatters"
+import {
+  isProbeUpgradeAvailable,
+  probeDegradationNotes,
+  probeDiagnosticReason,
+  rangeWindowMs,
+} from "./formatters"
 
 const FALLBACK_RETENTION_DAYS = 30
 
@@ -180,6 +185,9 @@ export function MonitorInstallDialog() {
   const activeIdx = progress?.stepIndex ?? 0
   const lastErr = monitor?.lastError
   const failedStageText = lastErr?.step ? (m.stageLabel[lastErr.step] ?? lastErr.step) : undefined
+  const diagReason = probeDiagnosticReason(monitor)
+  const upgradeAvailable = isProbeUpgradeAvailable(monitor?.installedVersion, monitor?.targetVersion)
+  const degradationNotes = probeDegradationNotes(monitor)
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && close()}>
@@ -233,16 +241,46 @@ export function MonitorInstallDialog() {
               <PrefRow
                 label={server.name}
                 hint={
-                  isSettings
-                    ? d.settingsDescription(
-                        m.scopeLabel[monitor?.serviceScope ?? "none"],
-                        monitor?.lastSampleAt
-                          ? copy.health.card.observed(formatRelative(monitor.lastSampleAt))
-                          : copy.health.sourceLabel.none
-                      )
-                    : d.installDescription
+                  <span className="flex flex-col gap-0.5">
+                    <span>
+                      {isSettings
+                        ? d.settingsDescription(
+                            m.scopeLabel[monitor?.serviceScope ?? "none"],
+                            monitor?.lastSampleAt
+                              ? copy.health.card.observed(formatRelative(monitor.lastSampleAt))
+                              : copy.health.sourceLabel.none
+                          )
+                        : d.installDescription}
+                    </span>
+                    {isSettings &&
+                      degradationNotes.map((note) => (
+                        <span key={note} data-testid="monitor-dialog-degradation">
+                          {note}
+                        </span>
+                      ))}
+                  </span>
                 }
               />
+              {isSettings && upgradeAvailable && monitor?.installedVersion && monitor?.targetVersion && !settingsBlocked && (
+                <PrefRow
+                  label={m.upgradeRowTitle}
+                  hint={m.upgradeRowHint(monitor.installedVersion, monitor.targetVersion)}
+                >
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingPolicy || verifying || !server.connection.verified?.ok}
+                    onClick={() =>
+                      useMonitorStore
+                        .getState()
+                        .openInstallDialog(server.id, "install", monitor.serviceScope === "user" ? "user-only" : "system-preferred")
+                    }
+                    data-testid="monitor-dialog-upgrade-btn"
+                  >
+                    {m.upgradeAction(monitor.targetVersion)}
+                  </Button>
+                </PrefRow>
+              )}
               {settingsBlocked && (
                 <PrefRow
                   warn
@@ -266,7 +304,7 @@ export function MonitorInstallDialog() {
                   }
                   hint={
                     <span className="flex flex-col gap-1">
-                      <span>{m.error[lastErr.code]}</span>
+                      <span>{diagReason ? `${diagReason} · ${m.error[lastErr.code]}` : m.error[lastErr.code]}</span>
                       <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                         {[lastErr.code, lastErr.durationMs != null && formatDuration(lastErr.durationMs)]
                           .filter(Boolean)
@@ -291,8 +329,8 @@ export function MonitorInstallDialog() {
               <PrefRow label={d.samplingTitle} hint={d.samplingDesc} />
               <PrefRow label={d.retentionTitle} hint={d.retentionDesc}>
                 <ToggleGroup
-                  variant="nav"
-                  size="nav"
+                  variant="segmented"
+                  size="segmented"
                   spacing={0}
                   aria-label={d.retentionTitle}
                   value={[String(retentionDays)]}
@@ -305,7 +343,7 @@ export function MonitorInstallDialog() {
                     <ToggleGroupItem
                       key={days}
                       value={String(days)}
-                      className="rounded-control! px-2.5 text-xs"
+                      className="px-2.5"
                       data-testid={`monitor-dialog-days-${days}`}
                     >
                       {m.retentionDaysLabel(days)}
@@ -316,8 +354,8 @@ export function MonitorInstallDialog() {
               {!isSettings && (
                 <PrefRow label={d.scopeTitle} hint={d.scopeDesc}>
                   <ToggleGroup
-                    variant="nav"
-                    size="nav"
+                    variant="segmented"
+                    size="segmented"
                     spacing={0}
                     aria-label={d.scopeTitle}
                     value={[servicePreference]}

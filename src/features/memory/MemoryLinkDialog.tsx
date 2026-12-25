@@ -132,8 +132,8 @@ export function MemoryLinkDialog({
         <FieldLabel className="text-[13px]">{copy.memory.detail.addLinkTargetKind}</FieldLabel>
         <ToggleGroup
           aria-label={copy.memory.detail.addLinkTargetKind}
-          variant="outline"
-          size="sm"
+          variant="segmented"
+          size="segmented"
           spacing={0}
           value={[targetKind]}
           onValueChange={(next) => {
@@ -194,8 +194,8 @@ export function MemoryLinkDialog({
           <FieldLabel className="text-[13px]">{copy.memory.detail.addLinkVerification}</FieldLabel>
           <ToggleGroup
             aria-label={copy.memory.detail.addLinkVerification}
-            variant="outline"
-            size="sm"
+            variant="segmented"
+            size="segmented"
             spacing={0}
             value={[verification]}
             onValueChange={(next) => next[0] && setVerification(next[0] as MemoryLinkVerification)}

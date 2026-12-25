@@ -78,6 +78,9 @@ pub(crate) fn ssh_remote_command(
     }
     for option in [
         "ConnectTimeout=10",
+        "ServerAliveInterval=10",
+        "ServerAliveCountMax=2",
+        "IPQoS=none",
         "StrictHostKeyChecking=yes",
         "PermitLocalCommand=no",
         "ControlMaster=no",

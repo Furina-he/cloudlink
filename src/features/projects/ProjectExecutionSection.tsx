@@ -72,8 +72,8 @@ export function ProjectExecutionSection({ project }: { project: Project }) {
       >
         <ToggleGroup
           aria-label={copy.delegation.projectPrefTitle}
-          variant="outline"
-          size="sm"
+          variant="segmented"
+          size="segmented"
           spacing={0}
           value={[currentModeChoice]}
           onValueChange={(vals) => {

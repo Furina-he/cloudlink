@@ -94,8 +94,8 @@ export function TaskDelegateDialog({ task, onClose }: { task: Task; onClose: () 
             <span className="text-[13px] font-medium">{copy.tasks.delegateModeLabel}</span>
             <ToggleGroup
               aria-label={copy.tasks.delegateModeLabel}
-              variant="outline"
-              size="sm"
+              variant="segmented"
+              size="segmented"
               spacing={0}
               value={[mode]}
               onValueChange={(vals) => {

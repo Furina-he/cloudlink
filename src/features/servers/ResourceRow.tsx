@@ -4,6 +4,7 @@ import { Fragment, useState, type ReactNode } from "react"
 
 import type { Asset, CliAsset, Mode, ServerAsset } from "@/bindings"
 import { ProviderMark } from "@/components/app/ProviderMark"
+import { Button } from "@/components/ui/button"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
@@ -43,18 +44,13 @@ function Dot({ state, label }: { state: ConnState; label: string }) {
   )
 }
 
-/** 资源行就地修复按钮（PRD 6.3）：每行最多一个，灰色 pill */
+/** 资源行就地修复按钮（PRD 6.3）：每行最多一个，复用 Button secondary */
 function FixButton({ busy, onClick, children }: { busy?: boolean; onClick: () => void; children: ReactNode }) {
   return (
-    <button
-      type="button"
-      disabled={busy}
-      onClick={onClick}
-      className="inline-flex h-6.5 shrink-0 items-center gap-1.5 rounded-button bg-pill px-2.5 text-xs font-medium text-foreground outline-none hover:bg-pill-hover focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-    >
-      {busy && <Spinner className="size-3.5" aria-hidden />}
+    <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={onClick}>
+      {busy && <Spinner data-icon="inline-start" aria-hidden />}
       {children}
-    </button>
+    </Button>
   )
 }
 
@@ -115,13 +111,13 @@ export function ModeMenu({ asset }: { asset: Asset }) {
           <div role="alert" className="mt-1 flex flex-col gap-2 border-t border-line-2 px-2.5 pt-2.5 pb-1.5">
             <p className="text-xs text-fg-2">{copy.row.autoOpsConfirm(name)}</p>
             <div className="flex justify-end gap-1.5">
-              <button type="button" className="h-6.5 rounded-button bg-pill px-2.5 text-xs hover:bg-pill-hover focus-visible:ring-2 focus-visible:ring-ring outline-none" onClick={() => setConfirming(false)}>
+              <Button type="button" variant="secondary" size="sm" onClick={() => setConfirming(false)}>
                 {copy.common.cancel}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
+                size="sm"
                 autoFocus
-                className="h-6.5 rounded-button bg-ink px-2.5 text-xs text-primary-foreground hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring outline-none"
                 onClick={() => {
                   setOpen(false)
                   setConfirming(false)
@@ -129,7 +125,7 @@ export function ModeMenu({ asset }: { asset: Asset }) {
                 }}
               >
                 {copy.row.switch}
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -192,7 +188,7 @@ function RowShell({
       <ContextMenu>
         <ContextMenuTrigger
           render={
-            <div className="group/row relative flex min-h-14 items-center gap-3 px-3.5 py-2 has-[[data-grid-cell]:hover]:bg-card-2 has-[[data-grid-cell]:focus-visible]:ring-2 has-[[data-grid-cell]:focus-visible]:ring-ring has-[[data-grid-cell]:focus-visible]:ring-inset" />
+            <div className="group/row relative flex min-h-14 items-start gap-3 px-3.5 py-2.5 has-[[data-grid-cell]:hover]:bg-card-2 has-[[data-grid-cell]:focus-visible]:ring-2 has-[[data-grid-cell]:focus-visible]:ring-ring has-[[data-grid-cell]:focus-visible]:ring-inset" />
           }
         >
           <button
@@ -204,7 +200,7 @@ function RowShell({
             onClick={() => useUIStore.getState().selectAsset(asset.id)}
             className="absolute inset-0 outline-none"
           />
-          <div className="pointer-events-none relative flex size-8 shrink-0 items-center justify-center rounded-tile border border-line bg-card text-fg-2">{mark}</div>
+          <div className="pointer-events-none relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-tile border border-line bg-card text-fg-2">{mark}</div>
           <div className="pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="flex min-w-0 items-baseline gap-2">
               <span className="truncate text-[13.5px] font-medium">{asset.name}</span>
@@ -221,7 +217,7 @@ function RowShell({
               {subtitle && <><span aria-hidden className="text-faint">·</span><span className="truncate font-mono text-xs text-muted-foreground">{subtitle}</span></>}
             </div>
           </div>
-          <div className="relative z-10 flex shrink-0 items-center gap-3">
+          <div className="relative z-10 mt-1 flex shrink-0 items-center gap-3">
             {fix}
             <div className="flex items-center">
               {agents.length > 0 && <AgentPicker asset={asset} agents={agents} compact />}

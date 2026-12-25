@@ -13,6 +13,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { Button } from "@/components/ui/button"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -83,7 +84,7 @@ export function ProjectRow({ project, fresh }: { project: Project; fresh: boolea
         <ContextMenu>
           <ContextMenuTrigger
             render={
-              <div className="group/row relative flex min-h-14 items-center gap-3 px-3.5 py-2 has-[[data-grid-cell]:hover]:bg-card-2 has-[[data-grid-cell]:focus-visible]:ring-2 has-[[data-grid-cell]:focus-visible]:ring-ring has-[[data-grid-cell]:focus-visible]:ring-inset" />
+              <div className="group/row relative flex min-h-14 items-start gap-3 px-3.5 py-2.5 has-[[data-grid-cell]:hover]:bg-card-2 has-[[data-grid-cell]:focus-visible]:ring-2 has-[[data-grid-cell]:focus-visible]:ring-ring has-[[data-grid-cell]:focus-visible]:ring-inset" />
             }
           >
             <button
@@ -94,7 +95,7 @@ export function ProjectRow({ project, fresh }: { project: Project; fresh: boolea
               onClick={openDetail}
               className="absolute inset-0 outline-none"
             />
-            <div className="pointer-events-none relative flex size-8 shrink-0 items-center justify-center rounded-tile border border-line bg-card text-fg-2">
+            <div className="pointer-events-none relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-tile border border-line bg-card text-fg-2">
               <FolderGit2Icon className="size-4" aria-hidden />
             </div>
             <div className="pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">
@@ -125,17 +126,12 @@ export function ProjectRow({ project, fresh }: { project: Project; fresh: boolea
                 <span className="truncate">{summary}</span>
               </div>
             </div>
-            <div className="relative z-10 flex shrink-0 items-center gap-3">
+            <div className="relative z-10 mt-1 flex shrink-0 items-center gap-3">
               {needsVerify && (
-                <button
-                  type="button"
-                  disabled={verifying}
-                  onClick={handleVerify}
-                  className="inline-flex h-6.5 shrink-0 items-center gap-1.5 rounded-button bg-pill px-2.5 text-xs font-medium text-foreground outline-none hover:bg-pill-hover focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                >
-                  {verifying && <Spinner className="size-3.5" aria-hidden />}
+                <Button type="button" variant="secondary" size="sm" disabled={verifying} onClick={handleVerify}>
+                  {verifying && <Spinner data-icon="inline-start" aria-hidden />}
                   {copy.projects.verify}
-                </button>
+                </Button>
               )}
               <ChevronRightIcon aria-hidden className="pointer-events-none size-4 text-faint" />
             </div>

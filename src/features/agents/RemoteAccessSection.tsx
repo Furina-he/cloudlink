@@ -307,8 +307,8 @@ export function RemoteAccessSection() {
             >
               <ToggleGroup
                 aria-label={copy.remote.runningModeTitle}
-                variant="nav"
-                size="nav"
+                variant="segmented"
+                size="segmented"
                 spacing={0}
                 value={[config.runningMode]}
                 onValueChange={(vals) => {
@@ -316,7 +316,7 @@ export function RemoteAccessSection() {
                 }}
               >
                 {RUNNING_MODES.map((m) => (
-                  <ToggleGroupItem key={m} value={m} disabled={busy} className="rounded-control! px-2.5">
+                  <ToggleGroupItem key={m} value={m} disabled={busy} className="px-2.5">
                     {copy.remote.runningMode[m]}
                   </ToggleGroupItem>
                 ))}

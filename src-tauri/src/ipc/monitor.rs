@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -32,16 +32,47 @@ use crate::monitor::endpoint::{
     EndpointChecker, SystemEndpointChecker, build_endpoint_overview, is_valid_endpoint_url,
 };
 use crate::monitor::lifecycle::{
-    ProbeSshTransport, RemoteSshTarget, SystemSshTransport, install_or_upgrade_probe_with_progress,
-    read_on_demand_ssh_snapshot, stop_remote_probe, uninstall_remote_probe, update_remote_monitor_policy,
-    verify_remote_probe,
+    ProbeSshTransport, RemoteSshTarget, SSH_SYNC_FIRST_LINE_TIMEOUT, SSH_SYNC_TOTAL_TIMEOUT, SystemSshTransport,
+    install_or_upgrade_probe_with_progress, read_on_demand_ssh_snapshot, stop_remote_probe, uninstall_remote_probe,
+    update_remote_monitor_policy, verify_remote_probe,
 };
 use crate::monitor::services::{
     build_readonly_service_inspect_script, fetch_readonly_service_logs, inspect_server_services,
     is_allowed_docker_events_source,
 };
-use crate::monitor::sync::sync_remote_monitor_with_db_provider;
+use crate::monitor::sync::sync_remote_monitor_with_options;
 use crate::params;
+
+/// Exponential backoff schedule (seconds) for background monitor polling (PRD §8.9 #8 / P17a):
+/// 0 failures -> 60s (1m), 1 failure -> 120s (2m), 2 failures -> 300s (5m), 3+ failures -> 900s (15m).
+pub(crate) const POLL_BACKOFF_SECS: [u64; 4] = [60, 120, 300, 900];
+const FOREGROUND_PREEMPT_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub(crate) struct PollBackoffState {
+    pub consecutive_failures: u32,
+    pub last_completed_at: Instant,
+}
+
+impl PollBackoffState {
+    pub(crate) fn interval_for_failures(consecutive_failures: u32) -> Duration {
+        let idx = (consecutive_failures as usize).min(POLL_BACKOFF_SECS.len() - 1);
+        Duration::from_secs(POLL_BACKOFF_SECS[idx])
+    }
+
+    pub(crate) fn next_interval(&self) -> Duration {
+        Self::interval_for_failures(self.consecutive_failures)
+    }
+
+    pub(crate) fn is_due_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_completed_at) >= self.next_interval()
+    }
+}
+
+struct InFlightEntry {
+    background: bool,
+    cancel: Arc<AtomicBool>,
+}
 
 /// 可注入的桌面系统通知派发器：实机由 `tauri-plugin-notification` 派发，单测注入录制桩绝不触碰真实系统通知中心。
 pub trait MonitorNotifier: Send + Sync {
@@ -56,7 +87,9 @@ impl MonitorNotifier for NoopMonitorNotifier {
 }
 
 pub(super) struct MonitorService {
-    in_flight: Mutex<HashSet<String>>,
+    in_flight: Mutex<HashMap<String, InFlightEntry>>,
+    in_flight_cv: Condvar,
+    poll_backoff: Mutex<HashMap<String, PollBackoffState>>,
     revision: AtomicU64,
     alert_revision: AtomicU64,
     shutdown: AtomicBool,
@@ -99,10 +132,14 @@ fn format_monitor_steps_detail(
         } else {
             "failed"
         };
-        lines.push(format!(
+        let mut summary = format!(
             "result={outcome} stage={stage} code={} retryable={retryable} totalMs={total_ms}",
             info.code.as_str()
-        ));
+        );
+        if let Some(reason) = info.detail.as_deref() {
+            summary.push_str(&format!(" reason={reason}"));
+        }
+        lines.push(summary);
     } else {
         lines.push(format!("result=ok totalMs={total_ms}"));
     }
@@ -112,7 +149,9 @@ fn format_monitor_steps_detail(
 impl MonitorService {
     pub(super) fn new() -> Self {
         Self {
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            in_flight_cv: Condvar::new(),
+            poll_backoff: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(1),
             alert_revision: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
@@ -142,21 +181,148 @@ impl MonitorService {
         *self.endpoint_checker.lock().unwrap() = checker;
     }
 
+    /// Acquires the per-server monitor lock for a foreground user action.
+    /// If only a background poll currently holds the lock, cancels it cooperatively and waits briefly
+    /// to take over instead of failing with `MonitorBusy` (PRD §8.9 #8 / P17a).
     pub(super) fn acquire(&self, asset_id: &str) -> Result<InFlightGuard<'_>> {
-        let mut set = self
+        let mut map = self
             .in_flight
             .lock()
             .map_err(|_| AppError::internal("monitor concurrency lock unavailable"))?;
-        if !set.insert(asset_id.to_string()) {
+        let deadline = Instant::now() + FOREGROUND_PREEMPT_WAIT;
+        loop {
+            match map.get(asset_id) {
+                None => {
+                    map.insert(
+                        asset_id.to_string(),
+                        InFlightEntry {
+                            background: false,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                        },
+                    );
+                    return Ok(InFlightGuard {
+                        in_flight: &self.in_flight,
+                        in_flight_cv: &self.in_flight_cv,
+                        asset_id: asset_id.to_string(),
+                    });
+                }
+                Some(entry) if entry.background => {
+                    entry.cancel.store(true, Ordering::SeqCst);
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(AppError::ipc_with(
+                            IpcErrorId::MonitorBusy,
+                            params! {"assetId" => asset_id},
+                        ));
+                    };
+                    let (guard, timeout) = self
+                        .in_flight_cv
+                        .wait_timeout(map, remaining)
+                        .map_err(|_| AppError::internal("monitor concurrency lock unavailable"))?;
+                    map = guard;
+                    if timeout.timed_out() && map.contains_key(asset_id) {
+                        return Err(AppError::ipc_with(
+                            IpcErrorId::MonitorBusy,
+                            params! {"assetId" => asset_id},
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Err(AppError::ipc_with(
+                        IpcErrorId::MonitorBusy,
+                        params! {"assetId" => asset_id},
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Acquires the per-server lock for a background scheduled poll without preempting any task.
+    pub(super) fn acquire_background(&self, asset_id: &str) -> Result<(InFlightGuard<'_>, Arc<AtomicBool>)> {
+        let mut map = self
+            .in_flight
+            .lock()
+            .map_err(|_| AppError::internal("monitor concurrency lock unavailable"))?;
+        if map.contains_key(asset_id) {
             return Err(AppError::ipc_with(
                 IpcErrorId::MonitorBusy,
                 params! {"assetId" => asset_id},
             ));
         }
-        Ok(InFlightGuard {
-            in_flight: &self.in_flight,
-            asset_id: asset_id.to_string(),
-        })
+        let cancel = Arc::new(AtomicBool::new(false));
+        map.insert(
+            asset_id.to_string(),
+            InFlightEntry {
+                background: true,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        Ok((
+            InFlightGuard {
+                in_flight: &self.in_flight,
+                in_flight_cv: &self.in_flight_cv,
+                asset_id: asset_id.to_string(),
+            },
+            cancel,
+        ))
+    }
+
+    pub(super) fn cancel_all_background(&self) {
+        if let Ok(map) = self.in_flight.lock() {
+            for entry in map.values() {
+                if entry.background {
+                    entry.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_poll_result(&self, asset_id: &str, ok: bool, completed_at: Instant) {
+        if let Ok(mut map) = self.poll_backoff.lock() {
+            let failures = if ok {
+                0
+            } else {
+                map.get(asset_id)
+                    .map_or(1, |prev| prev.consecutive_failures.saturating_add(1))
+            };
+            map.insert(
+                asset_id.to_string(),
+                PollBackoffState {
+                    consecutive_failures: failures,
+                    last_completed_at: completed_at,
+                },
+            );
+        }
+    }
+
+    pub(super) fn reset_poll_backoff(&self, asset_id: &str) {
+        if let Ok(mut map) = self.poll_backoff.lock() {
+            map.remove(asset_id);
+        }
+    }
+
+    pub(super) fn retain_poll_backoff(&self, valid_ids: &[String]) {
+        if let Ok(mut map) = self.poll_backoff.lock() {
+            map.retain(|id, _| valid_ids.iter().any(|valid| valid == id));
+        }
+    }
+
+    pub(super) fn is_poll_due(&self, asset_id: &str, now: Instant) -> bool {
+        let Ok(map) = self.poll_backoff.lock() else {
+            return true;
+        };
+        map.get(asset_id).is_none_or(|state| state.is_due_at(now))
+    }
+
+    pub(super) fn last_completed_at(&self, asset_id: &str) -> Option<Instant> {
+        self.poll_backoff
+            .lock()
+            .ok()
+            .and_then(|map| map.get(asset_id).map(|s| s.last_completed_at))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_backoff_state(&self, asset_id: &str) -> Option<PollBackoffState> {
+        self.poll_backoff.lock().unwrap().get(asset_id).cloned()
     }
 
     #[cfg(test)]
@@ -175,15 +341,17 @@ impl MonitorService {
 }
 
 pub(super) struct InFlightGuard<'a> {
-    in_flight: &'a Mutex<HashSet<String>>,
+    in_flight: &'a Mutex<HashMap<String, InFlightEntry>>,
+    in_flight_cv: &'a Condvar,
     asset_id: String,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.in_flight.lock() {
-            set.remove(&self.asset_id);
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.remove(&self.asset_id);
         }
+        self.in_flight_cv.notify_all();
     }
 }
 
@@ -206,7 +374,6 @@ impl Backend {
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
             let mut jobs = HashMap::<String, std::thread::JoinHandle<()>>::new();
-            let mut last_poll = HashMap::<String, Instant>::new();
             loop {
                 let Some(backend) = weak.upgrade() else { break };
                 backend.wait_for_startup();
@@ -216,8 +383,10 @@ impl Backend {
                 jobs.retain(|_, job| !job.is_finished());
                 let epoch = backend.reset_epoch.load(Ordering::SeqCst);
                 if let Ok((mut monitors, endpoints)) = backend.monitor_work() {
-                    last_poll.retain(|id, _| monitors.iter().any(|status| &status.asset_id == id));
-                    monitors.sort_by_key(|status| last_poll.get(&status.asset_id).copied());
+                    let valid_ids: Vec<String> = monitors.iter().map(|s| s.asset_id.clone()).collect();
+                    backend.monitor.retain_poll_backoff(&valid_ids);
+                    monitors.sort_by_key(|status| backend.monitor.last_completed_at(&status.asset_id));
+                    let now = Instant::now();
                     // Reserve independent capacity for HTTPS checks and SSH backfills.
                     for status in monitors {
                         if jobs.keys().filter(|key| key.starts_with("server:")).count() >= 4 {
@@ -225,14 +394,9 @@ impl Backend {
                         }
                         let id = status.asset_id;
                         let key = format!("server:{id}");
-                        if jobs.contains_key(&key)
-                            || last_poll
-                                .get(&id)
-                                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-                        {
+                        if jobs.contains_key(&key) || !backend.monitor.is_poll_due(&id, now) {
                             continue;
                         }
-                        last_poll.insert(id.clone(), Instant::now());
                         let worker = Arc::clone(&backend);
                         jobs.insert(
                             key,
@@ -270,6 +434,7 @@ impl Backend {
 
     pub(super) fn stop_monitor_scheduler(&self) {
         self.monitor.shutdown.store(true, Ordering::SeqCst);
+        self.monitor.cancel_all_background();
     }
 
     fn monitor_active(&self, epoch: u64) -> bool {
@@ -464,6 +629,7 @@ impl Backend {
     }
 
     pub fn list_server_monitors(&self) -> Result<Vec<ServerMonitorStatus>> {
+        let target_version = self.monitor_target_version()?;
         let db = self.database()?;
         let assets = db.list_assets()?;
         let stored = db.list_server_monitors()?;
@@ -473,9 +639,10 @@ impl Backend {
         let mut out = Vec::new();
         for asset in assets {
             if let Some(srv) = asset.as_server() {
-                let status = by_id
+                let mut status = by_id
                     .remove(&srv.id)
                     .unwrap_or_else(|| ServerMonitorStatus::disabled(&srv.id, now.clone()));
+                status.target_version = Some(target_version.clone());
                 out.push(status);
             }
         }
@@ -484,10 +651,13 @@ impl Backend {
 
     pub fn get_server_monitor(&self, asset_id: &str) -> Result<ServerMonitorStatus> {
         let server = self.require_server(asset_id)?;
+        let target_version = self.monitor_target_version()?;
         let db = self.database()?;
-        Ok(db
+        let mut status = db
             .get_server_monitor(&server.id)?
-            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339())))
+            .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        status.target_version = Some(target_version);
+        Ok(status)
     }
 
     pub fn install_server_monitor(&self, req: InstallMonitorRequest) -> Result<MonitorActionResult> {
@@ -573,6 +743,9 @@ impl Backend {
                 .unwrap_or_else(|| "unknown".into());
             activity_params.insert("stage".into(), stage.into());
             activity_params.insert("errorCode".into(), err.code.as_str().into());
+            if let Some(reason) = err.detail.as_ref() {
+                activity_params.insert("reason".into(), reason.clone().into());
+            }
             let retryable = err.retryable.unwrap_or_else(|| err.code.is_retryable());
             activity_params.insert("retryable".into(), if retryable { "true" } else { "false" }.into());
         }
@@ -597,7 +770,9 @@ impl Backend {
 
     pub fn verify_server_monitor(&self, asset_id: &str) -> Result<MonitorActionResult> {
         let server = self.require_verified_server(asset_id)?;
+        self.monitor.reset_poll_backoff(&server.id);
         let _guard = self.monitor.acquire(&server.id)?;
+        let target_version = self.monitor_target_version()?;
         let target = self.remote_target_for_server(&server)?;
         let current = self
             .database()?
@@ -606,6 +781,7 @@ impl Backend {
         let transport = self.monitor_transport()?;
         let started = Instant::now();
         let mut result = verify_remote_probe(transport.as_ref(), &target, &current);
+        result.status.target_version = Some(target_version);
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
         let steps_ms = result.steps.iter().fold(0u32, |acc, s| acc.saturating_add(s.ms));
         let total_ms = elapsed_ms.max(steps_ms);
@@ -616,12 +792,18 @@ impl Backend {
             result.status.state,
             ProbeLifecycleState::Running | ProbeLifecycleState::Stopped | ProbeLifecycleState::Disabled
         );
+        if ok {
+            self.monitor.record_poll_result(&server.id, true, Instant::now());
+        }
         let mut activity_params = params! {"name" => server.name.clone()};
         if let Some(err) = result.status.last_error.as_ref() {
             if let Some(stage) = &err.step {
                 activity_params.insert("stage".into(), stage.clone().into());
             }
             activity_params.insert("errorCode".into(), err.code.as_str().into());
+            if let Some(reason) = err.detail.as_ref() {
+                activity_params.insert("reason".into(), reason.clone().into());
+            }
             let retryable = err.retryable.unwrap_or_else(|| err.code.is_retryable());
             activity_params.insert("retryable".into(), if retryable { "true" } else { "false" }.into());
         }
@@ -711,7 +893,9 @@ impl Backend {
     }
 
     pub fn read_server_ssh_snapshot(&self, asset_id: &str) -> Result<HostSample> {
+        self.monitor.reset_poll_backoff(asset_id);
         let _guard = self.monitor.acquire(asset_id)?;
+        let target_version = self.monitor_target_version()?;
         let server = self.require_verified_server(asset_id)?;
         let target = self.remote_target_for_server(&server)?;
         let transport = self.monitor_transport()?;
@@ -721,6 +905,7 @@ impl Backend {
             .database()?
             .get_server_monitor(&server.id)?
             .unwrap_or_else(|| ServerMonitorStatus::disabled(&server.id, crate::time::now_rfc3339()));
+        status.target_version = Some(target_version);
         status.last_sample_at = Some(sample.collected_at.clone());
         status.last_sample = Some(sample.clone());
         status.updated_at = crate::time::now_rfc3339();
@@ -747,9 +932,17 @@ impl Backend {
 
     fn sync_monitor(&self, req: SyncMonitorRequest, background: bool) -> Result<SyncMonitorResult> {
         let epoch = self.reset_epoch.load(Ordering::SeqCst);
-        let _guard = self.monitor.acquire(&req.asset_id)?;
+        let (_guard, cancel) = if background {
+            let (guard, cancel) = self.monitor.acquire_background(&req.asset_id)?;
+            (guard, Some(cancel))
+        } else {
+            self.monitor.reset_poll_backoff(&req.asset_id);
+            (self.monitor.acquire(&req.asset_id)?, None)
+        };
+        let target_version = self.monitor_target_version()?;
         let server = self.require_verified_server(&req.asset_id)?;
         let current = self.get_server_monitor(&server.id)?;
+        let was_running = current.state == ProbeLifecycleState::Running;
         if background && !can_poll(&current) {
             return Err(AppError::ipc(IpcErrorId::MonitorNotVerified));
         }
@@ -757,7 +950,7 @@ impl Backend {
         let transport = self.monitor_transport()?;
         let started = Instant::now();
 
-        match sync_remote_monitor_with_db_provider(
+        match sync_remote_monitor_with_options(
             transport.as_ref(),
             &target,
             || {
@@ -769,11 +962,18 @@ impl Backend {
             },
             &current,
             &req,
+            SSH_SYNC_FIRST_LINE_TIMEOUT,
+            SSH_SYNC_TOTAL_TIMEOUT,
+            cancel.as_deref(),
             |snap_status| {
-                self.emit_monitor_changed(snap_status);
+                let mut aligned = snap_status.clone();
+                aligned.target_version = Some(target_version.clone());
+                self.emit_monitor_changed(&aligned);
             },
         ) {
-            Ok(result) => {
+            Ok(mut result) => {
+                result.status.target_version = Some(target_version);
+                self.monitor.record_poll_result(&server.id, true, Instant::now());
                 self.emit_monitor_changed(&result.status);
                 // Evaluate newly synced anomaly/recovery events for deduplicated alerts & Windows notifications
                 if let Err(err) = self.process_synced_alerts(&server) {
@@ -799,13 +999,25 @@ impl Backend {
                 )?;
                 Ok(result)
             }
-            Err(code) => {
+            Err(err) => {
+                if background && (err.cancelled || cancel.as_deref().is_some_and(|c| c.load(Ordering::SeqCst))) {
+                    // Preempted by a foreground user action or shutdown; do not overwrite status or bump backoff.
+                    return Err(AppError::ipc_with(
+                        IpcErrorId::MonitorBusy,
+                        params! {"assetId" => server.id.clone()},
+                    ));
+                }
+                let code = err.code;
                 let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                if background {
+                    self.monitor.record_poll_result(&server.id, false, Instant::now());
+                }
                 let db = self.database()?;
                 if !self.monitor_active(epoch) {
                     return Err(AppError::ipc(IpcErrorId::ResetIncomplete));
                 }
                 let mut failed = db.get_server_monitor(&server.id)?.unwrap_or(current);
+                failed.target_version = Some(target_version);
                 if code == ProbeErrorCode::ServerIdentityMismatch || failed.state == ProbeLifecycleState::Running {
                     failed.state = ProbeLifecycleState::Unverified;
                 }
@@ -815,7 +1027,7 @@ impl Backend {
                     step: Some("sync-monitor".into()),
                     retryable: Some(retryable),
                     duration_ms: Some(elapsed_ms),
-                    detail: None,
+                    detail: err.diagnostic.clone(),
                     at: crate::time::now_rfc3339(),
                     rolled_back: false,
                 });
@@ -823,22 +1035,27 @@ impl Backend {
                 db.put_server_monitor(&failed)?;
                 drop(db);
                 self.emit_monitor_changed(&failed);
-                if !background {
-                    let detail = format!(
+                if !background || was_running {
+                    let mut detail = format!(
                         "stage=sync-monitor ok=false code={} retryable={retryable} totalMs={elapsed_ms}",
                         code.as_str()
                     );
+                    let mut activity_params = params! {
+                        "name" => server.name.clone(),
+                        "records" => "0".to_string(),
+                        "stage" => "sync-monitor".to_string(),
+                        "errorCode" => code.as_str().to_string(),
+                        "retryable" => if retryable { "true" } else { "false" }.to_string(),
+                    };
+                    if let Some(reason) = err.diagnostic.as_deref() {
+                        detail.push_str(&format!(" reason={reason}"));
+                        activity_params.insert("reason".into(), reason.to_string().into());
+                    }
                     self.activity_with_detail(
                         ActivityKind::Monitor,
                         ActivityMessageId::MonitorSynced,
                         Some(&server.id),
-                        params! {
-                            "name" => server.name.clone(),
-                            "records" => "0".to_string(),
-                            "stage" => "sync-monitor".to_string(),
-                            "errorCode" => code.as_str().to_string(),
-                            "retryable" => if retryable { "true" } else { "false" }.to_string(),
-                        },
+                        activity_params,
                         Some(elapsed_ms),
                         Some(detail),
                         false,

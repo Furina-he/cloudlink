@@ -4,9 +4,10 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import type { Operation } from "@/bindings"
 import { InvocationAvatar, invocationChannel, invocationName } from "@/components/app/InvocationAvatar"
 import { StatusDot } from "@/components/app/StatusDot"
-import { ViewShell } from "@/components/app/ViewShell"
+import { useScrollRestore, useViewTitleFocus } from "@/components/app/ViewShell"
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
@@ -198,14 +199,14 @@ function OperationLog() {
       </Select>
       <ToggleGroup
         aria-label={copy.feed.filterLabel}
-        variant="outline"
-        size="sm"
+        variant="segmented"
+        size="segmented"
         spacing={0}
         value={[filter]}
         onValueChange={(next) => next[0] && setFilter(next[0] as Filter)}
       >
         {(["all", "denied", "allowed"] as const).map((f) => (
-          <ToggleGroupItem key={f} value={f} className="px-3">
+          <ToggleGroupItem key={f} value={f} className="px-2.5">
             {copy.feed.filter[f]}
           </ToggleGroupItem>
         ))}
@@ -300,17 +301,24 @@ function OperationLog() {
 
 /** 动态视图（PRD 6.7、P11c）：进行中任务（可选）、操作记录、共享记忆（含旧待核对笔记入口）。应用活动日志在设置 → 数据 */
 export function ActivityView({ focusTitle }: { focusTitle: boolean }) {
+  const rootRef = useRef<HTMLDivElement>(null)
+  const titleRef = useRef<HTMLHeadingElement>(null)
   const selectedTaskId = useUIStore((s) => s.selectedTaskId)
+  useViewTitleFocus(titleRef, focusTitle && !selectedTaskId)
+  useScrollRestore("activity", () => rootRef.current?.querySelector<HTMLElement>("[data-slot=scroll-area-viewport]"), !selectedTaskId)
   if (selectedTaskId) {
     return <TaskDetailView taskId={selectedTaskId} />
   }
   return (
-    <ViewShell view="activity" title={copy.nav.activity} focusTitle={focusTitle} titleHidden>
-      <div className="mx-auto flex w-full max-w-180 flex-col gap-5 pt-2 pb-8">
+    <ScrollArea ref={rootRef} className="min-h-0 flex-1">
+      <div className="mx-auto flex w-full max-w-190 flex-col gap-5 px-5 pt-5 pb-10">
+        <h1 ref={titleRef} id="view-title" tabIndex={-1} className="sr-only">
+          {copy.nav.activity}
+        </h1>
         <TasksSection />
         <OperationLog />
         <MemorySection />
       </div>
-    </ViewShell>
+    </ScrollArea>
   )
 }

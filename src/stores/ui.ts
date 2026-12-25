@@ -17,6 +17,34 @@ function readNav(): NavPosition {
   }
 }
 
+/** 侧栏宽度（P17b，184–256px，默认 208px），记在 localStorage */
+export const SIDEBAR_WIDTH_MIN = 184
+export const SIDEBAR_WIDTH_MAX = 256
+export const SIDEBAR_WIDTH_DEFAULT = 208
+const SIDEBAR_WIDTH_KEY = "cloudlink-sidebar-width"
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_WIDTH_DEFAULT
+  return Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, Math.round(width)))
+}
+
+function readSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY)
+    if (!raw) return SIDEBAR_WIDTH_DEFAULT
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? clampSidebarWidth(parsed) : SIDEBAR_WIDTH_DEFAULT
+  } catch {
+    return SIDEBAR_WIDTH_DEFAULT
+  }
+}
+
+export interface SectionAnchor {
+  view: ViewId
+  id: string
+  seq: number
+}
+
 /** 详情视图的 3 个 Tab（PRD 6.4）：画像与规则、连接配置、动态 */
 
 /** 添加资源的弹窗（PRD 6.5、P11b）：选类型、项目、SSH 表单或某个云平台的向导 */
@@ -182,6 +210,10 @@ interface UIState {
   probeSheetAssetId: string | null
   commandOpen: boolean
   navPosition: NavPosition
+  /** P17b：侧栏宽度（184–256px，默认 208px） */
+  sidebarWidth: number
+  /** P17b：侧栏二级子导航或状态条触发的锚点滚动请求 */
+  sectionAnchor: SectionAnchor | null
   /** 顶栏搜索框展开（PRD 6.3） */
   searchOpen: boolean
   importOpen: boolean
@@ -251,6 +283,10 @@ interface UIState {
   setCommandOpen: (open: boolean) => void
   setNavPosition: (pos: NavPosition) => void
   toggleNavPosition: () => void
+  setSidebarWidth: (width: number) => void
+  resetSidebarWidth: () => void
+  jumpToSection: (view: ViewId, id: string) => void
+  clearSectionAnchor: () => void
   setSearchOpen: (open: boolean) => void
   setImportOpen: (open: boolean) => void
   setAgentsPage: (page: AgentsPage) => void
@@ -292,6 +328,8 @@ export const useUIStore = create<UIState>()((set, get) => ({
       probeSheetAssetId: null,
       commandOpen: false,
       navPosition: readNav(),
+      sidebarWidth: readSidebarWidth(),
+      sectionAnchor: null,
       searchOpen: false,
       importOpen: false,
       agentsPage: "main",
@@ -606,6 +644,32 @@ export const useUIStore = create<UIState>()((set, get) => ({
         set({ navPosition })
       },
       toggleNavPosition: () => get().setNavPosition(get().navPosition === "top" ? "side" : "top"),
+      setSidebarWidth: (width) => {
+        const clamped = clampSidebarWidth(width)
+        try {
+          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped))
+        } catch {
+          // 存不下就只在本次会话生效
+        }
+        set({ sidebarWidth: clamped })
+      },
+      resetSidebarWidth: () => get().setSidebarWidth(SIDEBAR_WIDTH_DEFAULT),
+      jumpToSection: (view, id) => {
+        const stay = get().view === view
+        guarded({ force: stay }, () =>
+          set((s) => ({
+            view,
+            viewSwitches: s.view === view ? s.viewSwitches : s.viewSwitches + 1,
+            agentsPage: view === "agents" ? "main" : s.agentsPage,
+            selectedAssetId: view === "servers" ? null : s.selectedAssetId,
+            selectedProjectId: view === "servers" ? null : s.selectedProjectId,
+            creating: view === "servers" ? null : s.creating,
+            previewOpen: false,
+            sectionAnchor: { view, id, seq: (s.sectionAnchor?.seq ?? 0) + 1 },
+          }))
+        )
+      },
+      clearSectionAnchor: () => set({ sectionAnchor: null }),
       setSearchOpen: (searchOpen) => set(searchOpen ? { searchOpen } : { searchOpen, query: "" }),
       setImportOpen: (importOpen) => set({ importOpen }),
       setAgentsPage: (agentsPage) => set({ agentsPage }),

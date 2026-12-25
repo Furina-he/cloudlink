@@ -3,6 +3,7 @@ import { AnimatePresence } from "motion/react"
 import { useEffect, useMemo, type ReactNode, type RefObject } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import { useSectionAnchorScroll } from "@/components/app/ViewShell"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -52,6 +53,7 @@ export function ResourceList({
   loading: boolean
 }) {
   const showSkeleton = useDelayedFlag(loading)
+  useSectionAnchorScroll("servers")
   const query = useUIStore((s) => s.query)
   const { byId, ids, freshIds, failed } = useAssetStore(
     useShallow((s) => ({ byId: s.byId, ids: s.ids, freshIds: s.freshIds, failed: s.status === "error" }))

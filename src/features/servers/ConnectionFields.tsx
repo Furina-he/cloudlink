@@ -93,8 +93,8 @@ export function AuthMethodFields({ assetId, compact }: { assetId?: string; compa
           control={control}
           render={({ field }) => (
             <ToggleGroup
-              variant="outline"
-              size="sm"
+              variant="segmented"
+              size="segmented"
               spacing={0}
               value={[field.value]}
               onValueChange={(next) => next[0] && field.onChange(next[0] as AuthMethod)}

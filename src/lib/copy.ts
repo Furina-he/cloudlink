@@ -108,6 +108,18 @@ const MONITOR_STAGE_LABEL: Record<string, string> = {
   "stop-service": "停止探针服务",
   "uninstall-probe": "卸载探针",
 }
+const MONITOR_DIAGNOSTIC_LABEL: Record<string, string> = {
+  "tcp-timeout": "TCP 连接超时",
+  "ssh-handshake-timeout": "SSH 握手超时（15 秒）",
+  "backfill-timeout": "历史回补超时（90 秒）",
+  "connection-refused": "SSH 端口拒绝连接",
+  "auth-failed": "SSH 认证失败",
+  "host-key-changed": "服务器主机密钥变化",
+  "resolve-failed": "无法解析服务器地址",
+  "network-unreachable": "网络不可达或连接中断",
+  "remote-permission-denied": "远端权限不足",
+  "probe-readback-failed": "探针回读失败",
+}
 const AGENT_LABEL: Record<AgentId, string> = {
   "claude-code": "Claude Code",
   universal: "通用目录",
@@ -341,11 +353,37 @@ export const copy = {
     navToSide: "导航移到左侧",
     navToTop: "导航移到顶部",
     activityPending: "有待确认的事项",
+    healthAttention: "有运行状况告警或同步延迟",
+    breadcrumb: "当前位置",
+    sidebarResize: "调整侧栏宽度，双击恢复默认",
+    sidebarGroups: {
+      infra: "基础设施",
+      collab: "协作与知识",
+    },
+    subNav: {
+      resources: "资源分组",
+      projects: "项目",
+      servers: "服务器",
+      clis: "云平台",
+      agents: "Agent 分区",
+      agentsTargets: "分发目标",
+      agentsRemote: "远程接入",
+      agentsRelations: "资源关系",
+      agentsConventions: "运维约定",
+      agentsRules: "护栏规则",
+      settings: "设置分区",
+      settingsAppearance: "外观与启动",
+      settingsData: "数据与配置",
+      settingsDanger: "危险与高级",
+    },
     minimize: "最小化",
     maximize: "最大化或还原",
     close: "关闭",
     guardOn: (n: number) => (n > 0 ? `护栏运行中 · 今天拦截 ${n} 条` : "护栏运行中"),
     guardOff: "护栏未生效",
+    guardWithRemote: (guardText: string) => `${guardText} · 远程 MCP 在线`,
+    guardStatusTip: (remoteOnline: boolean) =>
+      remoteOnline ? "远程 MCP 在线，点击前往远程接入" : "点击查看动态与护栏运行状态",
     starting: "正在打开 CloudLink…",
     startFailed: "暂时无法打开 CloudLink",
     startFailedHint: "未能连接应用服务。请重试；若仍无法打开，请重启 CloudLink。",
@@ -2304,15 +2342,17 @@ export const copy = {
     "monitor-installed": (p) => `已在 ${v(p, "name")} 安装并核实持续监测探针（${v(p, "version")}）`,
     "monitor-install-failed": (p) => {
       const stage = p?.stage ? (MONITOR_STAGE_LABEL[String(p.stage)] ?? String(p.stage)) : ""
+      const reason = p?.reason ? (MONITOR_DIAGNOSTIC_LABEL[String(p.reason)] ?? String(p.reason)) : ""
       const code = p?.errorCode ? String(p.errorCode) : ""
       const retry = p?.retryable === "true" ? "可重试" : p?.retryable === "false" ? "需先处理问题" : ""
-      const suffix = [stage && `阶段：${stage}`, code, retry].filter(Boolean).join(" · ")
+      const suffix = [stage && `阶段：${stage}`, reason, code, retry].filter(Boolean).join(" · ")
       return suffix ? `在 ${v(p, "name")} 安装持续监测探针失败（${suffix}）` : `在 ${v(p, "name")} 安装持续监测探针失败`
     },
     "monitor-install-unverified": (p) => {
       const stage = p?.stage ? (MONITOR_STAGE_LABEL[String(p.stage)] ?? String(p.stage)) : ""
+      const reason = p?.reason ? (MONITOR_DIAGNOSTIC_LABEL[String(p.reason)] ?? String(p.reason)) : ""
       const code = p?.errorCode ? String(p.errorCode) : ""
-      const suffix = [stage && `阶段：${stage}`, code].filter(Boolean).join(" · ")
+      const suffix = [stage && `阶段：${stage}`, reason, code].filter(Boolean).join(" · ")
       return suffix
         ? `在 ${v(p, "name")} 安装或切换持续监测探针后结果待核实（${suffix}）`
         : `在 ${v(p, "name")} 安装或切换持续监测探针后结果待核实`
@@ -2326,13 +2366,17 @@ export const copy = {
     "monitor-uninstalled": (p) => `已卸载 ${v(p, "name")} 的持续监测探针（保留历史数据）`,
     "monitor-history-purged": (p) => `已清除 ${v(p, "name")} 的探针本地历史数据`,
     "monitor-verified": (p) => {
+      const reason = p?.reason ? (MONITOR_DIAGNOSTIC_LABEL[String(p.reason)] ?? String(p.reason)) : ""
       const code = p?.errorCode ? String(p.errorCode) : ""
-      return code ? `核实 ${v(p, "name")} 持续监测探针未确认（${code}）` : `核实了 ${v(p, "name")} 的持续监测探针状态`
+      const detail = [reason, code].filter(Boolean).join(" · ")
+      return detail ? `核实 ${v(p, "name")} 持续监测探针未确认（${detail}）` : `核实了 ${v(p, "name")} 的持续监测探针状态`
     },
     "monitor-synced": (p) => {
+      const reason = p?.reason ? (MONITOR_DIAGNOSTIC_LABEL[String(p.reason)] ?? String(p.reason)) : ""
       const code = p?.errorCode ? String(p.errorCode) : ""
-      return code
-        ? `同步 ${v(p, "name")} 持续监测历史失败（${code}）`
+      const detail = [reason, code].filter(Boolean).join(" · ")
+      return detail
+        ? `同步 ${v(p, "name")} 持续监测历史失败（${detail}）`
         : `从 ${v(p, "name")} 同步了持续监测历史（${v(p, "records")} 条记录）`
     },
     "monitor-policy-updated": (p) => `已将 ${v(p, "name")} 的持续监测本地保留期更新为 ${v(p, "days")} 天`,
@@ -3556,6 +3600,15 @@ export const copy = {
       unverified: "状态待核实",
     } satisfies Record<ProbeLifecycleState, string>,
     stageLabel: MONITOR_STAGE_LABEL,
+    diagnosticLabel: MONITOR_DIAGNOSTIC_LABEL,
+    diagnosticText: (detail?: string) => (detail ? (MONITOR_DIAGNOSTIC_LABEL[detail] ?? detail) : undefined),
+    upgradeAvailable: (version: string) => `可升级至 v${version}`,
+    upgradeAction: (version: string) => `升级至 v${version}`,
+    upgradeRowTitle: "内置探针有新版本",
+    upgradeRowHint: (installed: string, target: string) =>
+      `当前已装 v${installed}，安装包内置 v${target}；升级自动保留历史，失败自动回退。`,
+    degradedSystemdDbus: "systemd 事件订阅暂不可用，主机指标正常采集",
+    degradedCgroupV2: "cgroup v2 容器指标暂不可用，主机指标正常采集",
     installSteps: [
       { id: "inspect-remote", label: "核对 SSH 连接与 Linux 架构" },
       { id: "verify-artifact", label: "验证内置探针签名与文件摘要" },
@@ -3592,10 +3645,12 @@ export const copy = {
       viewProgress: "查看进度",
     },
     syncDelayedTitle: "同步延迟",
-    syncDelayedHint: (syncedRel?: string) =>
-      syncedRel
-        ? `SSH 同步超时，当前保留本地缓存 · 上次成功同步于 ${syncedRel}。请点击「立即核实」检查探针并按游标补齐历史。`
-        : "SSH 同步超时，当前保留本地缓存。请点击「立即核实」检查探针状态并补齐历史。",
+    syncDelayedHint: (syncedRel?: string, reason?: string) => {
+      const cause = reason ? `${reason}` : "SSH 同步超时"
+      return syncedRel
+        ? `${cause}，当前保留本地缓存 · 上次成功同步于 ${syncedRel}。请点击「立即核实」检查探针并按游标补齐历史。`
+        : `${cause}，当前保留本地缓存。请点击「立即核实」检查探针状态并补齐历史。`
+    },
     identityMismatchTitle: "服务器身份不匹配",
     identityMismatchHint: "当前服务器主机身份或连接目标与此前记录不一致，已暂停监测同步与写入操作。请先核对连接后再重新核实。",
     unverifiedSwitchHint: "安装或版本切换期间连接中断，尚未确认远端探针是否已生效。请先点击「立即核实」回读服务状态与首条样本。",

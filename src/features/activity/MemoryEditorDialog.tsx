@@ -132,8 +132,8 @@ export function MemoryEditorDialog({
         ) : (
           <ToggleGroup
             aria-label={copy.memory.fieldScope}
-            variant="outline"
-            size="sm"
+            variant="segmented"
+            size="segmented"
             spacing={0}
             value={scope ? [scope] : []}
             onValueChange={(next) => next[0] && setValue("scope", next[0] as MemoryScope, { shouldDirty: true })}

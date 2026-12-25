@@ -11,11 +11,56 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import type { ViewId } from "@/lib/copy"
 import { useUIStore } from "@/stores/ui"
 
-const noopSubscribe = () => () => {}
+let toolbarSlotEl: HTMLElement | null = null
+const toolbarListeners = new Set<() => void>()
 
-/** 工具栏里给视图操作预留的位置（AppToolbar 的 #view-actions），用 portal 渲染进去 */
+/** 由侧栏模式下的 AppHeader 通过回调 ref 登记/注销 #view-actions 容器 */
+export function setToolbarSlot(el: HTMLElement | null) {
+  if (toolbarSlotEl === el) return
+  toolbarSlotEl = el
+  for (const listener of toolbarListeners) listener()
+}
+
+function subscribeToolbarSlot(listener: () => void) {
+  toolbarListeners.add(listener)
+  return () => {
+    toolbarListeners.delete(listener)
+  }
+}
+
+function getToolbarSlot() {
+  return toolbarSlotEl
+}
+
+/** 工具栏里给视图操作预留的位置（侧栏模式下 AppHeader 的 #view-actions），用 portal 渲染进去 */
 export function useToolbarSlot() {
-  return useSyncExternalStore(noopSubscribe, () => document.getElementById("view-actions"))
+  const side = useUIStore((s) => s.navPosition === "side")
+  const slot = useSyncExternalStore(subscribeToolbarSlot, getToolbarSlot, () => null)
+  return side ? slot : null
+}
+
+/** 响应侧栏二级子导航（.nav-sub）或底部状态条触发的锚点平滑定位 */
+export function useSectionAnchorScroll(view: ViewId) {
+  const anchor = useUIStore((s) => (s.sectionAnchor?.view === view ? s.sectionAnchor : null))
+  useEffect(() => {
+    if (!anchor) return
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    const scroll = () => {
+      const el = document.getElementById(anchor.id)
+      if (!el) return false
+      el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" })
+      return true
+    }
+    if (scroll()) {
+      useUIStore.getState().clearSectionAnchor()
+      return
+    }
+    const raf = window.requestAnimationFrame(() => {
+      scroll()
+      useUIStore.getState().clearSectionAnchor()
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [anchor])
 }
 
 /** 由视图切换触发的挂载才把焦点移到 h1（PRD 6.14），首次启动不抢焦点 */

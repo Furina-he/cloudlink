@@ -212,8 +212,8 @@ export default function SkillPreview({
           {pending && preview && <Spinner aria-label={copy.preview.loading} className="size-3.5 text-muted-foreground" />}
           <ToggleGroup
             aria-label={copy.preview.viewLabel}
-            variant="outline"
-            size="sm"
+            variant="segmented"
+            size="segmented"
             spacing={0}
             value={[view]}
             onValueChange={(v) => {
@@ -226,10 +226,10 @@ export default function SkillPreview({
               }
             }}
           >
-            <ToggleGroupItem value="rendered" className="h-7 px-2.5 text-xs">
+            <ToggleGroupItem value="rendered" className="px-2.5">
               {copy.preview.rendered}
             </ToggleGroupItem>
-            <ToggleGroupItem value="source" className="h-7 px-2.5 text-xs">
+            <ToggleGroupItem value="source" className="px-2.5">
               {copy.preview.source}
             </ToggleGroupItem>
           </ToggleGroup>

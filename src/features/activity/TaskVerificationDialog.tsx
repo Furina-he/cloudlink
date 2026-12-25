@@ -99,7 +99,7 @@ export function TaskVerificationDialog({ task: latest, onClose }: { task: Task; 
           <Field key={key} orientation="horizontal" className="justify-between">
             <FieldLabel>{label}</FieldLabel>
             <Controller control={control} name={`steps.${index}.status`} render={({ field }) => (
-              <ToggleGroup aria-label={label} variant="outline" size="sm" spacing={0}
+              <ToggleGroup aria-label={label} variant="segmented" size="segmented" spacing={0}
                 value={[field.value]} onValueChange={(values) => values[0] && field.onChange(values[0])}>
                 {(["passed", "failed"] as const).map((status) => (
                   <ToggleGroupItem key={status} value={status} className="px-3">{copy.tasks.deliveryStatus[status]}</ToggleGroupItem>

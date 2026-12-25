@@ -163,3 +163,35 @@ export function sourceDisplayText(status?: ServerMonitorStatus, cacheUpdatedAt?:
   if (src === "hub") return copy.health.sourceLabel.hub
   return copy.health.sourceLabel.none
 }
+
+function parseSemverTuple(raw?: string): [number, number, number] | null {
+  if (!raw) return null
+  const match = raw.trim().replace(/^v/i, "").match(/^(\d+)\.(\d+)\.(\d+)/)
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+/** 内置探针版本严格高于服务器已安装版本时返回 true（P17a 温和升级提示） */
+export function isProbeUpgradeAvailable(installed?: string, target?: string): boolean {
+  const a = parseSemverTuple(installed)
+  const b = parseSemverTuple(target)
+  if (!a || !b) return false
+  if (b[0] !== a[0]) return b[0] > a[0]
+  if (b[1] !== a[1]) return b[1] > a[1]
+  return b[2] > a[2]
+}
+
+/** 将脱敏后的诊断 ID 映射为可读中文短句 */
+export function probeDiagnosticReason(status?: ServerMonitorStatus): string | undefined {
+  return copy.monitor.diagnosticText(status?.lastError?.detail)
+}
+
+/** 能力降级说明（如 systemdDbus / cgroupV2 不可用，但主机指标仍正常采集） */
+export function probeDegradationNotes(status?: ServerMonitorStatus): string[] {
+  const caps = status?.capabilities
+  if (!caps) return []
+  const notes: string[] = []
+  if (caps.systemdDbus !== "available") notes.push(copy.monitor.degradedSystemdDbus)
+  if (caps.cgroupV2 !== "available") notes.push(copy.monitor.degradedCgroupV2)
+  return notes
+}

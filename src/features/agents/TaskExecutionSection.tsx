@@ -163,8 +163,8 @@ export function TaskExecutionSection() {
       <PrefRow label={copy.delegation.prefTitle} hint={copy.delegation.prefHint}>
         <ToggleGroup
           aria-label={copy.delegation.prefTitle}
-          variant="outline"
-          size="sm"
+          variant="segmented"
+          size="segmented"
           spacing={0}
           value={[config.defaultPreference]}
           onValueChange={(vals) => {

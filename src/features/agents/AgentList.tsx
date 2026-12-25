@@ -188,8 +188,8 @@ function AgentRow({ group, envs, allTargets }: { group: AgentGroup; envs: Enviro
 
   const reveal = () => targetActions.reveal(enabled[0] ?? first, group.deliveries[group.targets.indexOf(enabled[0] ?? first)])
   return (
-    <div role="listitem" data-problem={!!problem || group.blocked || broken.length > 0 || undefined} className="flex min-h-14 items-center gap-3 px-3.5 py-2.5">
-      <BrandTile>
+    <div role="listitem" data-problem={!!problem || group.blocked || broken.length > 0 || undefined} className="flex min-h-14 items-start gap-3 px-3.5 py-2.5">
+      <BrandTile className="mt-0.5">
         <AgentMark agent={first.agent} label={label} lit={on} className="size-4.5" />
       </BrandTile>
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -203,7 +203,7 @@ function AgentRow({ group, envs, allTargets }: { group: AgentGroup; envs: Enviro
         </div>
         {duplicate && <p className="text-xs text-muted-foreground">{copy.agents.duplicate(copy.brand[duplicate.brand], targetLabel(duplicate.via))}</p>}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="mt-0.5 flex shrink-0 items-center gap-2">
         {on && conflicted.length > 0 ? (
           <Button variant="outline" size="sm" disabled={busy} onClick={() => targetActions.takeOver(conflicted)} aria-label={copy.agents.takeOverLabel(label)}>
             {busy && <Spinner data-icon="inline-start" aria-hidden />}

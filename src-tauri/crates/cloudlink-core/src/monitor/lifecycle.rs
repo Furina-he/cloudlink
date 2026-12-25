@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,225 @@ use crate::monitor_contract::{
     ProbeErrorInfo, ProbeHealthReport, ProbeLifecycleState, ProbePersistenceStatus, ProbeServicePreference,
     ProbeServiceScope, clamp_budget_mib, clamp_retention_days, is_valid_probe_version, is_valid_sha256_hex,
 };
+
+/// Two-phase streaming SSH sync timeouts (PRD §8.9 #8 / P17a):
+/// fail fast if TCP/SSH handshake stalls before emitting the first line, while allowing
+/// up to 90s for chunked historical backfill once the session is streaming.
+pub const SSH_SYNC_FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SSH_SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub const DIAG_TCP_TIMEOUT: &str = "tcp-timeout";
+pub const DIAG_SSH_HANDSHAKE_TIMEOUT: &str = "ssh-handshake-timeout";
+pub const DIAG_BACKFILL_TIMEOUT: &str = "backfill-timeout";
+pub const DIAG_CONNECTION_REFUSED: &str = "connection-refused";
+pub const DIAG_AUTH_FAILED: &str = "auth-failed";
+pub const DIAG_HOST_KEY_CHANGED: &str = "host-key-changed";
+pub const DIAG_RESOLVE_FAILED: &str = "resolve-failed";
+pub const DIAG_NETWORK_UNREACHABLE: &str = "network-unreachable";
+pub const DIAG_REMOTE_PERMISSION_DENIED: &str = "remote-permission-denied";
+pub const DIAG_PROBE_READBACK_FAILED: &str = "probe-readback-failed";
+pub const DIAG_CANCELLED: &str = "cancelled";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportError {
+    pub code: ProbeErrorCode,
+    pub diagnostic: Option<String>,
+    pub cancelled: bool,
+}
+
+impl TransportError {
+    pub fn new(code: ProbeErrorCode) -> Self {
+        Self {
+            code,
+            diagnostic: None,
+            cancelled: false,
+        }
+    }
+
+    pub fn with_diagnostic(code: ProbeErrorCode, diagnostic: impl Into<String>) -> Self {
+        Self {
+            code,
+            diagnostic: Some(diagnostic.into()),
+            cancelled: false,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            code: ProbeErrorCode::SshUnavailable,
+            diagnostic: Some(DIAG_CANCELLED.to_string()),
+            cancelled: true,
+        }
+    }
+}
+
+impl From<ProbeErrorCode> for TransportError {
+    fn from(code: ProbeErrorCode) -> Self {
+        Self::new(code)
+    }
+}
+
+/// Maps SSH exit status, stderr text, and timeout phase into a desensitized diagnostic ID.
+/// Never echoes hostnames, IPs, paths, or credentials from raw stderr.
+pub fn classify_ssh_failure(
+    exit_code: Option<i32>,
+    stderr: &[u8],
+    timed_out: bool,
+    first_line_received: bool,
+) -> TransportError {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if lower.contains("remote host identification has changed")
+        || lower.contains("host key verification failed")
+    {
+        return TransportError::with_diagnostic(ProbeErrorCode::ServerIdentityMismatch, DIAG_HOST_KEY_CHANGED);
+    }
+    if lower.contains("permission denied (publickey")
+        || lower.contains("permission denied (password")
+        || lower.contains("permission denied (keyboard-interactive")
+        || lower.contains("permission denied (gssapi")
+        || lower.contains("authentication failed")
+        || lower.contains("no more authentication methods")
+        || lower.contains("too many authentication failures")
+    {
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_AUTH_FAILED);
+    }
+    if lower.contains("connection refused") {
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_CONNECTION_REFUSED);
+    }
+    if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("temporary failure in name resolution")
+    {
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_RESOLVE_FAILED);
+    }
+    if lower.contains("connection timed out") || lower.contains("operation timed out") {
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_TCP_TIMEOUT);
+    }
+    if lower.contains("kex_exchange_identification")
+        || lower.contains("banner exchange")
+        || lower.contains("connection closed during banner")
+        || lower.contains("ssh_exchange_identification")
+    {
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_SSH_HANDSHAKE_TIMEOUT);
+    }
+    if lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("connection reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("client_loop: send disconnect")
+    {
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_NETWORK_UNREACHABLE);
+    }
+    if timed_out {
+        return TransportError::with_diagnostic(
+            ProbeErrorCode::SshUnavailable,
+            if first_line_received {
+                DIAG_BACKFILL_TIMEOUT
+            } else {
+                DIAG_SSH_HANDSHAKE_TIMEOUT
+            },
+        );
+    }
+    if lower.contains("cloudlink_err=permission_denied") || lower.contains("sudo:") {
+        return TransportError::with_diagnostic(ProbeErrorCode::PermissionDenied, DIAG_REMOTE_PERMISSION_DENIED);
+    }
+    if lower.contains("cloudlink_err=readback_failed") || exit_code == Some(48) {
+        return TransportError::with_diagnostic(ProbeErrorCode::ReadbackFailed, DIAG_PROBE_READBACK_FAILED);
+    }
+    if exit_code == Some(255) {
+        if lower.contains("timed out") {
+            return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_TCP_TIMEOUT);
+        }
+        return TransportError::with_diagnostic(ProbeErrorCode::SshUnavailable, DIAG_SSH_HANDSHAKE_TIMEOUT);
+    }
+    if lower.contains("permission denied") {
+        return TransportError::with_diagnostic(ProbeErrorCode::PermissionDenied, DIAG_REMOTE_PERMISSION_DENIED);
+    }
+    TransportError::new(ProbeErrorCode::SshUnavailable)
+}
+
+fn diagnostic_for_remote_error(code: ProbeErrorCode, output: &RemoteExecOutput) -> Option<String> {
+    match code {
+        ProbeErrorCode::PermissionDenied => Some(DIAG_REMOTE_PERMISSION_DENIED.to_string()),
+        ProbeErrorCode::ReadbackFailed => Some(DIAG_PROBE_READBACK_FAILED.to_string()),
+        ProbeErrorCode::ServerIdentityMismatch => {
+            let lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            if lower.contains("host key") || lower.contains("remote host identification") {
+                Some(DIAG_HOST_KEY_CHANGED.to_string())
+            } else {
+                None
+            }
+        }
+        ProbeErrorCode::SshUnavailable => {
+            classify_ssh_failure(Some(output.exit_code), &output.stderr, false, false).diagnostic
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StreamLoopOutcome {
+    Finished,
+    Cancelled,
+    TimedOut { first_line_received: bool },
+    CallbackFailed(ProbeErrorCode),
+    ReadError,
+    AuthFailed,
+}
+
+fn drive_streaming_lines(
+    rx: &mpsc::Receiver<Result<String, ()>>,
+    first_line_timeout: Duration,
+    total_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    auth: &mut Option<AuthPoll>,
+    on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
+) -> StreamLoopOutcome {
+    let started = Instant::now();
+    let total_deadline = started + total_timeout;
+    let first_deadline = started + first_line_timeout.min(total_timeout);
+    let mut saw_first_line = false;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return StreamLoopOutcome::Cancelled;
+        }
+        if auth.as_mut().is_some_and(|poll| poll().is_err()) {
+            return StreamLoopOutcome::AuthFailed;
+        }
+        let active_deadline = if saw_first_line { total_deadline } else { first_deadline };
+        let Some(remaining) = active_deadline.checked_duration_since(Instant::now()) else {
+            return StreamLoopOutcome::TimedOut {
+                first_line_received: saw_first_line,
+            };
+        };
+        let wait = if cancel.is_some() || auth.is_some() {
+            remaining.min(Duration::from_millis(25))
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Ok(line)) => {
+                if !line.trim().is_empty() {
+                    saw_first_line = true;
+                    if let Err(code) = on_line(&line) {
+                        return StreamLoopOutcome::CallbackFailed(code);
+                    }
+                }
+            }
+            Ok(Err(())) => return StreamLoopOutcome::ReadError,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return StreamLoopOutcome::Finished,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= active_deadline {
+                    return StreamLoopOutcome::TimedOut {
+                        first_line_received: saw_first_line,
+                    };
+                }
+            }
+        }
+    }
+}
 
 pub type AuthPoll = Box<dyn FnMut() -> std::io::Result<()> + Send>;
 pub type SshSession = (Command, Option<AuthPoll>);
@@ -52,6 +272,22 @@ pub trait ProbeSshTransport: Send + Sync {
         timeout: Duration,
     ) -> Result<RemoteExecOutput, ProbeErrorCode>;
 
+    /// Executes `remote_cmd` with cooperative cancellation and desensitized transport diagnostics.
+    fn run_remote_with_cancel(
+        &self,
+        target: &RemoteSshTarget,
+        remote_cmd: &str,
+        stdin: &[u8],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RemoteExecOutput, TransportError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TransportError::cancelled());
+        }
+        self.run_remote(target, remote_cmd, stdin, timeout)
+            .map_err(TransportError::from)
+    }
+
     /// Executes `remote_cmd` in a single SSH session and invokes `on_line` immediately as each
     /// non-empty stdout line arrives, enabling snapshot-first paint before full backfill completes.
     fn run_remote_streaming(
@@ -70,6 +306,31 @@ pub trait ProbeSshTransport: Send + Sync {
             }
         }
         Ok(out.exit_code)
+    }
+
+    /// Two-phase streaming SSH execution (first-line handshake timeout + full backfill timeout)
+    /// with cooperative cancellation and desensitized failure diagnostics (P17a).
+    #[allow(clippy::too_many_arguments)]
+    fn run_remote_streaming_phased(
+        &self,
+        target: &RemoteSshTarget,
+        remote_cmd: &str,
+        stdin: &[u8],
+        _first_line_timeout: Duration,
+        total_timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
+    ) -> Result<i32, TransportError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TransportError::cancelled());
+        }
+        let code = self
+            .run_remote_streaming(target, remote_cmd, stdin, total_timeout, on_line)
+            .map_err(TransportError::from)?;
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TransportError::cancelled());
+        }
+        Ok(code)
     }
 }
 
@@ -112,6 +373,12 @@ impl SystemSshTransport {
             "-o",
             "ConnectTimeout=15",
             "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "IPQoS=none",
+            "-o",
             "ConnectionAttempts=1",
             "-o",
             "StrictHostKeyChecking=yes",
@@ -153,6 +420,21 @@ impl ProbeSshTransport for SystemSshTransport {
         stdin: &[u8],
         timeout: Duration,
     ) -> Result<RemoteExecOutput, ProbeErrorCode> {
+        self.run_remote_with_cancel(target, remote_cmd, stdin, timeout, None)
+            .map_err(|err| err.code)
+    }
+
+    fn run_remote_with_cancel(
+        &self,
+        target: &RemoteSshTarget,
+        remote_cmd: &str,
+        stdin: &[u8],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RemoteExecOutput, TransportError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TransportError::cancelled());
+        }
         let (mut cmd, mut auth) = Self::session(target, remote_cmd)?;
         let mut child = cmd.spawn().map_err(|_| ProbeErrorCode::SshUnavailable)?;
         let stdin_payload = stdin.to_vec();
@@ -174,10 +456,35 @@ impl ProbeSshTransport for SystemSshTransport {
         let stderr = drain(Box::new(child.stderr.take().unwrap()));
         let started = Instant::now();
         let status = loop {
-            if started.elapsed() >= timeout || auth.as_mut().is_some_and(|poll| poll().is_err()) {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(ProbeErrorCode::SshUnavailable);
+                if let Some(handle) = writer {
+                    let _ = handle.join();
+                }
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(TransportError::cancelled());
+            }
+            if started.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = writer {
+                    let _ = handle.join();
+                }
+                let _ = stdout.join();
+                let stderr_bytes = stderr.join().ok().and_then(Result::ok).unwrap_or_default();
+                return Err(classify_ssh_failure(None, &stderr_bytes, true, false));
+            }
+            if auth.as_mut().is_some_and(|poll| poll().is_err()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = writer {
+                    let _ = handle.join();
+                }
+                let _ = stdout.join();
+                let stderr_bytes = stderr.join().ok().and_then(Result::ok).unwrap_or_default();
+                return Err(classify_ssh_failure(None, &stderr_bytes, false, false));
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -185,7 +492,7 @@ impl ProbeSshTransport for SystemSshTransport {
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(ProbeErrorCode::SshUnavailable);
+                    return Err(TransportError::new(ProbeErrorCode::SshUnavailable));
                 }
             }
         };
@@ -202,14 +509,8 @@ impl ProbeSshTransport for SystemSshTransport {
             .ok()
             .and_then(Result::ok)
             .ok_or(ProbeErrorCode::TransferTruncated)?;
-        let stderr_lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
         if status.code() == Some(255) {
-            if stderr_lower.contains("remote host identification has changed")
-                || stderr_lower.contains("host key verification failed")
-            {
-                return Err(ProbeErrorCode::ServerIdentityMismatch);
-            }
-            return Err(ProbeErrorCode::SshUnavailable);
+            return Err(classify_ssh_failure(Some(255), &stderr, false, false));
         }
         Ok(RemoteExecOutput {
             exit_code: status.code().unwrap_or(-1),
@@ -226,6 +527,31 @@ impl ProbeSshTransport for SystemSshTransport {
         timeout: Duration,
         on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
     ) -> Result<i32, ProbeErrorCode> {
+        self.run_remote_streaming_phased(
+            target,
+            remote_cmd,
+            stdin,
+            SSH_SYNC_FIRST_LINE_TIMEOUT.min(timeout),
+            timeout,
+            None,
+            on_line,
+        )
+        .map_err(|err| err.code)
+    }
+
+    fn run_remote_streaming_phased(
+        &self,
+        target: &RemoteSshTarget,
+        remote_cmd: &str,
+        stdin: &[u8],
+        first_line_timeout: Duration,
+        total_timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        on_line: &mut dyn FnMut(&str) -> Result<(), ProbeErrorCode>,
+    ) -> Result<i32, TransportError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TransportError::cancelled());
+        }
         let (mut cmd, mut auth) = Self::session(target, remote_cmd)?;
         let mut child = cmd.spawn().map_err(|_| ProbeErrorCode::SshUnavailable)?;
 
@@ -267,63 +593,10 @@ impl ProbeSshTransport for SystemSshTransport {
             }
         });
 
-        let deadline = Instant::now() + timeout;
-        let mut callback_err: Option<ProbeErrorCode> = None;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = writer {
-                    let _ = h.join();
-                }
-                let _ = reader.join();
-                if let Some(h) = stderr_reader {
-                    let _ = h.join();
-                }
-                return Err(ProbeErrorCode::SshUnavailable);
-            };
-            if auth.as_mut().is_some_and(|poll| poll().is_err()) {
-                let _ = child.kill();
-                callback_err = Some(ProbeErrorCode::SshUnavailable);
-                break;
-            }
-            let wait = if auth.is_some() {
-                remaining.min(Duration::from_millis(25))
-            } else {
-                remaining
-            };
-            match rx.recv_timeout(wait) {
-                Ok(Ok(line)) => {
-                    if !line.trim().is_empty()
-                        && let Err(code) = on_line(&line)
-                    {
-                        callback_err = Some(code);
-                        let _ = child.kill();
-                        break;
-                    }
-                }
-                Ok(Err(())) => {
-                    callback_err = Some(ProbeErrorCode::TransferTruncated);
-                    let _ = child.kill();
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = writer {
-                        let _ = h.join();
-                    }
-                    let _ = reader.join();
-                    if let Some(h) = stderr_reader {
-                        let _ = h.join();
-                    }
-                    return Err(ProbeErrorCode::SshUnavailable);
-                }
-            }
+        let outcome = drive_streaming_lines(&rx, first_line_timeout, total_timeout, cancel, &mut auth, on_line);
+        if outcome != StreamLoopOutcome::Finished {
+            let _ = child.kill();
         }
-
         let status = child.wait().map_err(|_| ProbeErrorCode::SshUnavailable)?;
         if let Some(h) = writer {
             let _ = h.join();
@@ -331,18 +604,21 @@ impl ProbeSshTransport for SystemSshTransport {
         let _ = reader.join();
         let stderr_bytes = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
 
-        if let Some(code) = callback_err {
-            return Err(code);
+        match outcome {
+            StreamLoopOutcome::Cancelled => return Err(TransportError::cancelled()),
+            StreamLoopOutcome::TimedOut { first_line_received } => {
+                return Err(classify_ssh_failure(None, &stderr_bytes, true, first_line_received));
+            }
+            StreamLoopOutcome::CallbackFailed(code) => return Err(TransportError::from(code)),
+            StreamLoopOutcome::ReadError => return Err(TransportError::new(ProbeErrorCode::TransferTruncated)),
+            StreamLoopOutcome::AuthFailed => {
+                return Err(classify_ssh_failure(None, &stderr_bytes, false, false));
+            }
+            StreamLoopOutcome::Finished => {}
         }
 
-        let stderr_lower = String::from_utf8_lossy(&stderr_bytes).to_ascii_lowercase();
         if status.code() == Some(255) {
-            if stderr_lower.contains("remote host identification has changed")
-                || stderr_lower.contains("host key verification failed")
-            {
-                return Err(ProbeErrorCode::ServerIdentityMismatch);
-            }
-            return Err(ProbeErrorCode::SshUnavailable);
+            return Err(classify_ssh_failure(Some(255), &stderr_bytes, false, false));
         }
         Ok(status.code().unwrap_or(-1))
     }
@@ -728,10 +1004,20 @@ pub fn run_pinned_script(
     script: &str,
     timeout: Duration,
 ) -> Result<RemoteExecOutput, ProbeErrorCode> {
+    run_pinned_script_with_detail(transport, target, status, script, timeout).map_err(|e| e.code)
+}
+
+fn run_pinned_script_with_detail(
+    transport: &dyn ProbeSshTransport,
+    target: &RemoteSshTarget,
+    status: &ServerMonitorStatus,
+    script: &str,
+    timeout: Duration,
+) -> Result<RemoteExecOutput, TransportError> {
     let pinned = on_pinned_host(status.host_fingerprint.as_deref(), script)?;
-    let out = transport.run_remote(target, "sh -s", pinned.as_bytes(), timeout)?;
+    let out = transport.run_remote_with_cancel(target, "sh -s", pinned.as_bytes(), timeout, None)?;
     if out.exit_code == 49 {
-        return Err(ProbeErrorCode::ServerIdentityMismatch);
+        return Err(TransportError::new(ProbeErrorCode::ServerIdentityMismatch));
     }
     Ok(out)
 }
@@ -991,15 +1277,17 @@ where
     // Step 1: Inspect remote host & identity
     on_progress("inspect-remote", 0, &steps);
     let t0 = Instant::now();
-    let env_out = match transport.run_remote(
+    let env_out = match transport.run_remote_with_cancel(
         target,
         "sh -s",
         inspect_env_script().as_bytes(),
         Duration::from_secs(20),
+        None,
     ) {
         Ok(out) if out.exit_code == 0 => out,
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::SshUnavailable);
+            let detail = diagnostic_for_remote_error(code, &out);
             push_step(&mut steps, "inspect-remote", false, Some(code), t0);
             status.state = if previous.is_some_and(|p| {
                 p.installed_version.is_some() || p.state == ProbeLifecycleState::Unverified
@@ -1008,11 +1296,17 @@ where
             } else {
                 ProbeLifecycleState::Failed
             };
-            status.last_error = Some(error_info(code, "inspect-remote", total_steps_ms(&steps), None, false));
+            status.last_error = Some(error_info(
+                code,
+                "inspect-remote",
+                total_steps_ms(&steps),
+                detail,
+                false,
+            ));
             return MonitorActionResult { status, steps };
         }
-        Err(code) => {
-            push_step(&mut steps, "inspect-remote", false, Some(code), t0);
+        Err(err) => {
+            push_step(&mut steps, "inspect-remote", false, Some(err.code), t0);
             status.state = if previous.is_some_and(|p| {
                 p.installed_version.is_some() || p.state == ProbeLifecycleState::Unverified
             }) {
@@ -1020,7 +1314,13 @@ where
             } else {
                 ProbeLifecycleState::Failed
             };
-            status.last_error = Some(error_info(code, "inspect-remote", total_steps_ms(&steps), None, false));
+            status.last_error = Some(error_info(
+                err.code,
+                "inspect-remote",
+                total_steps_ms(&steps),
+                err.diagnostic,
+                false,
+            ));
             return MonitorActionResult { status, steps };
         }
     };
@@ -1484,25 +1784,39 @@ pub fn verify_remote_probe(
     let mut steps = Vec::new();
     let t0 = Instant::now();
 
-    let env_out = match transport.run_remote(
+    let env_out = match transport.run_remote_with_cancel(
         target,
         "sh -s",
         inspect_env_script().as_bytes(),
         Duration::from_secs(20),
+        None,
     ) {
         Ok(out) if out.exit_code == 0 => out,
         Ok(out) => {
             let code = classify_remote_error(&out, ProbeErrorCode::SshUnavailable);
+            let detail = diagnostic_for_remote_error(code, &out);
             push_step(&mut steps, "inspect-remote", false, Some(code), t0);
             status.state = ProbeLifecycleState::Unverified;
-            status.last_error = Some(error_info(code, "inspect-remote", total_steps_ms(&steps), None, false));
+            status.last_error = Some(error_info(
+                code,
+                "inspect-remote",
+                total_steps_ms(&steps),
+                detail,
+                false,
+            ));
             status.updated_at = crate::time::now_rfc3339();
             return MonitorActionResult { status, steps };
         }
-        Err(code) => {
-            push_step(&mut steps, "inspect-remote", false, Some(code), t0);
+        Err(err) => {
+            push_step(&mut steps, "inspect-remote", false, Some(err.code), t0);
             status.state = ProbeLifecycleState::Unverified;
-            status.last_error = Some(error_info(code, "inspect-remote", total_steps_ms(&steps), None, false));
+            status.last_error = Some(error_info(
+                err.code,
+                "inspect-remote",
+                total_steps_ms(&steps),
+                err.diagnostic,
+                false,
+            ));
             status.updated_at = crate::time::now_rfc3339();
             return MonitorActionResult { status, steps };
         }
@@ -1580,22 +1894,28 @@ pub fn verify_remote_probe(
     let t1 = Instant::now();
     let read_script = build_read_snapshot_script(scope).unwrap();
     status.host_fingerprint = Some(env.host_identity.clone());
-    let snapshot = run_pinned_script(transport, target, &status, read_script, Duration::from_secs(20));
+    let snapshot = run_pinned_script_with_detail(transport, target, &status, read_script, Duration::from_secs(20));
     let report = snapshot
         .as_ref()
         .ok()
         .filter(|o| o.exit_code == 0)
         .and_then(|o| serde_json::from_slice::<ProbeHealthReport>(&o.stdout).ok());
-    if matches!(snapshot, Err(ProbeErrorCode::ServerIdentityMismatch))
-        || report
-            .as_ref()
-            .and_then(|r| r.host_identity.as_ref())
-            .is_some_and(|id| id != &env.host_identity)
+    if matches!(
+        snapshot,
+        Err(TransportError {
+            code: ProbeErrorCode::ServerIdentityMismatch,
+            ..
+        })
+    ) || report
+        .as_ref()
+        .and_then(|r| r.host_identity.as_ref())
+        .is_some_and(|id| id != &env.host_identity)
     {
         let code = ProbeErrorCode::ServerIdentityMismatch;
+        let detail = snapshot.as_ref().err().and_then(|e| e.diagnostic.clone());
         push_step(&mut steps, "verify-readback", false, Some(code), t1);
         status.state = ProbeLifecycleState::Unverified;
-        status.last_error = Some(error_info(code, "verify-readback", total_steps_ms(&steps), None, false));
+        status.last_error = Some(error_info(code, "verify-readback", total_steps_ms(&steps), detail, false));
         return MonitorActionResult { status, steps };
     }
 
@@ -1650,6 +1970,17 @@ pub fn verify_remote_probe(
         status.state = ProbeLifecycleState::Stopped;
         status.last_error = None;
     } else {
+        let diag = match &snapshot {
+            Err(err) => err
+                .diagnostic
+                .clone()
+                .or_else(|| Some(DIAG_PROBE_READBACK_FAILED.to_string())),
+            Ok(out) => diagnostic_for_remote_error(
+                classify_remote_error(out, ProbeErrorCode::ReadbackFailed),
+                out,
+            )
+            .or_else(|| Some(DIAG_PROBE_READBACK_FAILED.to_string())),
+        };
         push_step(
             &mut steps,
             "verify-readback",
@@ -1662,7 +1993,7 @@ pub fn verify_remote_probe(
             ProbeErrorCode::ReadbackFailed,
             "verify-readback",
             total_steps_ms(&steps),
-            None,
+            diag,
             false,
         ));
     }
@@ -1887,7 +2218,7 @@ pub fn update_remote_monitor_policy(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::monitor::cache::LocalDirArtifactSource;
@@ -2203,5 +2534,192 @@ mod tests {
         let err = res.status.last_error.unwrap();
         assert_eq!(err.code, ProbeErrorCode::RollbackSucceeded);
         assert!(err.rolled_back);
+    }
+
+    #[test]
+    fn system_ssh_command_includes_keepalive_and_ipqos() {
+        let cmd = SystemSshTransport::build_ssh_command(&target(), "echo ok").unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        for required in [
+            "BatchMode=yes",
+            "ConnectTimeout=15",
+            "ServerAliveInterval=10",
+            "ServerAliveCountMax=2",
+            "IPQoS=none",
+            "StrictHostKeyChecking=yes",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "expected ssh option {required} in {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_ssh_failure_maps_desensitized_diagnostics() {
+        let cases: &[(&str, Option<i32>, bool, bool, ProbeErrorCode, &str)] = &[
+            (
+                "ssh: connect to host 203.0.113.10 port 22: Connection timed out",
+                Some(255),
+                false,
+                false,
+                ProbeErrorCode::SshUnavailable,
+                DIAG_TCP_TIMEOUT,
+            ),
+            (
+                "kex_exchange_identification: read: Connection reset by peer",
+                Some(255),
+                false,
+                false,
+                ProbeErrorCode::SshUnavailable,
+                DIAG_SSH_HANDSHAKE_TIMEOUT,
+            ),
+            (
+                "ssh: connect to host 203.0.113.10 port 22: Connection refused",
+                Some(255),
+                false,
+                false,
+                ProbeErrorCode::SshUnavailable,
+                DIAG_CONNECTION_REFUSED,
+            ),
+            (
+                "root@203.0.113.10: Permission denied (publickey,password).",
+                Some(255),
+                false,
+                false,
+                ProbeErrorCode::SshUnavailable,
+                DIAG_AUTH_FAILED,
+            ),
+            (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
+                Some(255),
+                false,
+                false,
+                ProbeErrorCode::ServerIdentityMismatch,
+                DIAG_HOST_KEY_CHANGED,
+            ),
+            (
+                "sudo: a password is required",
+                Some(1),
+                false,
+                false,
+                ProbeErrorCode::PermissionDenied,
+                DIAG_REMOTE_PERMISSION_DENIED,
+            ),
+            (
+                "CLOUDLINK_ERR=READBACK_FAILED",
+                Some(48),
+                false,
+                false,
+                ProbeErrorCode::ReadbackFailed,
+                DIAG_PROBE_READBACK_FAILED,
+            ),
+            (
+                "",
+                None,
+                true,
+                false,
+                ProbeErrorCode::SshUnavailable,
+                DIAG_SSH_HANDSHAKE_TIMEOUT,
+            ),
+            (
+                "",
+                None,
+                true,
+                true,
+                ProbeErrorCode::SshUnavailable,
+                DIAG_BACKFILL_TIMEOUT,
+            ),
+        ];
+        for (stderr, code, timed_out, first_line, expected_code, expected_diag) in cases {
+            let err = classify_ssh_failure(*code, stderr.as_bytes(), *timed_out, *first_line);
+            assert_eq!(err.code, *expected_code, "stderr={stderr}");
+            assert_eq!(err.diagnostic.as_deref(), Some(*expected_diag), "stderr={stderr}");
+            // Must never leak IP addresses or raw stderr text into diagnostic IDs
+            assert!(!err.diagnostic.as_deref().unwrap().contains("203.0.113.10"));
+        }
+    }
+
+    #[test]
+    fn phased_streaming_loop_enforces_fast_handshake_timeout_and_allows_slow_backfill_and_cancel() {
+        // 1. Handshake/first-line timeout triggers fast when no line arrives before first_line_timeout
+        let (_tx1, rx1) = mpsc::channel::<Result<String, ()>>();
+        let t0 = Instant::now();
+        let outcome = drive_streaming_lines(
+            &rx1,
+            Duration::from_millis(45),
+            Duration::from_secs(5),
+            None,
+            &mut None,
+            &mut |_| Ok(()),
+        );
+        assert_eq!(
+            outcome,
+            StreamLoopOutcome::TimedOut {
+                first_line_received: false
+            }
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        // 2. Receiving the first line unlocks the longer backfill timeout (> first_line_timeout)
+        let (tx2, rx2) = mpsc::channel::<Result<String, ()>>();
+        let sender = std::thread::spawn(move || {
+            let _ = tx2.send(Ok("CLOUDLINK_SERVICE=active".into()));
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = tx2.send(Ok("{\"frame\":\"done\"}".into()));
+        });
+        let mut received = Vec::new();
+        let outcome = drive_streaming_lines(
+            &rx2,
+            Duration::from_millis(45),
+            Duration::from_millis(400),
+            None,
+            &mut None,
+            &mut |line| {
+                received.push(line.to_string());
+                Ok(())
+            },
+        );
+        sender.join().unwrap();
+        assert_eq!(outcome, StreamLoopOutcome::Finished);
+        assert_eq!(received.len(), 2);
+
+        // 3. Stalling AFTER the first line triggers backfill timeout (first_line_received = true)
+        let (tx3, rx3) = mpsc::channel::<Result<String, ()>>();
+        tx3.send(Ok("CLOUDLINK_SERVICE=active".into())).unwrap();
+        let outcome = drive_streaming_lines(
+            &rx3,
+            Duration::from_millis(30),
+            Duration::from_millis(75),
+            None,
+            &mut None,
+            &mut |_| Ok(()),
+        );
+        assert_eq!(
+            outcome,
+            StreamLoopOutcome::TimedOut {
+                first_line_received: true
+            }
+        );
+
+        // 4. Cooperative cancellation aborts promptly while waiting
+        let (_tx4, rx4) = mpsc::channel::<Result<String, ()>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let t_cancel = Instant::now();
+        let outcome = drive_streaming_lines(
+            &rx4,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Some(&cancel),
+            &mut None,
+            &mut |_| Ok(()),
+        );
+        assert_eq!(outcome, StreamLoopOutcome::Cancelled);
+        assert!(t_cancel.elapsed() < Duration::from_secs(1));
     }
 }

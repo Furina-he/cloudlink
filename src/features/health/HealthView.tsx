@@ -1,13 +1,14 @@
 // P15c–g 运行状况主视图（服务器自适应卡片网格、缓存优先首屏、按台增量刷新、关注服务、网站与接口、云平台去重）
 import { ActivityIcon, BellIcon, BoxIcon, ChevronRightIcon, CloudIcon, GlobeIcon, RefreshCwIcon, ServerIcon, TriangleAlertIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { useShallow } from "zustand/react/shallow"
 
 import type { CliAsset, ServerAsset } from "@/bindings"
 import { ProviderMark } from "@/components/app/ProviderMark"
 import { ListGroup, PrefRow } from "@/components/app/SettingsList"
 import { StatusDot } from "@/components/app/StatusDot"
-import { useViewTitleFocus } from "@/components/app/ViewShell"
+import { useToolbarSlot, useViewTitleFocus } from "@/components/app/ViewShell"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -16,6 +17,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { toast } from "@/components/ui/toast"
 import { toastError } from "@/features/servers/actions"
 import { copy } from "@/lib/copy"
+import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
 import { useMonitorStore } from "@/stores/monitor"
 import { useUIStore, type HealthTimeRange } from "@/stores/ui"
@@ -29,7 +31,7 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
   useViewTitleFocus(titleRef, focusTitle)
   const selectedId = useUIStore((s) => s.selectedHealthAssetId)
-  const sideNav = useUIStore((s) => s.navPosition === "side")
+  const toolbarSlot = useToolbarSlot()
   const range = useUIStore((s) => s.healthRange)
   const savedScroll = useUIStore((s) => s.healthOverviewScroll)
 
@@ -188,59 +190,84 @@ export function HealthView({ focusTitle }: { focusTitle: boolean }) {
     Object.values(cloudLinks).map((l) => `${l.cliAssetId}:${l.instanceId}`)
   )
 
+  const pageTools = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <ToggleGroup
+        variant="segmented"
+        size="segmented"
+        spacing={0}
+        aria-label={hCopy.timeRange}
+        value={[range]}
+        onValueChange={(next) => {
+          if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
+        }}
+        data-testid="health-range-group"
+      >
+        {HEALTH_RANGES.map((r) => (
+          <ToggleGroupItem key={r} value={r} className="px-2 text-xs">
+            {hCopy.ranges[r]}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={refreshingAll}
+        onClick={() => void refreshAllPerServer()}
+        data-testid="health-refresh-all-btn"
+      >
+        {refreshingAll ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+        <span className={toolbarSlot ? "max-[900px]:sr-only" : undefined}>
+          {refreshingAll ? hCopy.refreshing : hCopy.refreshAll}
+        </span>
+      </Button>
+      <Button
+        variant="toolbar"
+        size="icon-sm"
+        aria-label={hCopy.alerts.prefsTitle}
+        onClick={() => setPrefsOpen(true)}
+        data-testid="health-alert-prefs-btn"
+      >
+        <BellIcon className="size-4" />
+      </Button>
+    </div>
+  )
+
   return (
     <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-4xl space-y-4 px-4 pt-5 pb-10" data-testid="health-overview">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <h1 ref={titleRef} id="view-title" tabIndex={-1} className={sideNav ? "sr-only" : "text-lg font-semibold outline-none"}>
+      {toolbarSlot && createPortal(pageTools, toolbarSlot)}
+      <div className="mx-auto max-w-4xl space-y-4 px-5 pt-5 pb-10" data-testid="health-overview">
+        {toolbarSlot ? (
+          <h1 ref={titleRef} id="view-title" tabIndex={-1} className="sr-only">
             {hCopy.pageTitle}
           </h1>
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            <ToggleGroup
-              variant="nav"
-              size="nav"
-              spacing={0}
-              aria-label={hCopy.timeRange}
-              value={[range]}
-              onValueChange={(next) => {
-                if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
-              }}
-              data-testid="health-range-group"
-            >
-              {HEALTH_RANGES.map((r) => (
-                <ToggleGroupItem key={r} value={r} className="rounded-control! px-2.5 text-xs">
-                  {hCopy.ranges[r]}
-                </ToggleGroupItem>
-              ))}
-            </ToggleGroup>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={refreshingAll}
-              onClick={() => void refreshAllPerServer()}
-              data-testid="health-refresh-all-btn"
-            >
-              {refreshingAll ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
-              {refreshingAll ? hCopy.refreshing : hCopy.refreshAll}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={hCopy.alerts.prefsTitle}
-              onClick={() => setPrefsOpen(true)}
-              data-testid="health-alert-prefs-btn"
-            >
-              <BellIcon className="size-4" />
-            </Button>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <h1 ref={titleRef} id="view-title" tabIndex={-1} className="text-lg font-semibold outline-none">
+              {hCopy.pageTitle}
+            </h1>
+            <div className="ml-auto">{pageTools}</div>
           </div>
-        </div>
+        )}
 
-        <div className="grid grid-cols-4 divide-x divide-line-2 rounded-list border border-line bg-card py-3">
+        <div
+          data-testid="health-kpi-card"
+          className="grid grid-cols-4 divide-x divide-line-2 rounded-list border border-line bg-card"
+        >
           {summary.map(({ icon: Icon, label, count, warn }) => (
-            <div key={label} className="flex items-center justify-center gap-2.5 px-2">
-              <Icon className={warn ? "size-4 text-warning" : "size-4 text-ctl-fg"} aria-hidden />
-              <span className="text-xs text-fg-2">{label}</span>
-              <strong className={warn ? "text-lg font-semibold text-warning" : "text-lg font-semibold"}>{count}</strong>
+            <div key={label} className="flex flex-col items-start gap-1 px-4 py-3">
+              <strong
+                className={cn(
+                  "text-[22px] leading-none font-semibold tracking-tight tabular-nums",
+                  warn ? "text-warning" : "text-foreground"
+                )}
+              >
+                {count}
+              </strong>
+              <span className="inline-flex max-w-full items-center gap-1 text-[11.5px] text-muted-foreground">
+                <Icon className={cn("size-3 shrink-0", warn ? "text-warning" : "text-ctl-fg")} aria-hidden />
+                <span className="truncate">{label}</span>
+              </span>
             </div>
           ))}
         </div>

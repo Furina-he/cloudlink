@@ -1337,8 +1337,8 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
               {copy.memory.graph.localPrefix(localNode.title)}
             </span>
             <ToggleGroup
-              variant="nav"
-              size="nav"
+              variant="segmented"
+              size="segmented"
               spacing={0}
               aria-label={copy.memory.graph.hopsLabel}
               value={[String(localHops)]}
@@ -1600,8 +1600,8 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
               <div className="flex items-center justify-between gap-3 py-2 first:pt-1">
                 <span className="text-[13px] text-foreground">{copy.memory.graph.settingLinkLength}</span>
                 <ToggleGroup
-                  variant="nav"
-                  size="nav"
+                  variant="segmented"
+                  size="segmented"
                   spacing={0}
                   aria-label={copy.memory.graph.settingLinkLength}
                   value={[String(layoutSettings.length)]}
@@ -1627,8 +1627,8 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
               <div className="flex items-center justify-between gap-3 py-2">
                 <span className="text-[13px] text-foreground">{copy.memory.graph.settingRepel}</span>
                 <ToggleGroup
-                  variant="nav"
-                  size="nav"
+                  variant="segmented"
+                  size="segmented"
                   spacing={0}
                   aria-label={copy.memory.graph.settingRepel}
                   value={[String(layoutSettings.repel)]}
@@ -1654,8 +1654,8 @@ export function MemoryGraphCanvas({ focusTitle }: { focusTitle: boolean }) {
               <div className="flex items-center justify-between gap-3 py-2">
                 <span className="text-[13px] text-foreground">{copy.memory.graph.settingLabels}</span>
                 <ToggleGroup
-                  variant="nav"
-                  size="nav"
+                  variant="segmented"
+                  size="segmented"
                   spacing={0}
                   aria-label={copy.memory.graph.settingLabels}
                   value={[String(layoutSettings.labels)]}

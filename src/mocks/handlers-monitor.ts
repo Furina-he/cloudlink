@@ -108,7 +108,8 @@ function ensureHealthShowcaseSeed() {
     scen !== "os-notify-disabled" &&
     scen !== "sync-timeout" &&
     scen !== "identity-mismatch" &&
-    scen !== "unverified-switch"
+    scen !== "unverified-switch" &&
+    scen !== "probe-upgrade"
   ) {
     return
   }
@@ -153,7 +154,8 @@ function ensureHealthShowcaseSeed() {
         rolledBack: false,
         step: "sync-monitor",
         retryable: true,
-        durationMs: 30_012,
+        durationMs: 15_012,
+        detail: "ssh-handshake-timeout",
       },
       updatedAt: ts,
     })
@@ -247,7 +249,7 @@ function ensureHealthShowcaseSeed() {
       state: "running",
       serviceScope: "system",
       persistence: "guaranteed",
-      installedVersion: probeVersion,
+      installedVersion: scen === "probe-upgrade" ? "0.10.0" : probeVersion,
       targetVersion: probeVersion,
       arch: "x86_64",
       runningUser: "cloudlink-probe",
@@ -257,7 +259,7 @@ function ensureHealthShowcaseSeed() {
       capabilities: {
         hostMetrics: "available",
         cgroupV2: "available",
-        systemdDbus: "available",
+        systemdDbus: scen === "probe-upgrade" ? "unavailable" : "available",
         dockerEvents: "available",
         listeningSockets: 0,
         runningUser: "cloudlink-probe",
@@ -342,7 +344,7 @@ function ensureHealthShowcaseSeed() {
       state: "unverified",
       serviceScope: "system",
       persistence: "guaranteed",
-      installedVersion: probeVersion,
+      installedVersion: "0.10.0",
       targetVersion: probeVersion,
       arch: "x86_64",
       runningUser: "cloudlink-probe",
@@ -352,7 +354,7 @@ function ensureHealthShowcaseSeed() {
       capabilities: {
         hostMetrics: "available",
         cgroupV2: "permission-denied",
-        systemdDbus: "available",
+        systemdDbus: "unavailable",
         dockerEvents: "unavailable",
         listeningSockets: 0,
         runningUser: "cloudlink-probe",
@@ -369,7 +371,15 @@ function ensureHealthShowcaseSeed() {
       lastSyncedAt: staleTs,
       dockerEventsEnabled: false,
       hubSyncEnabled: false,
-      lastError: { code: "ssh-unavailable", at: ts, rolledBack: false },
+      lastError: {
+        code: "ssh-unavailable",
+        step: "sync-monitor",
+        retryable: true,
+        durationMs: 15_014,
+        detail: "ssh-handshake-timeout",
+        at: ts,
+        rolledBack: false,
+      },
       updatedAt: ts,
     })
     db.monitorHistoryCache.set(sg.id, buildMockHistory(sg.id, cov, false))

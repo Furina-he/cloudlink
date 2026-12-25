@@ -61,11 +61,12 @@ export function PrefRow({
   className?: string
 }) {
   const Label = labelFor ? "label" : "span"
+  const multiLine = !block && Boolean(hint)
   return (
     <div
       className={cn(
         "flex min-h-[50px] gap-4 px-3.5 py-2.5",
-        block ? "flex-col gap-2" : "items-center",
+        block ? "flex-col gap-2" : multiLine ? "items-start" : "items-center",
         warn && "bg-warning/5",
         className
       )}
@@ -76,7 +77,16 @@ export function PrefRow({
         </Label>
         {hint && <span className="text-xs leading-normal text-muted-foreground">{hint}</span>}
       </div>
-      {children !== undefined && <div className={cn("min-w-0", block ? "w-full" : "flex shrink-0 items-center gap-2")}>{children}</div>}
+      {children !== undefined && (
+        <div
+          className={cn(
+            "min-w-0",
+            block ? "w-full" : cn("flex shrink-0 items-center gap-2", multiLine && "pt-0.5")
+          )}
+        >
+          {children}
+        </div>
+      )}
     </div>
   )
 }

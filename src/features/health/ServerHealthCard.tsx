@@ -35,7 +35,9 @@ import {
   deriveServerHealthStatus,
   formatRate,
   formatUptime,
+  isProbeUpgradeAvailable,
   meterTone,
+  probeDiagnosticReason,
   rangeWindowMs,
   ratioPct,
   sourceDisplayText,
@@ -143,16 +145,28 @@ export function ServerHealthCard({
   const openInstall = (mode: "install" | "settings" = "install") =>
     useMonitorStore.getState().openInstallDialog(asset.id, mode)
 
+  const diagReason = probeDiagnosticReason(monitor)
+  const upgradeAvailable = isProbeUpgradeAvailable(monitor?.installedVersion, monitor?.targetVersion)
+
   const subtitleExtra =
     !verified
       ? c.verify
-      : st.kind === "sync-delayed" && monitor?.lastSyncedAt
-        ? m.coverageSyncedAt(formatRelative(monitor.lastSyncedAt))
-        : st.kind === "failed" && monitor?.lastError?.step
-          ? (m.stageLabel[monitor.lastError.step] ?? monitor.lastError.step)
-          : sample
-            ? c.uptime(formatUptime(sample.uptimeSecs))
-            : undefined
+      : st.kind === "sync-delayed"
+        ? [diagReason, monitor?.lastSyncedAt && m.coverageSyncedAt(formatRelative(monitor.lastSyncedAt))]
+            .filter(Boolean)
+            .join(" · ") || undefined
+        : st.kind === "unverified-switch" && diagReason
+          ? diagReason
+          : st.kind === "failed"
+            ? [
+                monitor?.lastError?.step && (m.stageLabel[monitor.lastError.step] ?? monitor.lastError.step),
+                diagReason,
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined
+            : sample
+              ? c.uptime(formatUptime(sample.uptimeSecs))
+              : undefined
 
   return (
     <div
@@ -254,11 +268,14 @@ export function ServerHealthCard({
                 variant="secondary"
                 size="xs"
                 disabled={busy}
+                title={upgradeAvailable && monitor?.targetVersion ? m.upgradeAvailable(monitor.targetVersion) : undefined}
+                data-upgrade-available={upgradeAvailable || undefined}
                 data-testid={`health-card-settings-${asset.id}`}
                 onClick={() => openInstall("settings")}
               >
                 <Settings2Icon className="size-3" aria-hidden />
                 {m.actions.settings}
+                {upgradeAvailable && <span aria-hidden className="size-1.5 rounded-full bg-signal" />}
               </Button>
             </>
           ) : (

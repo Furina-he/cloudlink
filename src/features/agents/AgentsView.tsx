@@ -1,6 +1,7 @@
 import { zodResolver } from "@hookform/resolvers/zod"
 import { ChevronLeftIcon, ChevronRightIcon, CircleXIcon, FileTextIcon, InfoIcon, RefreshCwIcon, TriangleAlertIcon } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { createPortal } from "react-dom"
 import { FormProvider, useForm, useWatch, type Control } from "react-hook-form"
 import { useHotkeys } from "react-hotkeys-hook"
 
@@ -9,7 +10,7 @@ import { EnvIcon } from "@/components/app/StateBadge"
 import { PreviewSheet } from "@/components/app/PreviewSheet"
 import { CommandChip } from "@/components/app/CommandChip"
 import { FoldRow, ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
-import { useScrollRestore, useViewTitleFocus } from "@/components/app/ViewShell"
+import { useScrollRestore, useSectionAnchorScroll, useToolbarSlot, useViewTitleFocus } from "@/components/app/ViewShell"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -251,8 +252,10 @@ export function AgentsView({ focusTitle }: { focusTitle: boolean }) {
   const rootRef = useRef<HTMLDivElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
   const page = useUIStore((s) => s.agentsPage)
+  const toolbarSlot = useToolbarSlot()
   useViewTitleFocus(titleRef, focusTitle)
   useScrollRestore("agents", () => rootRef.current?.querySelector<HTMLElement>("[data-slot=scroll-area-viewport]"))
+  useSectionAnchorScroll("agents")
 
   const config = useSkillStore((s) => s.config)
   const form = useForm<SkillConfigValues>({
@@ -288,8 +291,16 @@ export function AgentsView({ focusTitle }: { focusTitle: boolean }) {
     })()
   useHotkeys(HOTKEYS.save, () => dirty && !isModalOpen() && save(), HOTKEY_OPTIONS)
 
+  const previewButton = (
+    <Button variant="outline" size="sm" onClick={openPreview}>
+      <FileTextIcon data-icon="inline-start" />
+      {copy.agents.preview}
+    </Button>
+  )
+
   return (
     <FormProvider {...form}>
+      {toolbarSlot && page === "main" && createPortal(previewButton, toolbarSlot)}
       <div className="flex min-h-0 flex-1 flex-col">
         <ScrollArea ref={rootRef} className="min-h-0 flex-1">
           <div className="mx-auto flex w-full max-w-190 flex-col gap-5 px-5 pt-5 pb-10">
@@ -300,10 +311,7 @@ export function AgentsView({ focusTitle }: { focusTitle: boolean }) {
                 </h1>
                 <div className="flex items-center gap-3">
                   <p className="flex-1 text-[13px] text-fg-2">{copy.agents.intro}</p>
-                  <Button variant="outline" size="sm" onClick={openPreview}>
-                    <FileTextIcon data-icon="inline-start" />
-                    {copy.agents.preview}
-                  </Button>
+                  {!toolbarSlot && previewButton}
                 </div>
                 <CompileLine />
                 <AgentList />

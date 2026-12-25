@@ -218,8 +218,9 @@ function InstallGuide({ envId, methods, method, onMethod }: { envId: EnvId; meth
     <div className="mt-1.5 flex flex-col gap-1.5" role="group" aria-label={copy.cli.installGuide}>
       <div className="flex flex-wrap items-center gap-2">
         <ToggleGroup
-          size="sm"
-          variant="outline"
+          size="segmented"
+          variant="segmented"
+          spacing={0}
           value={[method.id]}
           onValueChange={(v: string[]) => v[0] && onMethod(v[0])}
           aria-label={copy.cli.installMethod}

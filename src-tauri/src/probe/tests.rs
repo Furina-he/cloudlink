@@ -479,6 +479,9 @@ fn ssh_command_has_strict_policy_and_separator_in_each_environment() {
         for required in [
             "BatchMode=yes",
             "ConnectTimeout=10",
+            "ServerAliveInterval=10",
+            "ServerAliveCountMax=2",
+            "IPQoS=none",
             "StrictHostKeyChecking=yes",
             "PermitLocalCommand=no",
             "ControlMaster=no",

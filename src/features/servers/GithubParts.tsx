@@ -108,7 +108,7 @@ export function GithubScopeFields({ form, scope, config, initiallyProvided, load
       <Field className="gap-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <FieldLabel id={`${id}-mode`} className="text-[13px] font-medium">{copy.github.mode}</FieldLabel>
-          <ToggleGroup aria-labelledby={`${id}-mode`} variant="outline" size="sm" spacing={0} value={[draft.mode]} onValueChange={mode}>
+          <ToggleGroup aria-labelledby={`${id}-mode`} variant="segmented" size="segmented" spacing={0} value={[draft.mode]} onValueChange={mode}>
             <ToggleGroupItem value="auto" className="px-3">{copy.github.modeLabel.auto}</ToggleGroupItem>
             <ToggleGroupItem value="manual" className="px-3">{copy.github.modeLabel.manual}</ToggleGroupItem>
           </ToggleGroup>

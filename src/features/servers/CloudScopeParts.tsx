@@ -130,8 +130,8 @@ export function CloudScopeFields({
           </FieldLabel>
           <ToggleGroup
             aria-labelledby={`${id}-mode`}
-            variant="outline"
-            size="sm"
+            variant="segmented"
+            size="segmented"
             spacing={0}
             value={[draft.mode]}
             onValueChange={setMode}

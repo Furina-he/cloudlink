@@ -16,8 +16,10 @@ use crate::model::monitor::{
     MonitorCoverageInfo, MonitorSyncMode, ServerMonitorStatus, SyncMonitorRequest, SyncMonitorResult,
 };
 use crate::monitor::lifecycle::{
-    ProbeSshTransport, RemoteSshTarget, build_sync_remote_cmd, on_pinned_host, sample_is_fresh,
+    DIAG_PROBE_READBACK_FAILED, ProbeSshTransport, RemoteSshTarget, SSH_SYNC_FIRST_LINE_TIMEOUT,
+    SSH_SYNC_TOTAL_TIMEOUT, TransportError, build_sync_remote_cmd, on_pinned_host, sample_is_fresh,
 };
+use std::sync::atomic::AtomicBool;
 use crate::monitor_contract::{
     PROBE_DEFAULT_SYNC_CHUNK_SIZE, PROBE_MAX_SYNC_CHUNK_SIZE, ProbeErrorCode, ProbeLifecycleState, ProbeServiceScope,
     SyncNdjsonFrame, SyncRequest, SyncStreamKind, SyncStreamRequest,
@@ -46,15 +48,51 @@ pub fn sync_remote_monitor_with_db_provider<D, P, F>(
     acquire_db: P,
     current: &ServerMonitorStatus,
     req: &SyncMonitorRequest,
-    mut on_snapshot_ready: F,
+    on_snapshot_ready: F,
 ) -> Result<SyncMonitorResult, ProbeErrorCode>
 where
     D: Deref<Target = Db>,
     P: Fn() -> Result<D, ProbeErrorCode>,
     F: FnMut(&ServerMonitorStatus),
 {
+    sync_remote_monitor_with_options(
+        transport,
+        target,
+        acquire_db,
+        current,
+        req,
+        SSH_SYNC_FIRST_LINE_TIMEOUT,
+        SSH_SYNC_TOTAL_TIMEOUT,
+        None,
+        on_snapshot_ready,
+    )
+    .map_err(|err| err.code)
+}
+
+/// Two-phase streaming sync engine with configurable handshake/backfill timeouts, cooperative
+/// cancellation, and structured desensitized diagnostics (P17a).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_remote_monitor_with_options<D, P, F>(
+    transport: &dyn ProbeSshTransport,
+    target: &RemoteSshTarget,
+    acquire_db: P,
+    current: &ServerMonitorStatus,
+    req: &SyncMonitorRequest,
+    first_line_timeout: Duration,
+    total_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_snapshot_ready: F,
+) -> Result<SyncMonitorResult, TransportError>
+where
+    D: Deref<Target = Db>,
+    P: Fn() -> Result<D, ProbeErrorCode>,
+    F: FnMut(&ServerMonitorStatus),
+{
     if current.service_scope == ProbeServiceScope::None {
-        return Err(ProbeErrorCode::ReadbackFailed);
+        return Err(TransportError::with_diagnostic(
+            ProbeErrorCode::ReadbackFailed,
+            DIAG_PROBE_READBACK_FAILED,
+        ));
     }
 
     let started = Instant::now();
@@ -161,11 +199,13 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
     let mut saw_meta = false;
     let mut saw_done = false;
 
-    let exit_code = transport.run_remote_streaming(
+    let exit_code = transport.run_remote_streaming_phased(
         target,
         &remote_cmd,
         &stdin_bytes,
-        Duration::from_secs(90),
+        first_line_timeout,
+        total_timeout,
+        cancel,
         &mut |line| {
             if !saw_meta && let Some(state) = line.strip_prefix("CLOUDLINK_SERVICE=") {
                 service_active = match state {
@@ -349,13 +389,21 @@ printf 'CLOUDLINK_SERVICE=%s\n' "$state"
     )?;
 
     if exit_code == 49 {
-        return Err(ProbeErrorCode::ServerIdentityMismatch);
+        return Err(TransportError::new(ProbeErrorCode::ServerIdentityMismatch));
+    }
+    if exit_code == 48 {
+        return Err(TransportError::with_diagnostic(
+            ProbeErrorCode::ReadbackFailed,
+            DIAG_PROBE_READBACK_FAILED,
+        ));
     }
     if exit_code != 0 || !saw_meta || !saw_done {
         return Err(if exit_code == 255 {
-            ProbeErrorCode::SshUnavailable
+            TransportError::new(ProbeErrorCode::SshUnavailable)
+        } else if !saw_meta {
+            TransportError::with_diagnostic(ProbeErrorCode::TransferTruncated, DIAG_PROBE_READBACK_FAILED)
         } else {
-            ProbeErrorCode::TransferTruncated
+            TransportError::new(ProbeErrorCode::TransferTruncated)
         });
     }
 

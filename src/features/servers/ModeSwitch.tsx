@@ -12,8 +12,8 @@ export function ModeToggle({ asset, labelledBy }: { asset: Asset; labelledBy: st
   return (
     <ToggleGroup
       aria-labelledby={labelledBy}
-      variant="outline"
-      size="sm"
+      variant="segmented"
+      size="segmented"
       spacing={0}
       value={[asset.agent.mode]}
       onValueChange={(next) => next[0] && serverActions.requestMode(asset, next[0] as Mode)}
@@ -21,7 +21,7 @@ export function ModeToggle({ asset, labelledBy }: { asset: Asset; labelledBy: st
       {(["confirm-changes", "auto-ops"] as const).map((mode) => {
         const Icon = MODE_ICON[mode]
         return (
-          <ToggleGroupItem key={mode} value={mode} className="px-3">
+          <ToggleGroupItem key={mode} value={mode} className="px-2.5">
             <Icon />
             {copy.mode[mode]}
           </ToggleGroupItem>

@@ -59,6 +59,9 @@ import {
   deriveServerHealthStatus,
   HEALTH_RANGES,
   eventWindowMs,
+  isProbeUpgradeAvailable,
+  probeDegradationNotes,
+  probeDiagnosticReason,
   sampleSummary,
   sourceDisplayText,
 } from "./formatters"
@@ -145,6 +148,9 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   }, [asset.id, focusedEvent])
 
   const st = deriveServerHealthStatus(monitor)
+  const diagReason = probeDiagnosticReason(monitor)
+  const upgradeAvailable = isProbeUpgradeAvailable(monitor?.installedVersion, monitor?.targetVersion)
+  const degradationNotes = probeDegradationNotes(monitor)
   const verified = Boolean(asset.connection.verified?.ok)
   const hCopy = copy.health
   const mCopy = copy.monitor
@@ -278,8 +284,8 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
           </Button>
           <div className="flex flex-wrap items-center gap-1.5">
             <ToggleGroup
-              variant="nav"
-              size="nav"
+              variant="segmented"
+              size="segmented"
               spacing={0}
               aria-label={hCopy.timeRange}
               value={[range]}
@@ -288,7 +294,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
               }}
             >
               {HEALTH_RANGES.map((r) => (
-                <ToggleGroupItem key={r} value={r} className="rounded-control! px-2.5 text-xs">
+                <ToggleGroupItem key={r} value={r} className="px-2.5">
                   {hCopy.ranges[r]}
                 </ToggleGroupItem>
               ))}
@@ -369,13 +375,16 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
                     : st.kind === "identity-mismatch"
                       ? mCopy.identityMismatchHint
                       : st.kind === "sync-delayed"
-                        ? mCopy.syncDelayedHint(monitor?.lastSyncedAt ? formatRelative(monitor.lastSyncedAt) : undefined)
+                        ? mCopy.syncDelayedHint(
+                            monitor?.lastSyncedAt ? formatRelative(monitor.lastSyncedAt) : undefined,
+                            diagReason
+                          )
                         : st.kind === "unverified-switch"
-                          ? mCopy.unverifiedSwitchHint
+                          ? [diagReason, mCopy.unverifiedSwitchHint].filter(Boolean).join(" · ")
                           : st.kind === "failed" && monitor?.lastError
                             ? [
                                 monitor.lastError.step ? (mCopy.stageLabel[monitor.lastError.step] ?? monitor.lastError.step) : undefined,
-                                mCopy.error[monitor.lastError.code],
+                                diagReason ?? mCopy.error[monitor.lastError.code],
                                 monitor.lastError.code,
                               ]
                                 .filter(Boolean)
@@ -384,6 +393,27 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
                               ? `${mCopy.scopeLabel[monitor?.serviceScope ?? "none"]} · ${mCopy.retentionDaysLabel(monitor?.retentionDays ?? 30)}`
                               : mCopy.toggleHint}
                 </span>
+                {degradationNotes.map((note) => (
+                  <span key={note} className="text-muted-foreground" data-testid="health-detail-degradation-note">
+                    {note}
+                  </span>
+                ))}
+                {upgradeAvailable && monitor?.targetVersion && verified && (st.kind === "running" || st.kind === "stale") && (
+                  <span>
+                    <button
+                      type="button"
+                      className="text-xs text-signal underline-offset-2 hover:underline"
+                      onClick={() =>
+                        useMonitorStore
+                          .getState()
+                          .openInstallDialog(asset.id, "install", monitor.serviceScope === "user" ? "user-only" : "system-preferred")
+                      }
+                      data-testid="health-detail-upgrade-btn"
+                    >
+                      {mCopy.upgradeAvailable(monitor.targetVersion)}
+                    </button>
+                  </span>
+                )}
                 {monitor?.lastError && (
                   <span>
                     <button
@@ -707,17 +737,17 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
           action={
             <div className="flex items-center gap-1.5">
               <ToggleGroup
-                variant="outline"
-                size="sm"
+                variant="segmented"
+                size="segmented"
                 spacing={0}
                 value={[serviceFilter]}
                 onValueChange={(next) => {
                   if (next[0]) setServiceFilter(next[0] as "all" | "watched" | "abnormal")
                 }}
               >
-                <ToggleGroupItem value="all" className="px-2 text-xs">{sCopy.filterAll}</ToggleGroupItem>
-                <ToggleGroupItem value="watched" className="px-2 text-xs">{sCopy.filterWatched}</ToggleGroupItem>
-                <ToggleGroupItem value="abnormal" className="px-2 text-xs">{sCopy.filterAbnormal}</ToggleGroupItem>
+                <ToggleGroupItem value="all" className="px-2">{sCopy.filterAll}</ToggleGroupItem>
+                <ToggleGroupItem value="watched" className="px-2">{sCopy.filterWatched}</ToggleGroupItem>
+                <ToggleGroupItem value="abnormal" className="px-2">{sCopy.filterAbnormal}</ToggleGroupItem>
               </ToggleGroup>
               <Button
                 variant="ghost"

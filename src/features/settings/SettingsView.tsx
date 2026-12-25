@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "rea
 
 import type { EnvId, IpcError, Settings } from "@/bindings"
 import { CopyValue, FoldRow, ListGroup, PrefRow } from "@/components/app/SettingsList"
-import { useScrollRestore, useViewTitleFocus } from "@/components/app/ViewShell"
+import { useScrollRestore, useSectionAnchorScroll, useViewTitleFocus } from "@/components/app/ViewShell"
 import { useTheme } from "@/components/theme-provider"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -29,10 +29,10 @@ import { update } from "./settingsUpdate"
 
 const ProbeScriptDialog = lazy(() => import("@/features/servers/ProbeScriptDialog"))
 
-/** 分段切换（DESIGN.md Segmented）：单选，不允许取消选中 */
+/** 分段切换（DESIGN.md Segmented）：凹槽轨道 + 抬起滑块，单选不允许取消选中 */
 function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
   return (
-    <ToggleGroup aria-label={label} variant="outline" size="sm" spacing={0} value={[value]} onValueChange={(next) => next[0] && onChange(next[0] as T)}>
+    <ToggleGroup aria-label={label} variant="segmented" size="segmented" spacing={0} value={[value]} onValueChange={(next) => next[0] && onChange(next[0] as T)}>
       {options.map(([v, text]) => (
         <ToggleGroupItem key={v} value={v} className="px-3">
           {text}
@@ -297,7 +297,7 @@ function DangerGroup() {
         </Button>
       </PrefRow>
       <PrefRow label={copy.settings.reset} hint={copy.settings.resetHint}>
-        <Button variant="outline" size="sm" className="text-destructive" onClick={() => setDialog("reset")}>
+        <Button variant="destructive-soft" size="sm" onClick={() => setDialog("reset")}>
           {copy.settings.reset}…
         </Button>
       </PrefRow>
@@ -364,6 +364,7 @@ export function SettingsView({ focusTitle }: { focusTitle: boolean }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
   useViewTitleFocus(titleRef, focusTitle)
   useScrollRestore("settings", () => rootRef.current?.querySelector<HTMLElement>("[data-slot=scroll-area-viewport]"))
+  useSectionAnchorScroll("settings")
   return (
     <ScrollArea ref={rootRef} className="min-h-0 flex-1">
       <div className="mx-auto flex w-full max-w-190 flex-col gap-5 px-5 pt-5 pb-10">

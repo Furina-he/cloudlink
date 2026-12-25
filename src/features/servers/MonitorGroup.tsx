@@ -27,7 +27,14 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
-import { classifyMonitorState, sampleSummary, type MonitorDisplayKind } from "@/features/health/formatters"
+import {
+  classifyMonitorState,
+  isProbeUpgradeAvailable,
+  probeDegradationNotes,
+  probeDiagnosticReason,
+  sampleSummary,
+  type MonitorDisplayKind,
+} from "@/features/health/formatters"
 import { copy } from "@/lib/copy"
 import { formatBytes, formatDuration, formatRelative } from "@/lib/format"
 import { useMonitorStore } from "@/stores/monitor"
@@ -257,6 +264,9 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
   ) : undefined
 
   const retentionStr = String(monitor.retentionDays || 30)
+  const diagReason = probeDiagnosticReason(monitor)
+  const upgradeAvailable = isProbeUpgradeAvailable(monitor.installedVersion, monitor.targetVersion)
+  const degradationNotes = probeDegradationNotes(monitor)
 
   const statusText =
     kind === "installing"
@@ -277,7 +287,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
         : kind === "identity-mismatch"
           ? m.identityMismatchHint
           : kind === "sync-delayed"
-            ? m.syncDelayedHint(monitor.lastSyncedAt ? formatRelative(monitor.lastSyncedAt) : undefined)
+            ? m.syncDelayedHint(monitor.lastSyncedAt ? formatRelative(monitor.lastSyncedAt) : undefined, diagReason)
             : kind === "unverified-switch"
               ? m.unverifiedSwitchHint
               : monitor.state === "disabled"
@@ -462,7 +472,7 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
             }
             hint={
               <span className="flex flex-col gap-0.5">
-                {monitor.lastError.detail && <span>{monitor.lastError.detail}</span>}
+                {diagReason && <span>{diagReason}</span>}
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {[
                     monitor.lastError.code,
@@ -500,17 +510,52 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
 
         {monitor.installedVersion && (
           <>
-            <PrefRow label={m.rows.runtime} hint={m.persistenceLabel[monitor.persistence]}>
+            <PrefRow
+              label={m.rows.runtime}
+              hint={
+                degradationNotes.length > 0 ? (
+                  <span className="flex flex-col gap-0.5">
+                    <span>{m.persistenceLabel[monitor.persistence]}</span>
+                    {degradationNotes.map((note) => (
+                      <span key={note} data-testid="monitor-degradation-note">
+                        {note}
+                      </span>
+                    ))}
+                  </span>
+                ) : (
+                  m.persistenceLabel[monitor.persistence]
+                )
+              }
+            >
               <span className="text-xs text-fg-2" data-testid="monitor-scope-value">
                 {m.scopeLabel[monitor.serviceScope]}
                 {monitor.runningUser ? ` · ${monitor.runningUser}` : ""}
               </span>
             </PrefRow>
-            <PrefRow label={m.rows.version}>
-              <span className="font-mono text-xs text-fg-2 tabular-nums" data-testid="monitor-version-value">
-                {monitor.installedVersion}
-                {monitor.arch ? ` · linux/${monitor.arch}` : ""}
-              </span>
+            <PrefRow
+              label={m.rows.version}
+              hint={
+                upgradeAvailable && monitor.installedVersion && monitor.targetVersion
+                  ? m.upgradeRowHint(monitor.installedVersion, monitor.targetVersion)
+                  : undefined
+              }
+            >
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <span className="font-mono text-xs text-fg-2 tabular-nums" data-testid="monitor-version-value">
+                  {monitor.installedVersion}
+                  {monitor.arch ? ` · linux/${monitor.arch}` : ""}
+                </span>
+                {upgradeAvailable && monitor.targetVersion && verified && !isBusy && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => openInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
+                    data-testid="monitor-upgrade-btn"
+                  >
+                    {m.upgradeAction(monitor.targetVersion)}
+                  </Button>
+                )}
+              </div>
             </PrefRow>
             <PrefRow label={m.rows.storage}>
               <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-storage-value">
