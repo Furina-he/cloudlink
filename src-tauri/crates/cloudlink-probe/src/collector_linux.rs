@@ -5,16 +5,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cloudlink_core::monitor_contract::{
-    HostSample, ProbeArch, ProbeCapabilities, ProbeCapabilityAvailability,
-};
+use cloudlink_core::monitor_contract::{HostSample, ProbeArch, ProbeCapabilities, ProbeCapabilityAvailability};
 use procfs::{Current, CurrentSI, DiskStats, KernelStats, LoadAverage, Meminfo, Uptime};
 
-use super::{
-    compute_cpu_pct, compute_rate, is_counted_network_interface, is_physical_block_device,
-};
+use super::{compute_cpu_pct, compute_rate, is_counted_network_interface, is_physical_block_device};
 
 #[derive(Default)]
 pub struct CollectorState {
@@ -317,26 +313,42 @@ fn detect_cgroup_v2() -> ProbeCapabilityAvailability {
     }
 }
 
+const SYSTEMD_DETECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn detect_systemd_dbus() -> ProbeCapabilityAvailability {
-    let Ok(conn) = zbus::Connection::system().await else {
+    let Ok(Ok(conn)) = tokio::time::timeout(
+        SYSTEMD_DETECT_TIMEOUT,
+        zbus::connection::Builder::system()
+            .method_timeout(SYSTEMD_DETECT_TIMEOUT)
+            .build(),
+    )
+    .await
+    else {
         return ProbeCapabilityAvailability::Unavailable;
     };
-    let reply = conn
-        .call_method(
+    let reply = tokio::time::timeout(
+        SYSTEMD_DETECT_TIMEOUT,
+        conn.call_method(
             Some("org.freedesktop.systemd1"),
             "/org/freedesktop/systemd1",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &("org.freedesktop.systemd1.Manager", "Version"),
-        )
-        .await;
-    match reply {
-        Ok(_) => ProbeCapabilityAvailability::Available,
-        Err(e) if e.to_string().to_ascii_lowercase().contains("accessdenied") => {
+        ),
+    )
+    .await;
+    let availability = match reply {
+        Ok(Ok(_)) => ProbeCapabilityAvailability::Available,
+        Ok(Err(zbus::Error::FDO(fdo))) if matches!(fdo.as_ref(), zbus::fdo::Error::AccessDenied(_)) => {
             ProbeCapabilityAvailability::PermissionDenied
         }
-        Err(_) => ProbeCapabilityAvailability::Unavailable,
-    }
+        Ok(Err(e)) if e.to_string().to_ascii_lowercase().contains("accessdenied") => {
+            ProbeCapabilityAvailability::PermissionDenied
+        }
+        _ => ProbeCapabilityAvailability::Unavailable,
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), conn.close()).await;
+    availability
 }
 
 fn has_docker_socket_write_access() -> bool {
@@ -364,5 +376,19 @@ pub async fn collect_capabilities() -> ProbeCapabilities {
         running_user,
         running_uid,
         has_docker_socket_access,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detect_systemd_dbus_completes_within_timeout() {
+        let res = tokio::time::timeout(SYSTEMD_DETECT_TIMEOUT + Duration::from_secs(2), detect_systemd_dbus()).await;
+        assert!(
+            res.is_ok(),
+            "detect_systemd_dbus must always complete within bounded timeout"
+        );
     }
 }

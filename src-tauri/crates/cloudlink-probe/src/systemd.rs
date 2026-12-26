@@ -2,12 +2,14 @@
 //! Subscribes to systemd D-Bus signals on Linux and reconciles periodically; on disconnect,
 //! records a truthful `SystemdWatchGap` + `CollectionGap` and reconciles immediately on reconnect.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
 use cloudlink_core::monitor_contract::{
     CollectionGap, MonitorEvent, MonitorEventKind, MonitorEventSeverity, ServiceStateRecord,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 #[cfg(target_os = "linux")]
 #[path = "systemd_linux.rs"]
@@ -30,6 +32,120 @@ pub use platform::spawn_systemd_watchers;
 
 const CHECKPOINT_INTERVAL_MS: i64 = 15 * 60 * 1000;
 const MAX_TRACKED_UNITS: usize = 512;
+pub const MAX_PENDING_REFRESHES: usize = 512;
+pub const SYSTEMD_UNIT_PATH_PREFIX: &str = "/org/freedesktop/systemd1/unit/";
+const SERVICE_ESCAPED_SUFFIX: &str = "_2eservice";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RefreshTarget {
+    UnitPath(String),
+    UnitName(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshWork {
+    Target(RefreshTarget),
+    FullReconcile,
+}
+
+struct RefreshQueueInner {
+    order: VecDeque<RefreshTarget>,
+    queued: HashSet<RefreshTarget>,
+    full_reconcile: bool,
+    closed: bool,
+}
+
+/// Bounded, deduplicating work queue decoupled from D-Bus signal streams.
+/// Producers (`push`) never await or block; bursts exceeding capacity coalesce into a
+/// single `RefreshWork::FullReconcile` so D-Bus socket readers never stall.
+pub struct RefreshQueue {
+    max_pending: usize,
+    inner: Mutex<RefreshQueueInner>,
+    notify: Notify,
+}
+
+impl RefreshQueue {
+    pub fn new(max_pending: usize) -> Self {
+        Self {
+            max_pending: max_pending.max(1),
+            inner: Mutex::new(RefreshQueueInner {
+                order: VecDeque::new(),
+                queued: HashSet::new(),
+                full_reconcile: false,
+                closed: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn push(&self, target: RefreshTarget) {
+        let should_notify = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed || inner.full_reconcile || inner.queued.contains(&target) {
+                false
+            } else if inner.order.len() >= self.max_pending {
+                inner.order.clear();
+                inner.queued.clear();
+                inner.full_reconcile = true;
+                true
+            } else {
+                inner.queued.insert(target.clone());
+                inner.order.push_back(target);
+                true
+            }
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn close(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+        }
+        self.notify.notify_one();
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.order.is_empty() && !inner.full_reconcile
+    }
+
+    pub fn has_pending_full_reconcile(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).full_reconcile
+    }
+
+    fn try_pop_or_closed(&self) -> Option<Option<RefreshWork>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.full_reconcile {
+            inner.full_reconcile = false;
+            return Some(Some(RefreshWork::FullReconcile));
+        }
+        if let Some(target) = inner.order.pop_front() {
+            inner.queued.remove(&target);
+            return Some(Some(RefreshWork::Target(target)));
+        }
+        if inner.closed {
+            return Some(None);
+        }
+        None
+    }
+
+    /// Cancel-safe wait for the next deduplicated refresh item or `None` once closed and drained.
+    pub async fn next_work(&self) -> Option<RefreshWork> {
+        loop {
+            if let Some(result) = self.try_pop_or_closed() {
+                return result;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawUnitSnapshot {
@@ -89,6 +205,22 @@ impl SystemdTracker {
 
     pub fn should_track_unit(unit_name: &str) -> bool {
         unit_name.ends_with(".service")
+    }
+
+    /// Matches systemd D-Bus unit object paths corresponding to `.service` units
+    /// (`/org/freedesktop/systemd1/unit/<escaped>_2eservice`), filtering out `.scope`,
+    /// `.slice`, `.mount`, `.socket`, etc. before issuing any D-Bus property queries.
+    pub fn is_tracked_unit_object_path(unit_path: &str) -> bool {
+        let Some(escaped) = unit_path.strip_prefix(SYSTEMD_UNIT_PATH_PREFIX) else {
+            return false;
+        };
+        escaped.len() > SERVICE_ESCAPED_SUFFIX.len()
+            && !escaped.contains('/')
+            && escaped.ends_with(SERVICE_ESCAPED_SUFFIX)
+    }
+
+    fn has_service_details(result: &Option<String>, exec_main_status: Option<i32>, n_restarts: Option<u32>) -> bool {
+        result.is_some() || exec_main_status.is_some() || n_restarts.is_some()
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -186,33 +318,37 @@ impl SystemdTracker {
                     || p.load_state != curr_tracked.load_state
             }
         };
+        let benign_initial_enrichment = prev.as_ref().is_some_and(|p| {
+            p.load_state == curr_tracked.load_state
+                && p.active_state == curr_tracked.active_state
+                && p.sub_state == curr_tracked.sub_state
+                && !Self::has_service_details(&p.result, p.exec_main_status, p.n_restarts)
+                && !Self::is_failure_result(curr_tracked.result.as_deref())
+        });
 
         self.units.insert(unit.unit_name.clone(), curr_tracked);
 
-        if !state_changed {
+        if !state_changed || benign_initial_enrichment {
             return batch;
         }
 
         let prev_active = prev.as_ref().map(|p| p.active_state.as_str());
         let prev_sub = prev.as_ref().map(|p| p.sub_state.as_str());
-        let prev_restarts = prev.as_ref().and_then(|p| p.n_restarts).unwrap_or(0);
+        let prev_restarts = prev.as_ref().and_then(|p| p.n_restarts);
         let curr_restarts = unit.n_restarts.unwrap_or(0);
 
-        let became_failed = unit.active_state == "failed"
-            && prev_active != Some("failed")
+        let became_failed = unit.active_state == "failed" && prev_active != Some("failed")
             || (Self::is_failure_result(unit.result.as_deref())
                 && !Self::is_failure_result(prev.as_ref().and_then(|p| p.result.as_deref()))
                 && unit.active_state != "active");
 
-        let restarted = (curr_restarts > prev_restarts && prev.is_some())
+        let restarted = prev_restarts.is_some_and(|prev_n| curr_restarts > prev_n)
             || (unit.sub_state == "auto-restart" && prev_sub != Some("auto-restart"));
 
-        let recovered = unit.active_state == "active"
-            && (prev_active == Some("failed") || prev_sub == Some("auto-restart"));
+        let recovered =
+            unit.active_state == "active" && (prev_active == Some("failed") || prev_sub == Some("auto-restart"));
 
-        let stopped = unit.active_state == "inactive"
-            && prev_active == Some("active")
-            && !became_failed;
+        let stopped = unit.active_state == "inactive" && prev_active == Some("active") && !became_failed;
 
         if became_failed {
             let seq = self.next_seq();
@@ -298,9 +434,7 @@ impl SystemdTracker {
         }
 
         if became_failed || restarted || recovered || stopped || prev.is_some() {
-            batch
-                .states
-                .push(self.make_state_record(unit, observed_at_ms, false));
+            batch.states.push(self.make_state_record(unit, observed_at_ms, false));
         }
 
         batch
@@ -339,22 +473,45 @@ impl SystemdTracker {
                     },
                 );
                 if unit.active_state == "active" || unit.active_state == "failed" {
-                    batch
-                        .states
-                        .push(self.make_state_record(unit, observed_at_ms, true));
+                    batch.states.push(self.make_state_record(unit, observed_at_ms, true));
                 }
             } else {
-                let sub = self.observe_unit(unit, observed_at_ms);
+                // Bulk `ListUnits` omits Service interface details for healthy units to avoid
+                // redundant RPCs; preserve previously enriched details when core unit states are
+                // unchanged so periodic reconciliation does not flap between `Some(...)` and `None`.
+                let effective: Cow<'_, RawUnitSnapshot> =
+                    if !Self::has_service_details(&unit.result, unit.exec_main_status, unit.n_restarts)
+                        && let Some(prev) = self.units.get(&unit.unit_name)
+                        && prev.load_state == unit.load_state
+                        && prev.active_state == unit.active_state
+                        && prev.sub_state == unit.sub_state
+                        && Self::has_service_details(&prev.result, prev.exec_main_status, prev.n_restarts)
+                    {
+                        Cow::Owned(RawUnitSnapshot {
+                            unit_name: unit.unit_name.clone(),
+                            load_state: unit.load_state.clone(),
+                            active_state: unit.active_state.clone(),
+                            sub_state: unit.sub_state.clone(),
+                            result: prev.result.clone(),
+                            exec_main_status: prev.exec_main_status,
+                            n_restarts: prev.n_restarts,
+                        })
+                    } else {
+                        Cow::Borrowed(unit)
+                    };
+                let sub = self.observe_unit(&effective, observed_at_ms);
                 let had_transition = !sub.states.is_empty();
                 batch.immediate_flush |= sub.immediate_flush;
                 batch.states.extend(sub.states);
                 batch.events.extend(sub.events);
                 batch.gaps.extend(sub.gaps);
-                if emit_checkpoint && !had_transition && (unit.active_state == "active" || unit.active_state == "failed")
+                if emit_checkpoint
+                    && !had_transition
+                    && (effective.active_state == "active" || effective.active_state == "failed")
                 {
                     batch
                         .states
-                        .push(self.make_state_record(unit, observed_at_ms, true));
+                        .push(self.make_state_record(&effective, observed_at_ms, true));
                 }
             }
         }
@@ -440,7 +597,10 @@ mod tests {
         let mut tracker = SystemdTracker::new("systemd-dbus");
 
         // Initial reconcile emits checkpoint without false failure alert
-        let init = tracker.reconcile(&[mk_unit("nginx.service", "active", "running", Some("success"), Some(0))], base);
+        let init = tracker.reconcile(
+            &[mk_unit("nginx.service", "active", "running", Some("success"), Some(0))],
+            base,
+        );
         assert_eq!(init.states.len(), 1);
         assert!(init.states[0].is_checkpoint);
         assert!(init.events.is_empty());
@@ -455,7 +615,13 @@ mod tests {
 
         // Service restarts and recovers
         let restarted = tracker.observe_unit(
-            &mk_unit("nginx.service", "activating", "auto-restart", Some("exit-code"), Some(1)),
+            &mk_unit(
+                "nginx.service",
+                "activating",
+                "auto-restart",
+                Some("exit-code"),
+                Some(1),
+            ),
             base + 15_000,
         );
         assert!(restarted.immediate_flush);
@@ -490,5 +656,169 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == MonitorEventKind::SystemdWatchGap)
         );
+    }
+
+    #[test]
+    fn tracked_unit_object_path_filters_only_service_units() {
+        assert!(SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/nginx_2eservice"
+        ));
+        assert!(SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/cloudlink_2dprobe_2eservice"
+        ));
+        assert!(SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/user_401000_2eservice"
+        ));
+
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/session_2d42_2escope"
+        ));
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/docker_2dabc_2escope"
+        ));
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/system_2eslice"
+        ));
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/boot_2emount"
+        ));
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/_2eservice"
+        ));
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1/unit/nested/nginx_2eservice"
+        ));
+        assert!(!SystemdTracker::is_tracked_unit_object_path(
+            "/org/freedesktop/systemd1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_queue_deduplicates_coalesces_bursts_and_never_blocks() {
+        let queue = RefreshQueue::new(4);
+
+        // Deduplicates repeated targets while preserving FIFO ordering of distinct targets.
+        for _ in 0..20 {
+            queue.push(RefreshTarget::UnitName("a.service".into()));
+        }
+        queue.push(RefreshTarget::UnitPath(
+            "/org/freedesktop/systemd1/unit/b_2eservice".into(),
+        ));
+        queue.push(RefreshTarget::UnitName("a.service".into()));
+        assert_eq!(queue.len(), 2);
+        assert!(!queue.has_pending_full_reconcile());
+
+        assert_eq!(
+            queue.next_work().await,
+            Some(RefreshWork::Target(RefreshTarget::UnitName("a.service".into())))
+        );
+        assert_eq!(
+            queue.next_work().await,
+            Some(RefreshWork::Target(RefreshTarget::UnitPath(
+                "/org/freedesktop/systemd1/unit/b_2eservice".into()
+            )))
+        );
+        assert!(queue.is_empty());
+
+        // Burst well above capacity never blocks and coalesces into a single FullReconcile.
+        for i in 0..500 {
+            queue.push(RefreshTarget::UnitName(format!("svc-{i}.service")));
+        }
+        assert!(queue.has_pending_full_reconcile());
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.next_work().await, Some(RefreshWork::FullReconcile));
+        assert!(!queue.has_pending_full_reconcile());
+
+        // Subsequent pushes work normally again after FullReconcile is popped.
+        queue.push(RefreshTarget::UnitName("post-burst.service".into()));
+        queue.close();
+        assert_eq!(
+            queue.next_work().await,
+            Some(RefreshWork::Target(RefreshTarget::UnitName(
+                "post-burst.service".into()
+            )))
+        );
+        assert_eq!(queue.next_work().await, None);
+    }
+
+    #[test]
+    fn reconcile_and_observe_do_not_flap_on_benign_metadata_enrichment() {
+        let base = 1_750_000_000_000i64;
+        let mut tracker = SystemdTracker::new("systemd-dbus");
+
+        // Initial bulk ListUnits snapshot omits Service details for healthy active units.
+        let bulk_dbus = RawUnitSnapshot {
+            unit_name: "dbus.service".into(),
+            load_state: "loaded".into(),
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            result: None,
+            exec_main_status: None,
+            n_restarts: None,
+        };
+        let bulk_worker = RawUnitSnapshot {
+            unit_name: "worker.service".into(),
+            load_state: "loaded".into(),
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            result: None,
+            exec_main_status: None,
+            n_restarts: None,
+        };
+        let init = tracker.reconcile(&[bulk_dbus.clone(), bulk_worker.clone()], base);
+        assert_eq!(init.states.len(), 2);
+        assert!(init.states.iter().all(|s| s.is_checkpoint));
+        assert!(init.events.is_empty());
+
+        // Benign PropertiesChanged enriches details (success/0/0 and historical restarts=2)
+        // without emitting spurious state transitions or false ServiceRestarted alerts.
+        let enriched_dbus = mk_unit("dbus.service", "active", "running", Some("success"), Some(0));
+        let obs_dbus = tracker.observe_unit(&enriched_dbus, base + 5_000);
+        assert!(obs_dbus.is_empty(), "benign enrichment must not emit transition");
+
+        let enriched_worker = mk_unit("worker.service", "active", "running", Some("success"), Some(2));
+        let obs_worker = tracker.observe_unit(&enriched_worker, base + 6_000);
+        assert!(
+            obs_worker.is_empty(),
+            "discovering historical restart count on healthy unit must not emit ServiceRestarted"
+        );
+
+        // Next 60s bulk reconcile omits details again; tracker must preserve enriched metadata
+        // instead of flapping back to None and writing bogus svc:tr records.
+        let rec60 = tracker.reconcile(&[bulk_dbus.clone(), bulk_worker.clone()], base + 60_000);
+        assert!(rec60.is_empty(), "periodic reconcile must not flap healthy units");
+
+        // Real subsequent restart increment (2 -> 3) IS detected accurately.
+        let worker_restarted = mk_unit("worker.service", "active", "running", Some("success"), Some(3));
+        let obs_restart = tracker.observe_unit(&worker_restarted, base + 70_000);
+        assert!(obs_restart.immediate_flush);
+        assert!(
+            obs_restart
+                .events
+                .iter()
+                .any(|e| e.kind == MonitorEventKind::ServiceRestarted)
+        );
+        assert_eq!(obs_restart.states.len(), 1);
+
+        // Real stop detected via bulk reconcile (active -> inactive) does NOT carry over stale metadata.
+        let stopped_worker = RawUnitSnapshot {
+            unit_name: "worker.service".into(),
+            load_state: "loaded".into(),
+            active_state: "inactive".into(),
+            sub_state: "dead".into(),
+            result: None,
+            exec_main_status: None,
+            n_restarts: None,
+        };
+        let rec_stop = tracker.reconcile(&[bulk_dbus, stopped_worker], base + 120_000);
+        assert!(
+            rec_stop
+                .events
+                .iter()
+                .any(|e| e.kind == MonitorEventKind::ServiceStopped && e.subject_id == "worker.service")
+        );
+        assert_eq!(rec_stop.states.len(), 1);
+        assert_eq!(rec_stop.states[0].unit_name, "worker.service");
+        assert_eq!(rec_stop.states[0].result, None);
     }
 }
