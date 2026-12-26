@@ -1,6 +1,6 @@
 [package]
 name = "cloudlink-probe"
-version = "0.12.0"
+version = "0.12.1"
 description = "CloudLink low-privilege Linux telemetry probe (local SQLite WAL storage and restricted SSH readback)"
 license = "MIT"
 edition = "2024"
