@@ -81,6 +81,7 @@ function BulletList({ items }: { items: string[] }) {
 
 export function TaskDetailView({ taskId }: { taskId: string }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
+  const side = useUIStore((s) => s.navPosition === "side")
   const detail = useTaskStore((s) => s.detailById[taskId])
   const taskFromList = useTaskStore((s) => s.items.find((t) => t.id === taskId))
   const task = taskFromList && taskFromList.revision > (detail?.task.revision ?? 0) ? taskFromList : detail?.task ?? taskFromList
@@ -217,15 +218,17 @@ export function TaskDetailView({ taskId }: { taskId: string }) {
     <>
       <DetailPage>
         <header className="flex flex-col gap-1.5">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="-ml-2 w-fit text-muted-foreground"
-            onClick={() => useUIStore.getState().closeTask()}
-          >
-            <ChevronLeftIcon data-icon="inline-start" />
-            {copy.tasks.backToActivity}
-          </Button>
+          {!side && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="-ml-2 w-fit text-muted-foreground"
+              onClick={() => useUIStore.getState().closeTask()}
+            >
+              <ChevronLeftIcon data-icon="inline-start" />
+              {copy.tasks.backToActivity}
+            </Button>
+          )}
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
             <div className="flex min-w-52 flex-1 items-center gap-3">
               <InvocationAvatar caller={task.currentExecutor ?? task.initiator} />

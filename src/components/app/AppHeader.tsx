@@ -4,8 +4,6 @@ import {
   ChevronRightIcon,
   HistoryIcon,
   NetworkIcon,
-  PanelLeftIcon,
-  PanelTopIcon,
   PlusIcon,
   SearchIcon,
   ServerIcon,
@@ -13,7 +11,16 @@ import {
   XIcon,
   type LucideIcon,
 } from "lucide-react"
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+} from "react"
 
 import { Keys } from "@/components/app/Keys"
 import { StatusDot } from "@/components/app/StatusDot"
@@ -34,6 +41,7 @@ import { useMonitorStore } from "@/stores/monitor"
 import { useNotesStore } from "@/stores/notes"
 import { useProjectStore } from "@/stores/projects"
 import { useRemoteStore } from "@/stores/remote"
+import { useTargetStore } from "@/stores/targets"
 import { isTaskAttention, useTaskStore } from "@/stores/tasks"
 import {
   SIDEBAR_WIDTH_MAX,
@@ -54,6 +62,35 @@ const VIEW_ICON: Record<ViewId, LucideIcon> = {
 
 const INFRA_VIEWS: ViewId[] = ["servers", "health"]
 const COLLAB_VIEWS: ViewId[] = ["agents", "memory", "activity"]
+/** 拖拽宽度低于最小宽度 64px 时像 Magpie 一样平滑收起回顶栏 */
+const SIDEBAR_COLLAPSE_THRESHOLD = SIDEBAR_WIDTH_MIN - 64
+
+/** Magpie 风格侧栏切换图标：左侧边栏开启时左栏轻填色，收起时仅保留外框与分隔线 */
+function SidebarToggleIcon({ open }: { open: boolean }) {
+  return (
+    <svg viewBox="0 0 16 16" className="size-4" aria-hidden>
+      <rect
+        x="2.5"
+        y="3.5"
+        width="4"
+        height="9"
+        rx="1"
+        fill="currentColor"
+        className={cn("transition-opacity duration-150", open ? "opacity-32" : "opacity-0")}
+      />
+      <g
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25" />
+        <path d="M6.75 2.75v10.5" />
+      </g>
+    </svg>
+  )
+}
 
 /** 资源数（muted，没有资源时不显示 0）、运行状况异常标记（仅侧栏）与「动态」待处理圆点（PRD 6.2） */
 function useNavMarks() {
@@ -103,7 +140,7 @@ function SideNavMark({ id }: { id: ViewId }) {
   if (id === "servers" && count) {
     return (
       <>
-        <span aria-hidden className="ml-auto text-xs text-muted-foreground tabular-nums">
+        <span aria-hidden className="relative z-1 ml-auto text-[11.5px] text-muted-foreground tabular-nums">
           {count}
         </span>
         <span className="sr-only">{copy.navBadge.servers(count)}</span>
@@ -115,14 +152,14 @@ function SideNavMark({ id }: { id: ViewId }) {
       <span
         title={copy.shell.healthAttention}
         aria-hidden
-        className="ml-auto size-1.5 shrink-0 rounded-full bg-warning shadow-[0_0_0_3px_var(--color-warning-soft)]"
+        className="relative z-1 ml-auto size-1.5 shrink-0 rounded-full bg-warning shadow-[0_0_0_3px_var(--color-warning-soft)]"
       />
     )
   }
   if (id === "activity" && pending) {
     return (
       <>
-        <span aria-hidden className="ml-auto size-1.5 shrink-0 rounded-full bg-signal" />
+        <span aria-hidden className="relative z-1 ml-auto size-1.5 shrink-0 rounded-full bg-signal" />
         <span className="sr-only">{copy.shell.activityPending}</span>
       </>
     )
@@ -207,8 +244,8 @@ function SearchControl() {
   )
 }
 
-/** 右侧操作：搜索、切换导航位置、+；系统负责窗口控制。 */
-function Actions() {
+/** 右侧操作：搜索、切换导航位置（仅顶栏模式，侧栏模式已移至侧栏左上角对齐区）、+ */
+function Actions({ showNavToggle }: { showNavToggle: boolean }) {
   const side = useUIStore((s) => s.navPosition === "side")
   const onServers = useUIStore((s) => s.view === "servers")
   const onMemoryGraph = useUIStore((s) => s.view === "memory" && s.memoryNode === null)
@@ -219,13 +256,15 @@ function Actions() {
     <div className="flex shrink-0 items-center gap-1">
       <UpdateReminder />
       {!onMemoryGraph && <SearchControl />}
-      <IconButton
-        label={side ? copy.shell.navToTop : copy.shell.navToSide}
-        hint={KEY_HINT.navPosition}
-        onClick={() => ui().toggleNavPosition()}
-      >
-        {side ? <PanelTopIcon /> : <PanelLeftIcon />}
-      </IconButton>
+      {showNavToggle && (
+        <IconButton
+          label={side ? copy.shell.navToTop : copy.shell.navToSide}
+          hint={KEY_HINT.navPosition}
+          onClick={() => ui().toggleNavPosition()}
+        >
+          <SidebarToggleIcon open={side} />
+        </IconButton>
+      )}
       {!(onServers && noAssets && noProjects) && (
         <Tooltip>
           <TooltipTrigger
@@ -250,7 +289,7 @@ function Actions() {
   )
 }
 
-/** 顶栏模式导航：6 项分段切换，不展开二级子导航 */
+/** 顶栏模式导航：6 项分段切换 */
 function TopNavItems() {
   const view = useUIStore((s) => s.view)
   return (
@@ -300,12 +339,16 @@ function HeaderBreadcrumb() {
   const selectedHealthAssetId = useUIStore((s) => s.selectedHealthAssetId)
   const agentsPage = useUIStore((s) => s.agentsPage)
   const memoryNode = useUIStore((s) => s.memoryNode)
+  const memoryAssetReturn = useUIStore((s) => s.memoryAssetReturn)
   const selectedTaskId = useUIStore((s) => s.selectedTaskId)
 
   const assetName = useAssetStore((s) => {
     const id = view === "servers" ? selectedAssetId : view === "health" ? selectedHealthAssetId : null
     return id ? s.byId[id]?.name : undefined
   })
+  const returnAssetName = useAssetStore((s) =>
+    memoryAssetReturn ? s.byId[memoryAssetReturn.assetId]?.name : undefined
+  )
   const projectName = useProjectStore((s) =>
     view === "servers" && selectedProjectId ? s.byId[selectedProjectId]?.name : undefined
   )
@@ -342,7 +385,11 @@ function HeaderBreadcrumb() {
   } else if (view === "memory" && memoryNode) {
     const leaf = memoryTitle ?? memoryPeerAsset ?? memoryPeerProject
     if (leaf) {
-      crumb = { parentLabel: copy.nav.memory, leaf, onBack: () => ui().backFromMemory() }
+      crumb = {
+        parentLabel: returnAssetName ?? copy.nav.memory,
+        leaf,
+        onBack: () => ui().backFromMemory(),
+      }
     }
   } else if (view === "activity" && taskTitle) {
     crumb = { parentLabel: copy.nav.activity, leaf: taskTitle, onBack: () => ui().closeTask() }
@@ -372,7 +419,12 @@ function HeaderBreadcrumb() {
 export function AppHeader() {
   const side = useUIStore((s) => s.navPosition === "side")
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-2.5 border-b border-line bg-background px-3 select-none">
+    <header
+      className={cn(
+        "flex h-12 shrink-0 items-center justify-between gap-2.5 border-b border-line bg-background select-none",
+        side ? "pr-3 pl-5" : "px-3"
+      )}
+    >
       {side ? <HeaderBreadcrumb /> : <TopNavItems />}
       <div className="flex shrink-0 items-center gap-2">
         {side && (
@@ -381,216 +433,144 @@ export function AppHeader() {
             <span aria-hidden className="hidden h-4 w-px shrink-0 bg-line-2 peer-[:not(:empty)]:block" />
           </>
         )}
-        <Actions />
+        <Actions showNavToggle={!side} />
       </div>
     </header>
   )
 }
 
-function SidebarNavButton({ id, active }: { id: ViewId; active: boolean }) {
+/** 轻量更新侧栏指针微光坐标（Magpie navlamp 触感），不触发 React 重渲染 */
+function handleLampMove(e: PointerEvent<HTMLButtonElement>, active: boolean) {
+  if (active || e.pointerType === "touch") return
+  const rect = e.currentTarget.getBoundingClientRect()
+  e.currentTarget.style.setProperty("--lamp-x", `${(e.clientX - rect.left).toFixed(1)}px`)
+  e.currentTarget.dataset.lit = "1"
+}
+
+function handleLampLeave(e: PointerEvent<HTMLButtonElement>) {
+  delete e.currentTarget.dataset.lit
+}
+
+function SidebarNavButton({
+  id,
+  active,
+  useSharedHl = false,
+}: {
+  id: ViewId
+  active: boolean
+  useSharedHl?: boolean
+}) {
   const Icon = VIEW_ICON[id]
   return (
     <button
       type="button"
       data-sidebar-nav-item={id}
+      data-sidebar-lamp=""
       aria-current={active ? "page" : undefined}
-      onClick={() => useUIStore.getState().goToView(id)}
+      onPointerMove={(e) => handleLampMove(e, active)}
+      onPointerLeave={handleLampLeave}
+      onClick={(e) => {
+        delete e.currentTarget.dataset.lit
+        useUIStore.getState().goToView(id)
+      }}
       className={cn(
-        "group/nav flex h-8 w-full items-center gap-2 rounded-control px-2.5 text-left text-[13px] transition-[background-color,color,box-shadow] duration-120 outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group/nav relative z-1 flex h-7.5 w-full items-center gap-2.5 rounded-button px-2 text-left text-[13px] transition-colors duration-120 outline-none focus-visible:ring-2 focus-visible:ring-ring",
         active
-          ? "bg-(--side-active) font-medium text-foreground shadow-(--seg-edge)"
-          : "font-normal text-fg-2 hover:bg-pill hover:text-foreground active:bg-pill-hover"
+          ? useSharedHl
+            ? "font-medium text-foreground"
+            : "bg-(--side-active) font-medium text-foreground shadow-(--seg-edge)"
+          : "font-normal text-fg-2 hover:bg-foreground/[0.045] hover:text-foreground active:bg-foreground/[0.07] dark:hover:bg-white/[0.06] dark:active:bg-white/[0.09]"
       )}
     >
       <Icon
         aria-hidden
-        strokeWidth={1.75}
+        strokeWidth={1.65}
         className={cn(
-          "size-4 shrink-0 transition-colors duration-120",
-          active ? "text-foreground" : "text-muted-foreground group-hover/nav:text-foreground"
+          "size-4 shrink-0 transition-[color,transform] duration-150",
+          active ? "text-foreground" : "text-muted-foreground group-hover/nav:text-foreground",
+          id === "settings" && "duration-300 group-hover/nav:rotate-45 motion-reduce:transform-none"
         )}
       />
-      <span className="min-w-0 flex-1 truncate">{copy.nav[id]}</span>
+      <span data-nav-label="" className="min-w-0 flex-1 truncate">
+        {copy.nav[id]}
+      </span>
       <SideNavMark id={id} />
     </button>
   )
 }
 
-function SubNavList({
-  label,
-  items,
-}: {
-  label: string
-  items: { key: string; text: string; active?: boolean; onClick: () => void }[]
-}) {
-  return (
-    <div
-      role="group"
-      aria-label={label}
-      data-testid="sidebar-subnav"
-      className="mt-0.5 mb-1 ml-4.5 flex flex-col gap-0.5 border-l border-line-2 pl-2.5"
-    >
-      {items.map((item) => (
-        <button
-          key={item.key}
-          type="button"
-          data-subnav-item={item.key}
-          aria-current={item.active ? "location" : undefined}
-          onClick={item.onClick}
-          className={cn(
-            "flex h-6.5 w-full items-center rounded-control px-2 text-left text-[12.5px] transition-colors duration-120 outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            item.active
-              ? "bg-pill font-medium text-foreground"
-              : "text-muted-foreground hover:bg-pill hover:text-foreground active:bg-pill-hover"
-          )}
-        >
-          <span className="truncate">{item.text}</span>
-        </button>
-      ))}
-    </div>
-  )
-}
-
-function ResourcesSubNav() {
-  const selectedAssetId = useUIStore((s) => s.selectedAssetId)
-  const selectedProjectId = useUIStore((s) => s.selectedProjectId)
-  const creating = useUIStore((s) => s.creating)
-  const assetIds = useAssetStore((s) => s.ids)
-  const byId = useAssetStore((s) => s.byId)
-  const projectCount = useProjectStore((s) => s.ids.length)
-  const [activeKey, setActiveKey] = useState<string | null>(null)
-
-  const hasServers = useMemo(() => assetIds.some((id) => byId[id]?.type === "vps"), [assetIds, byId])
-  const hasClis = useMemo(() => assetIds.some((id) => byId[id]?.type === "cli"), [assetIds, byId])
-
-  if (selectedAssetId || selectedProjectId || creating) return null
-
-  const items: { key: string; text: string; id: string }[] = []
-  if (projectCount > 0) items.push({ key: "projects", text: copy.shell.subNav.projects, id: "group-projects" })
-  if (hasServers) items.push({ key: "servers", text: copy.shell.subNav.servers, id: "group-servers" })
-  if (hasClis) items.push({ key: "clis", text: copy.shell.subNav.clis, id: "group-clis" })
-  if (items.length < 2) return null
-
-  return (
-    <SubNavList
-      label={copy.shell.subNav.resources}
-      items={items.map((item) => ({
-        key: item.key,
-        text: item.text,
-        active: activeKey === item.key,
-        onClick: () => {
-          setActiveKey(item.key)
-          useUIStore.getState().jumpToSection("servers", item.id)
-        },
-      }))}
-    />
-  )
-}
-
-function AgentsSubNav() {
-  const agentsPage = useUIStore((s) => s.agentsPage)
-  const [mainAnchor, setMainAnchor] = useState<"targets" | "remote">("targets")
-  const ui = useUIStore.getState
-  const items = [
-    {
-      key: "targets",
-      text: copy.shell.subNav.agentsTargets,
-      active: agentsPage === "main" && mainAnchor === "targets",
-      onClick: () => {
-        setMainAnchor("targets")
-        ui().jumpToSection("agents", "agents-detected")
-      },
-    },
-    {
-      key: "remote",
-      text: copy.shell.subNav.agentsRemote,
-      active: agentsPage === "main" && mainAnchor === "remote",
-      onClick: () => {
-        setMainAnchor("remote")
-        ui().jumpToSection("agents", "agents-remote")
-      },
-    },
-    {
-      key: "relations",
-      text: copy.shell.subNav.agentsRelations,
-      active: agentsPage === "relations",
-      onClick: () => ui().setAgentsPage("relations"),
-    },
-    {
-      key: "conventions",
-      text: copy.shell.subNav.agentsConventions,
-      active: agentsPage === "conventions",
-      onClick: () => ui().setAgentsPage("conventions"),
-    },
-    {
-      key: "rules",
-      text: copy.shell.subNav.agentsRules,
-      active: agentsPage === "rules",
-      onClick: () => ui().setAgentsPage("rules"),
-    },
-  ]
-  return <SubNavList label={copy.shell.subNav.agents} items={items} />
-}
-
-function SettingsSubNav() {
-  const [activeKey, setActiveKey] = useState<"appearance" | "data" | "danger">("appearance")
-  const ui = useUIStore.getState
-  const items = [
-    {
-      key: "appearance",
-      text: copy.shell.subNav.settingsAppearance,
-      active: activeKey === "appearance",
-      onClick: () => {
-        setActiveKey("appearance")
-        ui().jumpToSection("settings", "settings-appearance")
-      },
-    },
-    {
-      key: "data",
-      text: copy.shell.subNav.settingsData,
-      active: activeKey === "data",
-      onClick: () => {
-        setActiveKey("data")
-        ui().jumpToSection("settings", "settings-data")
-      },
-    },
-    {
-      key: "danger",
-      text: copy.shell.subNav.settingsDanger,
-      active: activeKey === "danger",
-      onClick: () => {
-        setActiveKey("danger")
-        ui().jumpToSection("settings", "settings-danger")
-      },
-    },
-  ]
-  return <SubNavList label={copy.shell.subNav.settings} items={items} />
-}
-
+/**
+ * 侧栏底部运行状态条（遵循「正常即隐身」与 Magpie .side-gw 语义）：
+ * - Claude Code 可选 Hook 仅在已开启（active）或已启用且异常（broken）时呈现；未安装（not-installed）不误报「护栏未生效」
+ * - 开启远程 MCP 时同步呈现连接状态（在线 / 未连接），点击直达对应管理处
+ * - 两者皆未开启且无异常时完全隐身，保持侧栏底部安静
+ */
 function GuardStatusStrip() {
   const guards = useGuardStore((s) => s.statusByEnv)
+  const targets = useTargetStore((s) => s.targets)
   const remote = useRemoteStore((s) => s.overview)
   const hub = useHubStore((s) => s.overview)
-  const list = useMemo(() => Object.values(guards).filter((g) => g !== undefined), [guards])
-  if (list.length === 0) return null
-  const active = list.some((g) => g.state === "active")
-  const denied = list.reduce((n, g) => n + g.deniedToday, 0)
-  const remoteOnline = Boolean(
-    remote?.config.enabled &&
-      (remote.status.tunnelState === "running" || hub?.status.connectionState === "connected")
-  )
-  const baseText = active ? copy.shell.guardOn(denied) : copy.shell.guardOff
-  const label = remoteOnline ? copy.shell.guardWithRemote(baseText) : baseText
 
-  const handleClick = () => {
-    const ui = useUIStore.getState()
-    if (!active) {
-      ui.jumpToSection("agents", "agents-detected")
-    } else if (remoteOnline) {
-      ui.jumpToSection("agents", "agents-remote")
-    } else {
-      ui.setView("activity")
+  const enabledClaudeEnvs = useMemo(() => {
+    if (targets.length === 0) return null
+    return new Set(targets.filter((t) => t.agent === "claude-code" && t.enabled).map((t) => t.envId))
+  }, [targets])
+
+  const list = useMemo(() => Object.values(guards).filter((g) => g !== undefined), [guards])
+  const activeGuards = useMemo(() => list.filter((g) => g.state === "active"), [list])
+  const brokenGuards = useMemo(
+    () =>
+      list.filter(
+        (g) => g.state === "broken" && (enabledClaudeEnvs === null || enabledClaudeEnvs.has(g.envId))
+      ),
+    [list, enabledClaudeEnvs]
+  )
+
+  const remoteEnabled = Boolean(remote?.config.enabled)
+  const remoteOnline = Boolean(
+    remoteEnabled &&
+      (remote?.status.tunnelState === "running" || hub?.status.connectionState === "connected")
+  )
+
+  const hasBroken = brokenGuards.length > 0
+  const hasActive = activeGuards.length > 0
+
+  if (!hasBroken && !hasActive && !remoteEnabled) return null
+
+  const denied = activeGuards.reduce((n, g) => n + g.deniedToday, 0)
+
+  let tone: "ok" | "warn" | "off"
+  let label: string
+  let tip: string
+  let onClick: () => void
+
+  if (hasBroken) {
+    tone = "warn"
+    label = remoteOnline
+      ? copy.shell.guardWithRemote(copy.shell.guardBroken)
+      : copy.shell.guardBroken
+    tip = copy.shell.guardBrokenTip
+    onClick = () => useUIStore.getState().jumpToSection("agents", "agents-detected")
+  } else if (hasActive) {
+    tone = "ok"
+    const baseText = copy.shell.guardOn(denied)
+    label = remoteOnline ? copy.shell.guardWithRemote(baseText) : baseText
+    tip = copy.shell.guardStatusTip(remoteOnline)
+    onClick = () => {
+      const ui = useUIStore.getState()
+      if (remoteOnline) ui.jumpToSection("agents", "agents-remote")
+      else ui.setView("activity")
     }
+  } else if (remoteOnline) {
+    tone = "ok"
+    label = copy.shell.remoteOnline
+    tip = copy.shell.remoteStatusTip(true)
+    onClick = () => useUIStore.getState().jumpToSection("agents", "agents-remote")
+  } else {
+    tone = "off"
+    label = copy.shell.remoteStopped
+    tip = copy.shell.remoteStatusTip(false)
+    onClick = () => useUIStore.getState().jumpToSection("agents", "agents-remote")
   }
 
   return (
@@ -600,15 +580,16 @@ function GuardStatusStrip() {
           <button
             type="button"
             data-testid="sidebar-status-strip"
-            onClick={handleClick}
-            className="flex h-6.5 w-full items-center gap-2 rounded-control px-2.5 text-left text-xs text-muted-foreground transition-colors duration-120 hover:bg-pill hover:text-foreground active:bg-pill-hover outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-status-tone={tone}
+            onClick={onClick}
+            className="flex h-6.5 w-full items-center gap-2 rounded-control px-2 text-left text-xs text-muted-foreground transition-colors duration-120 hover:bg-foreground/[0.045] hover:text-foreground active:bg-foreground/[0.07] dark:hover:bg-white/[0.06] outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
         }
       >
-        <StatusDot tone={active ? "ok" : "warn"} />
+        <StatusDot tone={tone} />
         <span className="min-w-0 flex-1 truncate tabular-nums">{label}</span>
       </TooltipTrigger>
-      <TooltipContent side="right">{copy.shell.guardStatusTip(remoteOnline)}</TooltipContent>
+      <TooltipContent side="right">{tip}</TooltipContent>
     </Tooltip>
   )
 }
@@ -630,14 +611,51 @@ function useNarrowViewport() {
   return narrow
 }
 
-/** 侧栏模式（F-408、P17b 对标 Magpie）：16px 图标、心智分组、底部锚定设置与可点击状态条、上下文二级子导航、右缘拖拽调宽 */
+/** 侧栏模式（F-408、对标 yetone/magpie）：48px 顶部对齐、静态稳定分组、弹簧滑块选中态、底部锚定设置与按需状态条、右缘拖拽调宽与拖到底收起 */
 export function AppSidebar() {
   const view = useUIStore((s) => s.view)
   const savedWidth = useUIStore((s) => s.sidebarWidth)
   const narrow = useNarrowViewport()
   const [dragging, setDragging] = useState(false)
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const mainListRef = useRef<HTMLDivElement>(null)
+  const hlRef = useRef<HTMLSpanElement>(null)
+  const hlShownRef = useRef(false)
   const effectiveWidth = narrow ? SIDEBAR_WIDTH_MIN : savedWidth
+  const inMainNav = view !== "settings"
+
+  // Magpie navTopGo：单个 z-0 抬起卡片在主导航项间走 GPU transform 滑移；从设置返回或首次挂载时不飞跃，直接定位淡入
+  useLayoutEffect(() => {
+    const container = mainListRef.current
+    const hl = hlRef.current
+    if (!container || !hl) return
+    if (!inMainNav) {
+      hlShownRef.current = false
+      hl.style.opacity = "0"
+      return
+    }
+    const activeBtn = container.querySelector<HTMLButtonElement>(`button[data-sidebar-nav-item="${view}"]`)
+    if (!activeBtn) return
+    const y = activeBtn.offsetTop
+    const instant = !hlShownRef.current
+    if (instant) {
+      hl.dataset.instant = "1"
+      hl.style.transform = `translateY(${y}px)`
+      hl.style.opacity = "1"
+      void hl.offsetHeight
+      delete hl.dataset.instant
+    } else {
+      delete hl.dataset.instant
+      hl.style.transform = `translateY(${y}px)`
+      hl.style.opacity = "1"
+    }
+    hlShownRef.current = true
+  }, [view, inMainNav])
+
+  useEffect(() => {
+    document.body.classList.toggle("sidebar-drag", dragging)
+    return () => document.body.classList.remove("sidebar-drag")
+  }, [dragging])
 
   const onNavKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
@@ -657,46 +675,54 @@ export function AppSidebar() {
       style={{ width: `${effectiveWidth}px` }}
       className="relative flex shrink-0 flex-col border-r border-line bg-sidebar select-none"
     >
+      <div className="flex h-12 shrink-0 items-center px-3">
+        <IconButton
+          label={copy.shell.navToTop}
+          hint={KEY_HINT.navPosition}
+          onClick={() => useUIStore.getState().toggleNavPosition()}
+        >
+          <SidebarToggleIcon open />
+        </IconButton>
+      </div>
+
       <nav
         aria-label={copy.shell.nav}
         onKeyDown={onNavKeyDown}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <div className="sidebar-scroll flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2.5 pt-3 pb-2">
-          <div role="group" aria-label={copy.shell.sidebarGroups.infra} className="flex flex-col gap-0.5">
-            <div className="px-2.5 pb-1 text-[11px] font-medium text-muted-foreground">
-              {copy.shell.sidebarGroups.infra}
-            </div>
-            {INFRA_VIEWS.map((id) => (
-              <div key={id} className="flex flex-col">
-                <SidebarNavButton id={id} active={view === id} />
-                {id === "servers" && view === "servers" && <ResourcesSubNav />}
+        <div className="sidebar-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-2.5 pt-1 pb-2">
+          <div ref={mainListRef} className="relative flex flex-col gap-4">
+            <span
+              ref={hlRef}
+              aria-hidden
+              style={{ opacity: 0 }}
+              className="sidebar-nav-hl pointer-events-none absolute top-0 right-0 left-0 z-0 h-7.5 rounded-button bg-(--side-active) shadow-(--seg-edge)"
+            />
+            <div role="group" aria-label={copy.shell.sidebarGroups.infra} className="flex flex-col gap-0.5">
+              <div className="relative z-1 px-2 pb-1 text-[11px] font-medium tracking-[0.03em] text-muted-foreground">
+                {copy.shell.sidebarGroups.infra}
               </div>
-            ))}
-          </div>
+              {INFRA_VIEWS.map((id) => (
+                <SidebarNavButton key={id} id={id} active={view === id} useSharedHl />
+              ))}
+            </div>
 
-          <div role="group" aria-label={copy.shell.sidebarGroups.collab} className="flex flex-col gap-0.5">
-            <div className="px-2.5 pb-1 text-[11px] font-medium text-muted-foreground">
-              {copy.shell.sidebarGroups.collab}
-            </div>
-            {COLLAB_VIEWS.map((id) => (
-              <div key={id} className="flex flex-col">
-                <SidebarNavButton id={id} active={view === id} />
-                {id === "agents" && view === "agents" && <AgentsSubNav />}
+            <div role="group" aria-label={copy.shell.sidebarGroups.collab} className="flex flex-col gap-0.5">
+              <div className="relative z-1 px-2 pb-1 text-[11px] font-medium tracking-[0.03em] text-muted-foreground">
+                {copy.shell.sidebarGroups.collab}
               </div>
-            ))}
+              {COLLAB_VIEWS.map((id) => (
+                <SidebarNavButton key={id} id={id} active={view === id} useSharedHl />
+              ))}
+            </div>
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-col gap-0.5 border-t border-line-2 px-2.5 pt-2 pb-1">
+        <div className="flex shrink-0 flex-col gap-1 border-t border-line-2 px-2.5 py-2">
           <SidebarNavButton id="settings" active={view === "settings"} />
-          {view === "settings" && <SettingsSubNav />}
+          <GuardStatusStrip />
         </div>
       </nav>
-
-      <div className="shrink-0 px-2.5 pb-2">
-        <GuardStatusStrip />
-      </div>
 
       {!narrow && (
         <div
@@ -719,8 +745,20 @@ export function AppSidebar() {
           }}
           onPointerMove={(e) => {
             if (!dragRef.current) return
-            const delta = e.clientX - dragRef.current.startX
-            useUIStore.getState().setSidebarWidth(dragRef.current.startWidth + delta)
+            const want = dragRef.current.startWidth + (e.clientX - dragRef.current.startX)
+            if (want < SIDEBAR_COLLAPSE_THRESHOLD) {
+              const saved = dragRef.current.startWidth
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId)
+              }
+              dragRef.current = null
+              setDragging(false)
+              const ui = useUIStore.getState()
+              ui.setSidebarWidth(saved)
+              ui.setNavPosition("top")
+              return
+            }
+            useUIStore.getState().setSidebarWidth(want)
           }}
           onPointerUp={(e) => {
             if (!dragRef.current) return

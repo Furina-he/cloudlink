@@ -90,6 +90,7 @@ export function MemoryDetailView({
     return entry ? Date.now() - Date.parse(entry.updatedAt) <= 86_400_000 : false
   })
   const overview = useMemoryStore((s) => s.overview)
+  const side = useUIStore((s) => s.navPosition === "side")
   const assetReturn = useUIStore((s) => s.memoryAssetReturn)
   const returnAssetName = useAssetStore((s) => (assetReturn ? s.byId[assetReturn.assetId]?.name : undefined))
   const totalCount = useMemoryStore((s) => s.entries.filter((e) => e.status !== "archived").length)
@@ -257,18 +258,20 @@ export function MemoryDetailView({
     <>
       <DetailPage>
         <header className="flex flex-col gap-1.5">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="-ml-2 w-fit text-muted-foreground"
-            onClick={() => useUIStore.getState().backFromMemory()}
-            data-testid="memory-detail-back-btn"
-          >
-            <ChevronLeftIcon data-icon="inline-start" />
-            {assetReturn && returnAssetName
-              ? copy.memory.graph.backToResource(returnAssetName)
-              : copy.memory.graph.backToGraph}
-          </Button>
+          {!side && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="-ml-2 w-fit text-muted-foreground"
+              onClick={() => useUIStore.getState().backFromMemory()}
+              data-testid="memory-detail-back-btn"
+            >
+              <ChevronLeftIcon data-icon="inline-start" />
+              {assetReturn && returnAssetName
+                ? copy.memory.graph.backToResource(returnAssetName)
+                : copy.memory.graph.backToGraph}
+            </Button>
+          )}
           <div className="flex min-w-0 items-center gap-3">
             <div className="mg-diamond-tile size-10 shrink-0 rounded-[10px]">
               <span className="mg-diamond-glyph" data-size="lg" aria-hidden />

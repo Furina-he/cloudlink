@@ -10,6 +10,7 @@ import { Trace } from "@/components/ui/trace"
 import { useAgentOptions } from "@/features/agents/agentKeys"
 import { copy } from "@/lib/copy"
 import { assetDeliverySummary } from "@/lib/deliveryFeedback"
+import { cn } from "@/lib/utils"
 import { useAssetStore } from "@/stores/assets"
 import { useDeliveryStore } from "@/stores/deliveries"
 import { useNotesStore } from "@/stores/notes"
@@ -30,13 +31,28 @@ export function DetailGroup({ title, action, children }: { title: string; action
 }
 
 export function DetailPage({ children, onBlurCapture }: { children: ReactNode; onBlurCapture?: (e: React.FocusEvent) => void }) {
-  return <section aria-labelledby="detail-title" className="flex h-full min-h-0 flex-col"><ScrollArea className="min-h-0 flex-1"><div className="mx-auto flex w-full max-w-190 flex-col gap-5 px-5 pt-3 pb-10" onBlurCapture={onBlurCapture}>{children}</div></ScrollArea></section>
+  const side = useUIStore((s) => s.navPosition === "side")
+  return (
+    <section aria-labelledby="detail-title" className="flex h-full min-h-0 flex-col">
+      <ScrollArea className="min-h-0 flex-1">
+        <div
+          className={cn("mx-auto flex w-full max-w-190 flex-col gap-5 px-5 pb-10", side ? "pt-5" : "pt-3")}
+          onBlurCapture={onBlurCapture}
+        >
+          {children}
+        </div>
+      </ScrollArea>
+    </section>
+  )
 }
 
 export function BackLink() {
+  const side = useUIStore((s) => s.navPosition === "side")
   const fromMemory = useUIStore((s) => s.view === "memory" && s.memoryNode !== null)
   const assetReturn = useUIStore((s) => s.memoryAssetReturn)
   const returnAssetName = useAssetStore((s) => (assetReturn ? s.byId[assetReturn.assetId]?.name : undefined))
+  // 侧栏模式单层页头已提供可点击面包屑，不再在正文上方重复渲染返回按钮
+  if (side) return null
   return (
     <Button
       variant="ghost"

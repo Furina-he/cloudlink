@@ -298,6 +298,9 @@ if (scenario === "empty" || scenario === "memory-empty") {
   db.targets = db.targets.filter((t) => t.agent !== "custom")
   db.sshHosts.hosts.forEach((h) => (h.imported = false))
 }
+if (scenario === "guard-off") {
+  db.guard = db.guard.map((g) => ({ ...g, state: "not-installed", deniedToday: 0 }))
+}
 if (scenario === "degraded") {
   // 让密钥告警指向实际写入 hk-edge.md 的自定义红线。
   db.guard = db.guard.map((g) =>

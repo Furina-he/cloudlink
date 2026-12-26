@@ -228,6 +228,48 @@
   .sidebar-scroll:hover::-webkit-scrollbar-thumb {
     background-color: color-mix(in oklch, var(--faint) 65%, transparent);
   }
+  body.sidebar-drag,
+  body.sidebar-drag * {
+    cursor: col-resize !important;
+    user-select: none !important;
+  }
+}
+
+/* Magpie 风格侧栏滑移激活块（.nav-top-hl）：纯 GPU 合成层 transform 过渡，z-0 位于所有文字与组标题下方 */
+.sidebar-nav-hl {
+  will-change: transform, opacity;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1.12, 0.36, 1),
+    opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.sidebar-nav-hl[data-instant="1"] {
+  transition: opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-nav-hl {
+    transition: none;
+  }
+}
+
+/* Magpie 风格侧栏指针微光（navlamp）：未选中条目随鼠标横坐标轻柔提亮文字，不影响已选中白卡 */
+@supports (color: color-mix(in oklab, red, blue)) {
+  @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    [data-sidebar-lamp][data-lit="1"]:not([aria-current="page"]) > [data-nav-label] {
+      --lamp-hi: var(--foreground);
+      --lamp-lo: var(--fg-2);
+      --lamp-mid: color-mix(in oklab, var(--lamp-hi) 60%, var(--lamp-lo));
+      background: radial-gradient(
+        48px 240px at var(--lamp-x, 50%) 50%,
+        var(--lamp-hi) 0%,
+        var(--lamp-hi) 18%,
+        var(--lamp-mid) 52%,
+        var(--lamp-lo) 100%
+      );
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+  }
 }
 
 /*

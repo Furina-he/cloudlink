@@ -228,16 +228,19 @@ const SUBPAGE_TITLE: Record<Exclude<AgentsPage, "main">, string> = {
   rules: copy.agents.rules,
 }
 
-/** 二级页的外框：左上「‹ Agent」返回（Esc 也返回），标题 */
+/** 二级页的外框：顶栏模式显示左上「‹ Agent」返回（Esc 也返回）；侧栏模式由单层页头面包屑承担返回 */
 function Subpage({ page, titleRef, children }: { page: Exclude<AgentsPage, "main">; titleRef: React.RefObject<HTMLHeadingElement | null>; children: ReactNode }) {
+  const side = useUIStore((s) => s.navPosition === "side")
   useEffect(() => titleRef.current?.focus(), [titleRef])
   return (
     <>
       <div className="flex flex-col items-start gap-1">
-        <Button variant="ghost" size="xs" className="-ml-2 text-muted-foreground" onClick={() => useUIStore.getState().setAgentsPage("main")} aria-label={copy.agents.backLabel}>
-          <ChevronLeftIcon data-icon="inline-start" />
-          {copy.agents.back}
-        </Button>
+        {!side && (
+          <Button variant="ghost" size="xs" className="-ml-2 text-muted-foreground" onClick={() => useUIStore.getState().setAgentsPage("main")} aria-label={copy.agents.backLabel}>
+            <ChevronLeftIcon data-icon="inline-start" />
+            {copy.agents.back}
+          </Button>
+        )}
         <h1 ref={titleRef} id="view-title" tabIndex={-1} className="text-lg font-semibold outline-none">
           {SUBPAGE_TITLE[page]}
         </h1>

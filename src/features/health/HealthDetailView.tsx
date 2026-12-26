@@ -20,6 +20,7 @@ import {
   Unlink2Icon,
 } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { useShallow } from "zustand/react/shallow"
 
 import type {
@@ -32,6 +33,7 @@ import type {
 } from "@/bindings"
 import { ListGroup, ListNote, PrefRow } from "@/components/app/SettingsList"
 import { StatusDot } from "@/components/app/StatusDot"
+import { useToolbarSlot } from "@/components/app/ViewShell"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -84,6 +86,7 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
 
   const range = useUIStore((s) => s.healthRange)
   const focusedEvent = useUIStore((s) => s.healthFocusedEvent)
+  const toolbarSlot = useToolbarSlot()
 
   const [serviceFilter, setServiceFilter] = useState<"all" | "watched" | "abnormal">("all")
   const [logsDialog, setLogsDialog] = useState<{ svc: ServiceHealthSnapshot; data: ServiceLogsResponse | null; loading: boolean } | null>(null)
@@ -268,60 +271,71 @@ export function HealthDetailView({ asset }: { asset: ServerAsset }) {
   const events = history?.events ?? []
   const gaps = history?.gaps ?? []
 
+  const detailTools = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <ToggleGroup
+        variant="segmented"
+        size="segmented"
+        spacing={0}
+        aria-label={hCopy.timeRange}
+        value={[range]}
+        onValueChange={(next) => {
+          if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
+        }}
+      >
+        {HEALTH_RANGES.map((r) => (
+          <ToggleGroupItem key={r} value={r} className="px-2 text-xs">
+            {hCopy.ranges[r]}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      {!st.isIdentityMismatch && (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!verified || Boolean(busy)}
+          onClick={() => void runSync()}
+          data-testid={canSync ? "health-detail-sync-btn" : "health-detail-snapshot-btn"}
+        >
+          {busy === "sync" || busy === "snapshot" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
+          <span className={toolbarSlot ? "max-[920px]:sr-only" : undefined}>
+            {canSync ? hCopy.syncNow : hCopy.card.snapshot}
+          </span>
+        </Button>
+      )}
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={() => useUIStore.getState().openAssetDetail(asset.id)}
+        data-testid="health-manage-resource-btn"
+      >
+        <Settings2Icon data-icon="inline-start" />
+        <span className={toolbarSlot ? "max-[980px]:sr-only" : undefined}>
+          {hCopy.manageInResources}
+        </span>
+      </Button>
+    </div>
+  )
+
   return (
     <ScrollArea className="min-h-0 flex-1">
-      <div className="mx-auto max-w-4xl space-y-4 px-4 pt-4 pb-10" data-testid="health-detail-view">
-        {/* Top back & action bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => useUIStore.getState().closeHealthServer()}
-            data-testid="health-back-btn"
-          >
-            <ChevronLeftIcon data-icon="inline-start" />
-            {hCopy.backToOverview}
-          </Button>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <ToggleGroup
-              variant="segmented"
-              size="segmented"
-              spacing={0}
-              aria-label={hCopy.timeRange}
-              value={[range]}
-              onValueChange={(next) => {
-                if (next[0]) useUIStore.getState().setHealthRange(next[0] as HealthTimeRange)
-              }}
-            >
-              {HEALTH_RANGES.map((r) => (
-                <ToggleGroupItem key={r} value={r} className="px-2.5">
-                  {hCopy.ranges[r]}
-                </ToggleGroupItem>
-              ))}
-            </ToggleGroup>
-            {!st.isIdentityMismatch && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!verified || Boolean(busy)}
-                onClick={() => void runSync()}
-                data-testid={canSync ? "health-detail-sync-btn" : "health-detail-snapshot-btn"}
-              >
-                {busy === "sync" || busy === "snapshot" ? <Spinner data-icon="inline-start" aria-hidden /> : <RefreshCwIcon data-icon="inline-start" />}
-                {canSync ? hCopy.syncNow : hCopy.card.snapshot}
-              </Button>
-            )}
+      {toolbarSlot && createPortal(detailTools, toolbarSlot)}
+      <div className={cn("mx-auto max-w-4xl space-y-4 px-5 pb-10", toolbarSlot ? "pt-5" : "pt-4")} data-testid="health-detail-view">
+        {/* Top back & action bar (顶栏模式保留；侧栏模式已由单层页头面包屑与工具槽承接) */}
+        {!toolbarSlot && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => useUIStore.getState().openAssetDetail(asset.id)}
-              data-testid="health-manage-resource-btn"
+              onClick={() => useUIStore.getState().closeHealthServer()}
+              data-testid="health-back-btn"
             >
-              <Settings2Icon data-icon="inline-start" />
-              {hCopy.manageInResources}
+              <ChevronLeftIcon data-icon="inline-start" />
+              {hCopy.backToOverview}
             </Button>
+            {detailTools}
           </div>
-        </div>
+        )}
 
         {/* Title & Source Status Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
