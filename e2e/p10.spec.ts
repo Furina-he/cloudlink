@@ -54,10 +54,15 @@ test.describe("P10 验收：移除生产、单名称体验、居中宽 Skill 预
     await expect(panel.locator("header").getByText("hk-edge", { exact: true })).toHaveCount(0)
     await expect(panel.getByRole("switch", { name: "生产环境" })).toHaveCount(0)
     const permSection = panel.locator("section").filter({ has: page.locator("#detail-permission") })
-    const connSection = panel.locator("section").filter({ has: page.locator("#detail-connection") })
+    const serverSection = panel.locator("section").filter({ has: page.locator("#detail-server") })
     await expect(permSection.getByText("执行模式", { exact: true })).toBeVisible()
-    await expect(connSection.getByText("SSH Host", { exact: true })).toBeVisible()
-    await expect(connSection.getByText("hk-edge", { exact: true })).toBeVisible()
+    // P18：「连接信息」默认收在服务器分组卡中，摘要仅显示 SSH 别名
+    const connFold = serverSection.getByTestId("fold-connection")
+    await expect(connFold).toHaveAttribute("aria-expanded", "false")
+    await expect(connFold).toContainText("hk-edge")
+    await connFold.click()
+    await expect(serverSection.getByText("SSH Host", { exact: true })).toBeVisible()
+    await expect(serverSection.getByText("hk-edge", { exact: true }).first()).toBeVisible()
     await shot(page, "p10-detail-light-1000")
 
     // 详情分段切换触发轻确认弹窗

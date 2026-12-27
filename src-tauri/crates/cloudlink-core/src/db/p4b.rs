@@ -62,8 +62,28 @@ fn target(asset: &Asset) -> Result<String> {
         &server.connection.host,
         server.connection.port,
         &server.connection.user,
-        server.connection.auth.as_ref().map(|a| a.method),
     ))?)
+}
+
+fn saved_target_matches(saved_target: &str, asset: &Asset) -> Result<bool> {
+    let current = target(asset)?;
+    if saved_target == current {
+        return Ok(true);
+    }
+    // Legacy v0.12.0 rows stored 5-tuple (source, host, port, user, auth.method).
+    // P18 retains saved passwords across auth-method switches as long as the managed endpoint matches.
+    type LegacyTarget = (
+        ConnectionSource,
+        Option<String>,
+        Option<u16>,
+        Option<String>,
+        Option<AuthMethod>,
+    );
+    if let Ok((source, host, port, user, _method)) = serde_json::from_str::<LegacyTarget>(saved_target) {
+        let normalized = serde_json::to_string(&(source, host, port, user))?;
+        return Ok(normalized == current);
+    }
+    Ok(false)
 }
 
 fn same_native(env_id: &EnvId, left: &str, right: &str) -> bool {
@@ -141,7 +161,7 @@ impl Db {
             )
             .optional()?;
         if let Some((key, saved_target)) = record {
-            if saved_target != target(&self.require_asset(asset_id)?)? {
+            if !saved_target_matches(&saved_target, &self.require_asset(asset_id)?)? {
                 return Err(AppError::ipc(IpcErrorId::PasswordTargetChanged));
             }
             Ok(Some(key))
@@ -189,7 +209,15 @@ impl Db {
             )
             .optional()?;
         let password_saved = if let Some((key, saved_target)) = prior {
-            if target(asset).is_ok_and(|current| current == saved_target) {
+            if saved_target_matches(&saved_target, asset).unwrap_or(false) {
+                if let Ok(current) = target(asset)
+                    && saved_target != current
+                {
+                    self.conn.execute(
+                        "UPDATE password_refs SET target=?1 WHERE asset_id=?2",
+                        params![current, asset.id()],
+                    )?;
+                }
                 true
             } else {
                 self.conn
@@ -253,7 +281,7 @@ impl Db {
             )
             .optional()?;
         if let Some((old, saved_target)) = prior {
-            if Some(old.as_str()) == key && saved_target != target(asset)? {
+            if Some(old.as_str()) == key && !saved_target_matches(&saved_target, asset)? {
                 return Err(AppError::ipc(IpcErrorId::PasswordTargetChanged));
             }
             if Some(old.as_str()) != key {
@@ -264,6 +292,12 @@ impl Db {
         self.conn
             .execute("DELETE FROM password_refs WHERE asset_id=?1", [asset.id()])?;
         if let Some(key) = key {
+            if !asset
+                .as_server()
+                .is_some_and(|s| s.connection.source == ConnectionSource::Managed)
+            {
+                return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
+            }
             self.conn.execute(
                 "INSERT INTO password_refs(asset_id,key,target) VALUES (?1,?2,?3)",
                 params![asset.id(), key, target(asset)?],
@@ -792,15 +826,14 @@ mod tests {
     fn every_password_target_field_unlinks_the_old_revision() {
         let original = Asset::Vps(crate::testkit::dev_box());
         let mut changed = Vec::new();
-        for field in 0..5 {
+        for field in 0..4 {
             let mut asset = original.clone();
             if let Asset::Vps(server) = &mut asset {
                 match field {
                     0 => server.connection.source = ConnectionSource::Imported,
                     1 => server.connection.host = Some("192.0.2.99".into()),
                     2 => server.connection.port = Some(2222),
-                    3 => server.connection.user = Some("different-user".into()),
-                    _ => server.connection.auth.as_mut().unwrap().method = AuthMethod::Password,
+                    _ => server.connection.user = Some("different-user".into()),
                 }
             }
             changed.push(asset);
@@ -826,6 +859,56 @@ mod tests {
                     .password_saved
             );
         }
+    }
+
+    #[test]
+    fn auth_method_change_and_legacy_five_tuple_target_retain_password_ref() {
+        let db = Db::open_in_memory().unwrap();
+        let mut original = Asset::Vps(crate::testkit::dev_box());
+        if let Asset::Vps(server) = &mut original {
+            server.connection.auth.as_mut().unwrap().method = AuthMethod::Password;
+        }
+        db.upsert_asset(&original).unwrap();
+        // Simulate a legacy v0.12.0 5-tuple target stored in SQLite before P18.
+        let legacy_target = serde_json::to_string(&(
+            ConnectionSource::Managed,
+            Some("192.0.2.44"),
+            Some(22u16),
+            Some("ubuntu"),
+            Some(AuthMethod::Password),
+        ))
+        .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO password_refs(asset_id,key,target) VALUES (?1,?2,?3)",
+                params![original.id(), "legacy_rev", legacy_target],
+            )
+            .unwrap();
+        assert_eq!(db.password_ref(original.id()).unwrap().as_deref(), Some("legacy_rev"));
+
+        let mut converted = original.clone();
+        if let Asset::Vps(server) = &mut converted {
+            let auth = server.connection.auth.as_mut().unwrap();
+            auth.method = AuthMethod::Key;
+            auth.generated_by_cloud_link = true;
+            auth.identity_file
+                .insert(EnvId::windows(), r"C:\Users\me\.ssh\cloudlink_dev-box".into());
+        }
+        assert!(Db::password_target_matches(&original, &converted));
+        db.upsert_asset_guarded(&converted).unwrap();
+        assert_eq!(db.password_ref(original.id()).unwrap().as_deref(), Some("legacy_rev"));
+        assert!(db.password_cleanup().unwrap().is_empty());
+        assert!(
+            db.require_asset(original.id())
+                .unwrap()
+                .as_server()
+                .unwrap()
+                .connection
+                .auth
+                .as_ref()
+                .unwrap()
+                .password_saved
+        );
     }
 
     #[test]

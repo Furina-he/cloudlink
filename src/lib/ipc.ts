@@ -159,9 +159,12 @@ export const ipc = {
     invoke<void>("cancel_connection_test", { testId }),
   trustHostKey: (testId: string, fingerprint: string) =>
     invoke<void>("trust_host_key", { testId, fingerprint }),
-  /** 写入系统凭据库；null 为删除 */
+  /** 写入系统凭据库；null 为删除；P18 起允许任意托管 SSH 服务器更新或清除保留密码 */
   setPassword: (assetId: string, password: string | null) =>
     invoke<void>("set_password", { assetId, password }),
+  /** P18：仅桌面端 UI 按需读取系统凭据库中保留的原密码用于脱敏显露或复制；绝不记录日志或暴露给外部 */
+  getSavedPassword: (assetId: string) =>
+    invoke<string | null>("get_saved_password", { assetId }),
   convertToKeyAuth: (assetId: string) =>
     invoke<Asset>("convert_to_key_auth", { assetId }),
   /** F-108 AC4：复制到该发行版的 ~/.ssh/，600 权限，重名加后缀；返回副本路径（2026-10-31 补充） */

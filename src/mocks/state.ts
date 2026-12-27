@@ -301,6 +301,22 @@ if (scenario === "empty" || scenario === "memory-empty") {
 if (scenario === "guard-off") {
   db.guard = db.guard.map((g) => ({ ...g, state: "not-installed", deniedToday: 0 }))
 }
+if (scenario === "p18") {
+  const hk = db.assets.find((a): a is ServerAsset => a.type === "vps" && a.id === "ast_hk_edge")
+  if (hk?.connection.auth) {
+    const winKey = "C:\\Users\\me\\.ssh\\cloudlink_hk-edge"
+    const wslKey = "/home/me/.ssh/cloudlink_hk-edge"
+    hk.connection.auth = {
+      method: "key",
+      identityFile: { windows: winKey, [fx.WSL]: wslKey },
+      generatedByCloudLink: true,
+      passwordSaved: true,
+    }
+    db.cloudlinkKeys.add(winKey)
+    db.cloudlinkKeys.add(wslKey)
+    db.passwords.set(hk.id, "Hk#2026!DemoPass")
+  }
+}
 if (scenario === "degraded") {
   // 让密钥告警指向实际写入 hk-edge.md 的自定义红线。
   db.guard = db.guard.map((g) =>

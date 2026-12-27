@@ -119,16 +119,20 @@ test.describe("资源视图：PRD 6.10 状态", () => {
     await expect(detailTitle(page)).toBeFocused()
     await expect(detailTitle(page)).toHaveText("香港边缘节点")
     const panel = inspector(page)
-    // 详情标题不并排显示 SSH 别名；SSH Host 展示在连接信息组并可复制
+    // 详情标题不并排显示 SSH 别名；「连接信息」默认收在服务器分组卡内，展开后显示 SSH Host
     await expect(panel.locator("header").getByText("hk-edge", { exact: true })).toHaveCount(0)
-    const connSection = panel.locator("section").filter({ has: page.locator("#detail-connection") })
-    await expect(connSection.getByText("SSH Host", { exact: true })).toBeVisible()
-    await expect(connSection.getByText("hk-edge", { exact: true })).toBeVisible()
+    const serverSection = panel.locator("section").filter({ has: page.locator("#detail-server") })
+    const connFold = serverSection.getByTestId("fold-connection")
+    await expect(connFold).toHaveAttribute("aria-expanded", "false")
+    await expect(connFold).toContainText("hk-edge")
+    await connFold.click()
+    await expect(serverSection.getByText("SSH Host", { exact: true })).toBeVisible()
+    await expect(serverSection.getByText("hk-edge", { exact: true }).first()).toBeVisible()
     // Agent 权限组无生产环境开关
     await expect(panel.getByRole("switch", { name: "生产环境" })).toHaveCount(0)
     // 没有 Tab：一路向下是分组的设置式列表
     await expect(panel.getByRole("tab")).toHaveCount(0)
-    for (const g of ["Agent 权限", "连接", "资料与记忆", "服务与目录", "红线", "最近动态"]) {
+    for (const g of ["Agent 权限", "服务器", "资料与记忆", "红线", "最近动态"]) {
       await expect(panel.getByRole("heading", { level: 3, name: new RegExp(`^${g}`) })).toBeVisible()
     }
     await page.keyboard.press("Escape")
@@ -409,11 +413,11 @@ test.describe("添加 SSH 服务器：连接并启用（PRD 6.5、F-106、F-108�
     })
   }
 
-  test("首次连接核对指纹；密码自动改用密钥登录并删除保存的密码", async ({ page }) => {
+  test("首次连接核对指纹；密码自动改用密钥登录并保留原密码供脱敏查看", async ({ page }) => {
     const errors = collectConsoleErrors(page)
     await ready(page)
     const form = await fillNew(page, "Tokyo Relay", "198.51.100.20", "root", "密码", "tokyo-relay")
-    await expect(form.getByText("只用这一次。连接后换成免密密钥，密码不会保存。")).toBeVisible()
+    await expect(form.getByText("自动配免密密钥，原密码留在系统凭据库供查看。")).toBeVisible()
     await form.getByLabel(/^密码/).fill("secret-pass")
     await connectEnable(page).click()
     // 指纹在连接过程的「核对主机指纹」一步里就地核对，不再叠一层对话框
@@ -582,6 +586,7 @@ test.describe("探测：3 种结果（PRD 6.4 探测流程）", () => {
     const errors = collectConsoleErrors(page)
     await ready(page)
     await openServer(page, "hk-edge")
+    await inspector(page).getByTestId("fold-probed").click()
     await inspector(page).getByRole("button", { name: "重新探测", exact: true }).click()
     const sheet = page.getByRole("dialog", { name: /探测/ })
     await expect(sheet.getByText(/已更新 \d+ 处/)).toBeVisible({ timeout: 10_000 })
@@ -602,6 +607,7 @@ test.describe("探测：3 种结果（PRD 6.4 探测流程）", () => {
   test("失败：主机密钥未信任，给出分类文案和测试连接入口", async ({ page }) => {
     await ready(page)
     await openServer(page, "sg-db")
+    await inspector(page).getByTestId("fold-probed").click()
     await inspector(page).getByRole("button", { name: "重新探测", exact: true }).click()
     const sheet = page.getByRole("dialog", { name: /探测/ })
     await expect(sheet.getByText(/还不认识 sg-db 的主机密钥/)).toBeVisible({ timeout: 10_000 })
@@ -683,8 +689,8 @@ test.describe("纯键盘流程", () => {
     await page.setViewportSize({ width: 760, height: 520 })
     await ready(page)
     await openServer(page, "hk-edge")
-    // 服务表收在「探测结果」折叠行里；修改记录统一在资料弹窗进行。
-    await inspector(page).getByRole("button", { name: /^探测结果/ }).click()
+    // 服务表收在「服务与目录」折叠行里；修改记录统一在资料弹窗进行。
+    await inspector(page).getByTestId("fold-probed").click()
     const table = inspector(page).getByRole("table")
     await expect(table.getByRole("columnheader")).toHaveText(["名称", "镜像", "端口", "角色", "关键"])
     await expect(table.getByRole("textbox")).toHaveCount(0)

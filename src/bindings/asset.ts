@@ -28,7 +28,7 @@ export interface AssetAuth {
   identityFile: Partial<Record<EnvId, string>>
   /** 由「改用密钥登录」生成或由「复制到 WSL」复制出的密钥，删除服务器时可以一并清理 */
   generatedByCloudLink: boolean
-  /** 凭据库里存着这台服务器的密码（F-108 AC3 删除密码、「改用密钥登录」都要知道） */
+  /** P18：凡经密码录入的服务器（含已转免密密钥者），系统凭据库中保留原密码时为 true；仅用于桌面端脱敏查阅 */
   passwordSaved: boolean
 }
 

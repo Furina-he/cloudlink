@@ -177,6 +177,7 @@ pub fn run() {
             ipc::commands::cancel_connection_test,
             ipc::commands::trust_host_key,
             ipc::commands::set_password,
+            ipc::commands::get_saved_password,
             ipc::commands::convert_to_key_auth,
             ipc::commands::copy_key_to_wsl,
             ipc::commands::copy_key_to_ssh_dir,

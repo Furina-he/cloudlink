@@ -1,10 +1,10 @@
 import { Controller, useFormContext } from "react-hook-form"
 
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
+import { PrefRow } from "@/components/app/SettingsList"
 import { Switch } from "@/components/ui/switch"
 import type { ServerFormValues } from "@/lib/schemas"
 
-/** 导出开关（F-105）：开关在左，标签和说明在右 */
+/** 导出开关（F-105，P18 回归标准 PrefRow：左名称说明、右开关） */
 export function ExportSwitch({
   name,
   label,
@@ -17,22 +17,14 @@ export function ExportSwitch({
   const { control } = useFormContext<ServerFormValues>()
   const id = `switch-${name.replace(".", "-")}`
   return (
-    <Field orientation="horizontal" className="w-auto items-start">
+    <PrefRow label={label} labelFor={id} hint={hint} hintId={`${id}-hint`}>
       <Controller
         name={name}
         control={control}
         render={({ field }) => (
-          <Switch id={id} checked={field.value} onCheckedChange={field.onChange} aria-describedby={`${id}-hint`} className="mt-0.5" />
+          <Switch id={id} checked={field.value} onCheckedChange={field.onChange} aria-describedby={`${id}-hint`} />
         )}
       />
-      <div className="flex flex-col gap-0.5">
-        <FieldLabel htmlFor={id} className="font-normal">
-          {label}
-        </FieldLabel>
-        <FieldDescription id={`${id}-hint`} className="text-xs">
-          {hint}
-        </FieldDescription>
-      </div>
-    </Field>
+    </PrefRow>
   )
 }

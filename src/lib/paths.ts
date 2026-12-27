@@ -1,5 +1,5 @@
 // 路径换算（PRD 3.5、6.5）：编译目录位置、Windows 与 WSL 路径
-import type { EnvId } from "@/bindings"
+import type { EnvId, ServerAsset } from "@/bindings"
 
 /** 一份总 Skill 的编译目录：~/.cloudlink/compiled/<环境>/<Agent>/cloudlink-servers，WSL 写成 wsl-<发行版>（3.5） */
 export function compiledDir(dataDir: string, envId: EnvId, agentKey: string): string {
@@ -29,4 +29,52 @@ export const isUnderMnt = (path: string) => /^\/mnt\/[a-z]\//i.test(path.trim())
 export function mntToWindows(path: string): string | null {
   const m = /^\/mnt\/([a-z])\/(.*)$/i.exec(path.trim())
   return m ? `${m[1].toUpperCase()}:\\${m[2].replace(/\//g, "\\")}` : null
+}
+
+// eslint-disable-next-line no-control-regex
+const HAS_CONTROL_CHAR = /[\x00-\x1f\x7f]/
+const VALID_WSL_DISTRO = /^[A-Za-z0-9._-]+$/
+
+/**
+ * P18：将各运行环境的私钥路径安全解析为 Windows 宿主机可在资源管理器中定位的路径；
+ * 含控制字符、路径穿越（..）或无可用宿主机路径时返回 null（调用方隐藏定位按钮）。
+ */
+export function keyHostPath(path: string, envId: EnvId, envHome?: string): string | null {
+  if (HAS_CONTROL_CHAR.test(path)) return null
+  let raw = path.trim()
+  if (!raw) return null
+  if (envId === "windows") {
+    if ((raw.startsWith("~/") || raw.startsWith("~\\")) && envHome?.trim()) {
+      raw = `${envHome.trim().replace(/[\\/]+$/, "")}\\${raw.slice(2)}`
+    }
+    const normalized = raw.replace(/\//g, "\\")
+    if (!(/^[A-Za-z]:\\/.test(normalized) || /^\\\\[^\\]+\\[^\\]+/.test(normalized))) return null
+    if (normalized.split("\\").includes("..")) return null
+    return normalized
+  }
+  if (envId.startsWith("wsl:")) {
+    const distro = envId.slice(4)
+    if (!distro || !VALID_WSL_DISTRO.test(distro)) return null
+    if (raw.startsWith("~/") && envHome?.trim()) {
+      raw = `${envHome.trim().replace(/\/+$/, "")}/${raw.slice(2)}`
+    }
+    if (raw.includes("\\") || raw.includes(":")) return null
+    if (raw.split("/").includes("..")) return null
+    if (isUnderMnt(raw)) return mntToWindows(raw)
+    if (!raw.startsWith("/")) return null
+    const rel = raw.replace(/^\/+/, "").replace(/\//g, "\\")
+    return rel ? `\\\\wsl.localhost\\${distro}\\${rel}` : null
+  }
+  return null
+}
+
+/** P18：生成详情页「复制 SSH 命令」文本；优先带 Windows 私钥的独立直连命令，否则回退 `ssh <alias>` */
+export function sshDirectCommand(asset: ServerAsset): string {
+  const c = asset.connection
+  const winKey = c.auth?.identityFile.windows?.trim()
+  if (c.source === "managed" && c.auth?.method === "key" && winKey && c.host && c.user) {
+    const portArg = c.port && c.port !== 22 ? ` -p ${c.port}` : ""
+    return `ssh -i "${winKey}"${portArg} ${c.user}@${c.host}`
+  }
+  return `ssh ${c.sshAlias}`
 }

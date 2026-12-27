@@ -52,12 +52,12 @@ function ServerProfileDialog({ asset, onClose }: { asset: ServerAsset; onClose: 
         {error && <SaveErrorAlert error={error} onRetry={save} />}
         <BasicProfileFields />
         <SitesField />
-        <div className="overflow-hidden rounded-[10px] border border-line">
+        <div className="overflow-hidden rounded-list border border-line bg-card">
           <FoldRow label={copy.detail.more} hint={copy.detail.editor.otherInfoHint} plain>
             <div className="p-3"><OtherFields /></div>
           </FoldRow>
         </div>
-        <div className="overflow-hidden rounded-[10px] border border-line">
+        <div className="overflow-hidden rounded-list border border-line bg-card">
           <FoldRow label={copy.detail.groups.probed} hint={copy.detail.editor.inventorySummary(services.length, paths.length)} open={inventoryOpen} onOpenChange={setInventoryOpen} plain>
             <div className="flex flex-col gap-4 p-3">
               <p className="text-xs text-muted-foreground">{copy.detail.editor.inventoryHint}</p>

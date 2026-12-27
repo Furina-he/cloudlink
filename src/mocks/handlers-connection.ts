@@ -49,7 +49,21 @@ function authResult(run: Run): SshError | null {
   if (c.source === "imported") return null
   const alias = run.alias
   if (c.user === "bad") return { id: "auth-failed", params: { alias } }
-  if (c.auth.method === "password" && run.req.password === "wrong") return { id: "password-rejected", params: { alias } }
+  if (c.auth.method === "password") {
+    if (run.req.password === "wrong") return { id: "password-rejected", params: { alias } }
+    if (!run.req.password) {
+      const saved = run.req.assetId ? serverById(run.req.assetId) : undefined
+      const targetOk =
+        saved &&
+        saved.connection.source === "managed" &&
+        saved.connection.host === c.host &&
+        saved.connection.port === c.port &&
+        saved.connection.user === c.user &&
+        saved.connection.auth?.method === "password" &&
+        db.passwords.has(saved.id)
+      if (!targetOk) return { id: "password-rejected", params: { alias } }
+    }
+  }
   if (c.auth.method === "key") return keyError(run)
   return null
 }
@@ -157,9 +171,16 @@ function cancelTest(testId: string) {
 
 function setPassword(assetId: string, password: string | null) {
   const asset = serverById(assetId)
+  if (asset.connection.source !== "managed" || !asset.connection.auth) return fail("settings-invalid")
   if (password) db.passwords.set(assetId, password)
   else db.passwords.delete(assetId)
-  if (asset.connection.auth) asset.connection.auth.passwordSaved = !!password
+  asset.connection.auth.passwordSaved = !!password
+}
+
+function getSavedPassword(assetId: string): string | null {
+  const asset = serverById(assetId)
+  if (asset.connection.source !== "managed") return null
+  return db.passwords.get(assetId) ?? null
 }
 
 /** 改用密钥登录（F-108 AC1）：生成 ed25519、安装公钥、切换为私钥文件并重新测试 */
@@ -218,6 +239,7 @@ export const connectionHandlers: Record<string, (a: Args) => unknown> = {
   cancel_connection_test: (a) => cancelTest(a.testId as string),
   trust_host_key: (a) => trustHostKey(a.testId as string, a.fingerprint as string),
   set_password: (a) => setPassword(a.assetId as string, a.password as string | null),
+  get_saved_password: (a) => getSavedPassword(a.assetId as string),
   convert_to_key_auth: (a) => convertToKey(a.assetId as string),
   copy_key_to_wsl: (a) => copyKeyToWsl(a.req as { source: string; envId: EnvId }),
   copy_key_to_ssh_dir: (a) => copyKeyToSshDir(a.req as { source: string; envId: EnvId }),

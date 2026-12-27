@@ -40,24 +40,28 @@ export function ListGroup({
   )
 }
 
-/** 一行设置。block：控件换到说明下面占满整行（多行文本、列表）；warn：需要处理的问题行 */
+/** 一行设置。block：控件换到说明下面占满整行（多行文本、列表）；warn：需要处理的问题行；shrinkValue：右侧为长等宽值时优先收缩右侧并保持左侧标题单行 */
 export function PrefRow({
   label,
   labelFor,
   labelId,
   hint,
+  hintId,
   children,
   block,
   warn,
+  shrinkValue,
   className,
 }: {
   label: ReactNode
   labelFor?: string
   labelId?: string
   hint?: ReactNode
+  hintId?: string
   children?: ReactNode
   block?: boolean
   warn?: boolean
+  shrinkValue?: boolean
   className?: string
 }) {
   const Label = labelFor ? "label" : "span"
@@ -71,17 +75,27 @@ export function PrefRow({
         className
       )}
     >
-      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <div className={cn("flex min-w-0 flex-col gap-0.5", shrinkValue && !block ? "shrink-0" : "flex-1")}>
         <Label htmlFor={labelFor} id={labelId} className={cn("text-[13px] font-medium", warn && "text-warning")}>
           {label}
         </Label>
-        {hint && <span className="text-xs leading-normal text-muted-foreground">{hint}</span>}
+        {hint && (
+          <span id={hintId} className="text-xs leading-normal text-muted-foreground">
+            {hint}
+          </span>
+        )}
       </div>
       {children !== undefined && (
         <div
           className={cn(
             "min-w-0",
-            block ? "w-full" : cn("flex shrink-0 items-center gap-2", multiLine && "pt-0.5")
+            block
+              ? "w-full"
+              : cn(
+                  "flex items-center gap-2",
+                  shrinkValue ? "flex-1 justify-end" : "shrink-0",
+                  multiLine && "pt-0.5"
+                )
           )}
         >
           {children}
@@ -96,6 +110,7 @@ export function PrefRow({
  * 展开的内容是同一张卡里接着往下的行；默认收起。展开后把它滚进视野（对话框里内容会被底栏挡住）
  */
 export function FoldRow({
+  id,
   label,
   hint,
   children,
@@ -105,6 +120,7 @@ export function FoldRow({
   plain,
   triggerTestId,
 }: {
+  id?: string
   label: ReactNode
   hint?: ReactNode
   children: ReactNode
@@ -118,6 +134,7 @@ export function FoldRow({
   const ref = useRef<HTMLDivElement>(null)
   return (
     <Collapsible
+      id={id}
       ref={ref}
       open={open}
       defaultOpen={defaultOpen}

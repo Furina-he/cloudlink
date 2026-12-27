@@ -69,7 +69,7 @@ function DialogContent({
             render={
               <Button
                 variant="ghost"
-                className="absolute top-2 right-2"
+                className={variant === "editor" ? "absolute top-3 right-3.5" : "absolute top-2 right-2"}
                 size="icon-sm"
               />
             }

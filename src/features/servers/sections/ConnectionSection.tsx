@@ -1,4 +1,5 @@
 import { LockIcon, TriangleAlertIcon } from "lucide-react"
+import type { ReactNode } from "react"
 
 import type { ServerAsset } from "@/bindings"
 import { CommandChip } from "@/components/app/CommandChip"
@@ -15,16 +16,19 @@ import { sortEnvs } from "../serverForm"
 
 const envList = (ids: string[]) => sortEnvs(ids).map(copy.env.long).join("、")
 
-/** 字段导出（F-105）：连接与监听端口默认关，镜像版本默认开。 */
-export function ExportSwitches({ untitled }: { untitled?: boolean }) {
-  return (
-    <div className="flex flex-col gap-3">
-      {!untitled && <span className="text-sm font-medium">{copy.connection.exportTitle}</span>}
+/** 字段导出（F-105，P18 统一为标准右对齐 PrefRow 开关）：连接与监听端口默认关，镜像版本默认开。 */
+export function ExportSwitches({ standalone }: { standalone?: boolean }) {
+  const rows = (
+    <>
       <ExportSwitch name="export.resolvedConnection" label={copy.connection.exportResolved} hint={copy.connection.exportResolvedHint} />
       <ExportSwitch name="export.listeningPorts" label={copy.connection.exportListening} hint={copy.connection.exportListeningHint} />
       <ExportSwitch name="export.image" label={copy.services.exportImage} hint={copy.services.exportImageHint} />
-    </div>
+    </>
   )
+  if (standalone) {
+    return <div className="divide-y divide-line-2 overflow-hidden rounded-list border border-line bg-card">{rows}</div>
+  }
+  return rows
 }
 
 /** 探测得到的监听端口，只读 */
@@ -114,29 +118,40 @@ export function ConnectionEditor({
   ctx,
   advancedOpen,
   onAdvancedChange,
+  testBar,
+  fieldsInert,
+  onPasswordCleared,
 }: {
   asset: ServerAsset
   ctx: AliasContext
   advancedOpen: boolean
   onAdvancedChange: (open: boolean) => void
+  testBar?: ReactNode
+  fieldsInert?: boolean
+  onPasswordCleared?: () => void
 }) {
   if (asset.connection.source === "imported") {
     return (
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3.5" inert={fieldsInert}>
         <ImportedConnection asset={asset} />
         {/* 对话框标题已经写明是在选「让 Agent 知道哪些」 */}
-        <ExportSwitches untitled />
+        <ExportSwitches standalone />
       </div>
     )
   }
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-3.5">
       <ResolvedMismatch asset={asset} />
-      <FieldGroup className="@container/field-group gap-4">
-        <ConnectionFields assetId={asset.id} />
-        <AdvancedFields open={advancedOpen} onOpenChange={onAdvancedChange} ctx={ctx}>
-          <ExportSwitches />
-        </AdvancedFields>
+      <FieldGroup className="@container/field-group gap-3">
+        <div className="flex flex-col gap-3" inert={fieldsInert}>
+          <ConnectionFields assetId={asset.id} onPasswordCleared={onPasswordCleared} />
+        </div>
+        {testBar}
+        <div inert={fieldsInert}>
+          <AdvancedFields open={advancedOpen} onOpenChange={onAdvancedChange} ctx={ctx}>
+            <ExportSwitches />
+          </AdvancedFields>
+        </div>
       </FieldGroup>
     </div>
   )

@@ -172,6 +172,7 @@ test.describe("检测更新", () => {
   test("AC4：探测进行中时「重启以更新」不可用并说明在等谁，探测结束后恢复；焦点落在「稍后」", async ({ page }) => {
     await ready(page, "?update=available")
     await openServer(page, "hk-edge")
+    await inspector(page).getByTestId("fold-probed").click()
     await inspector(page).getByRole("button", { name: "重新探测", exact: true }).click()
     await page.keyboard.press("Escape")
     await expect(page.getByRole("dialog", { name: /探测/ })).toHaveCount(0)

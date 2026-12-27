@@ -92,12 +92,11 @@ pub fn convert_to_key(
     })
 }
 
-/// 转换成功后切换认证方式。调用方随后要从凭据库删掉这台服务器的密码
+/// 转换成功后切换认证方式，并保留原有 `password_saved` 状态供桌面端按需脱敏查看（P18，F-108 AC3）
 pub fn apply_key_auth(auth: &mut AssetAuth, env: EnvId, identity_file: String) {
     auth.method = AuthMethod::Key;
     auth.identity_file.insert(env, identity_file);
     auth.generated_by_cloud_link = true;
-    auth.password_saved = false;
 }
 
 /// 把 Windows 上的私钥（和 `.pub`）复制到 WSL 发行版的 `~/.ssh/`。重名时加后缀，不覆盖已有文件。
@@ -280,7 +279,7 @@ mod tests {
         );
         assert_eq!(auth.method, AuthMethod::Key);
         assert!(auth.generated_by_cloud_link);
-        assert!(!auth.password_saved);
+        assert!(auth.password_saved);
         assert_eq!(
             auth.identity_file[&EnvId::windows()],
             r"C:\Users\me\.ssh\cloudlink_hk-edge"

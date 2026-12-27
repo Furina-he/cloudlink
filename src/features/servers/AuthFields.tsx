@@ -3,7 +3,7 @@ import { useState } from "react"
 import { Controller, useFormContext, useWatch } from "react-hook-form"
 
 import type { EnvId, KeyCheck } from "@/bindings"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { ListNote } from "@/components/app/SettingsList"
 import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group"
@@ -16,6 +16,7 @@ import { useAssetStore } from "@/stores/assets"
 import { serverActions } from "./actions"
 import { CopyKeyDialog, type CopyKeyRequest } from "./CopyKeyDialog"
 import { forgetKeyCheck, useKeyCheck } from "./keyCheck"
+import { PASSWORD_MASK } from "./SecretPasswordRow"
 import { sortEnvs } from "./serverForm"
 import { useAvailableEnvs } from "./useServerForm"
 import { ValidationError } from "./ValidationError"
@@ -70,9 +71,17 @@ function KeyStatus({ id, env, path, hideWslPermissions, onCopy }: { id: string; 
  * 私钥文件：每个写入的运行环境一行路径，带文件选择；WSL 的行可以「复制到 WSL」（F-108 AC4）。
  * compact（新建表单，PRD 6.5）：只留第一个运行环境的一行，WSL 的那一份添加后在详情里一键复制
  */
-function KeyRows({ compact }: { compact?: boolean }) {
+function KeyRows({
+  assetId,
+  compact,
+  onPasswordCleared,
+}: {
+  assetId?: string
+  compact?: boolean
+  onPasswordCleared?: () => void
+}) {
   const { control, getValues, setValue, formState: { errors } } = useFormContext<ServerFormValues>()
-  const definedIn = useWatch({ control, name: "connection.definedIn" })
+  const [definedIn, passwordSaved] = useWatch({ control, name: ["connection.definedIn", "connection.passwordSaved"] })
   const written = sortEnvs(
     useAvailableEnvs()
       .filter((e) => definedIn.includes(e.id))
@@ -98,6 +107,14 @@ function KeyRows({ compact }: { compact?: boolean }) {
   const copied = (env: EnvId, path: string) => {
     forgetKeyCheck(env, path)
     setKey(env, path)
+  }
+  const clearRetainedPassword = async () => {
+    if (!assetId) return
+    await serverActions.deletePassword(assetId)
+    const a = useAssetStore.getState().byId[assetId]
+    const next = (a?.type === "vps" && a.connection.auth?.passwordSaved) || false
+    setValue("connection.passwordSaved", next)
+    if (!next) onPasswordCleared?.()
   }
 
   return (
@@ -130,7 +147,7 @@ function KeyRows({ compact }: { compact?: boolean }) {
                       aria-label={copy.serverForm.keyLabel(copy.env.long(env))}
                       aria-invalid={!!error || undefined}
                       aria-describedby={mnt ? `${id}-mnt` : `${id}-check`}
-                      className="font-mono"
+                      className="font-mono text-[12.5px]"
                       spellCheck={false}
                       autoComplete="off"
                     />
@@ -164,30 +181,57 @@ function KeyRows({ compact }: { compact?: boolean }) {
       />
       <ValidationError error={error} />
       {compact && written.some((env) => env.startsWith("wsl:")) && <p className="text-xs text-muted-foreground">{copy.create.keyHint}</p>}
+      {assetId && !compact && passwordSaved && (
+        <div
+          className="flex items-center gap-2.5 rounded-lg bg-card-2 px-2.5 py-1.5 text-xs"
+          data-testid="retained-password-row"
+        >
+          <span className="font-medium text-fg-2">{copy.connection.retainedPassword}</span>
+          <span className="font-mono tracking-[0.06em] text-muted-foreground select-none">{PASSWORD_MASK}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="ml-auto"
+            data-testid="clear-retained-password-btn"
+            onClick={() => void clearRetainedPassword()}
+          >
+            {copy.connection.deletePassword}
+          </Button>
+        </div>
+      )}
       <CopyKeyDialog request={copyReq} onClose={() => setCopyReq(null)} onCopied={copied} />
     </FieldSet>
   )
 }
 
-/** ssh-agent：说明 + 各运行环境 ssh-add -l 检测到的密钥数 */
+/** ssh-agent：安静 card-2 说明 + 各运行环境 ssh-add -l 检测到的密钥数 */
 function AgentInfo() {
   const { control } = useFormContext<ServerFormValues>()
   const definedIn = useWatch({ control, name: "connection.definedIn" })
   const envs = useAvailableEnvs().filter((e) => definedIn.includes(e.id))
   return (
-    <div className="flex flex-col gap-1 text-sm">
-      <p className="text-muted-foreground">{copy.serverForm.agentHint}</p>
-      <ul className="flex flex-col gap-0.5 text-xs text-muted-foreground">
-        {envs.map((e) => (
-          <li key={e.id}>{copy.serverForm.agentKeys(copy.env.long(e.id), e.sshAgentKeys)}</li>
-        ))}
-      </ul>
+    <div className="flex flex-col gap-1 rounded-lg bg-card-2 px-3 py-2 text-xs text-muted-foreground">
+      <p>{copy.serverForm.agentHint}</p>
+      {envs.length > 0 && (
+        <ul className="flex flex-col gap-0.5">
+          {envs.map((e) => (
+            <li key={e.id}>{copy.serverForm.agentKeys(copy.env.long(e.id), e.sshAgentKeys)}</li>
+          ))}
+        </ul>
+      )}
     </div>
   )
 }
 
-/** 密码（F-108）：只在这次请求里经 IPC 交给后端，存进系统凭据库；下方常驻提示 Agent 无法输入密码 */
-function PasswordField({ assetId }: { assetId?: string }) {
+/** 密码（F-108、P18）：只在这次请求里经 IPC 交给后端，存进系统凭据库；编辑态改用安静 card-2 ListNote */
+function PasswordField({
+  assetId,
+  onPasswordCleared,
+}: {
+  assetId?: string
+  onPasswordCleared?: () => void
+}) {
   const { register, control, setValue, formState: { errors } } = useFormContext<ServerFormValues>()
   const saved = useWatch({ control, name: "connection.passwordSaved" })
   const [show, setShow] = useState(false)
@@ -197,11 +241,13 @@ function PasswordField({ assetId }: { assetId?: string }) {
     if (!assetId) return
     await serverActions.deletePassword(assetId)
     const a = useAssetStore.getState().byId[assetId]
-    setValue("connection.passwordSaved", (a?.type === "vps" && a.connection.auth?.passwordSaved) || false)
+    const next = (a?.type === "vps" && a.connection.auth?.passwordSaved) || false
+    setValue("connection.passwordSaved", next)
+    if (!next) onPasswordCleared?.()
   }
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-2.5">
       <Field data-invalid={!!error || undefined}>
         <FieldLabel htmlFor="server-password">{copy.serverForm.password}</FieldLabel>
         <InputGroup>
@@ -224,7 +270,7 @@ function PasswordField({ assetId }: { assetId?: string }) {
           <FieldDescription id="server-password-saved" className="flex flex-wrap items-center gap-2">
             {copy.connection.passwordSaved}
             {assetId && (
-              <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={() => void removeSaved()}>
+              <Button type="button" variant="link" size="xs" className="h-auto p-0 text-xs text-signal" onClick={() => void removeSaved()}>
                 {copy.connection.deletePassword}
               </Button>
             )}
@@ -232,12 +278,10 @@ function PasswordField({ assetId }: { assetId?: string }) {
         )}
         <ValidationError error={error} />
       </Field>
-      {/* 新建时「连接并启用」会自动改用密钥（F-108 AC1），只给一句说明；已保存的服务器仍要提醒 Agent 无法输入密码 */}
       {assetId ? (
-        <Alert>
-          <TriangleAlertIcon className="text-warning!" />
-          <AlertDescription>{copy.serverForm.passwordAlert}</AlertDescription>
-        </Alert>
+        <div className="overflow-hidden rounded-lg">
+          <ListNote icon={<InfoIcon aria-hidden />}>{copy.serverForm.passwordAlert}</ListNote>
+        </div>
       ) : (
         <p className="text-xs text-muted-foreground">{copy.create.passwordHint}</p>
       )}
@@ -246,10 +290,18 @@ function PasswordField({ assetId }: { assetId?: string }) {
 }
 
 /** 认证方式下面随之变化的字段 */
-export function AuthFields({ assetId, compact }: { assetId?: string; compact?: boolean }) {
+export function AuthFields({
+  assetId,
+  compact,
+  onPasswordCleared,
+}: {
+  assetId?: string
+  compact?: boolean
+  onPasswordCleared?: () => void
+}) {
   const { control } = useFormContext<ServerFormValues>()
   const method = useWatch({ control, name: "connection.method" })
-  if (method === "key") return <KeyRows compact={compact} />
+  if (method === "key") return <KeyRows assetId={assetId} compact={compact} onPasswordCleared={onPasswordCleared} />
   if (method === "agent") return <AgentInfo />
-  return <PasswordField assetId={assetId} />
+  return <PasswordField assetId={assetId} onPasswordCleared={onPasswordCleared} />
 }

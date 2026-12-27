@@ -2736,3 +2736,255 @@ fn direct_url_vault_failure_preserves_original_and_does_not_log_success() {
     assert!(!f.backend.reset_remote_direct_url(&client.id).unwrap().hub_sync_pending);
     assert_ne!(before, active());
 }
+
+#[test]
+fn p18_managed_password_retention_private_read_endpoint_invalidation_and_zero_leak() {
+    let fixture = RevisionFixture::new();
+    let saved = fixture.save_password_server();
+    let secret_v1 = "p18-secret-pass-01";
+    fixture
+        .backend
+        .set_password(saved.id(), Some(secret_v1.into()))
+        .unwrap();
+
+    // 1. Private read succeeds outside DB/mutation locks (asserted by RevisionCredentialStore::get)
+    // and emits zero activity records or plaintext.
+    let before_activity = fixture
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 50,
+            kinds: None,
+            asset_id: None,
+        })
+        .unwrap()
+        .len();
+    assert_eq!(
+        fixture.backend.get_saved_password(saved.id()).unwrap().as_deref(),
+        Some(secret_v1)
+    );
+    let after_activity = fixture
+        .backend
+        .list_activity(ActivityQuery {
+            before: None,
+            limit: 50,
+            kinds: None,
+            asset_id: None,
+        })
+        .unwrap();
+    assert_eq!(after_activity.len(), before_activity);
+    assert!(!serde_json::to_string(&after_activity).unwrap().contains(secret_v1));
+
+    // 2. Changing alias, proxy_jump, identity_file, or switching Password -> Key with unchanged
+    // (host, port, user) retains password_saved == true and the vault revision.
+    let current = fixture.backend.database().unwrap().require_asset(saved.id()).unwrap();
+    let mut to_key = server_input(current.as_server().unwrap(), Some(saved.id()));
+    let ConnectionInput::Managed {
+        ssh_alias,
+        auth,
+        proxy_jump,
+        defined_in,
+        ..
+    } = &mut to_key.connection
+    else {
+        unreachable!()
+    };
+    *ssh_alias = "dev-box-p18".into();
+    *proxy_jump = Some("bastion".into());
+    *defined_in = vec![EnvId::windows()];
+    auth.method = AuthMethod::Key;
+    auth.identity_file
+        .insert(EnvId::windows(), r"C:\Users\me\.ssh\cloudlink_dev-box-p18".into());
+    let switched = fixture.backend.save_asset(AssetInput::Vps(to_key)).unwrap().asset;
+    assert_eq!(
+        switched.as_server().unwrap().connection.auth.as_ref().unwrap().method,
+        AuthMethod::Key
+    );
+    assert!(
+        switched
+            .as_server()
+            .unwrap()
+            .connection
+            .auth
+            .as_ref()
+            .unwrap()
+            .password_saved
+    );
+    assert_eq!(
+        fixture.backend.get_saved_password(saved.id()).unwrap().as_deref(),
+        Some(secret_v1)
+    );
+    // PasswordTargetChanged guard: Key auth must never pull saved password for SSH auth.
+    let key_input = server_input(switched.as_server().unwrap(), Some(saved.id())).connection;
+    assert_ipc(
+        crate::ssh::connect::saved_password_allowed(switched.as_server().unwrap(), &key_input),
+        IpcErrorId::PasswordTargetChanged,
+    );
+
+    // 3. set_password supports updating and clearing retained password on a Key-auth managed server.
+    let secret_v2 = "p18-updated-secret-02";
+    let old_key = fixture.reference(saved.id());
+    fixture
+        .backend
+        .set_password(saved.id(), Some(secret_v2.into()))
+        .unwrap();
+    let new_key = fixture.reference(saved.id());
+    assert_ne!(new_key, old_key);
+    assert!(fixture.value(&old_key).is_none());
+    assert_eq!(
+        fixture.backend.get_saved_password(saved.id()).unwrap().as_deref(),
+        Some(secret_v2)
+    );
+
+    // Skill preview and database asset serialization never leak plaintext password.
+    let preview = fixture
+        .backend
+        .preview_skill(crate::model::compile::PreviewRequest {
+            env_id: EnvId::windows(),
+            agent_key: "claude-code".into(),
+            asset: None,
+            config: None,
+        })
+        .unwrap();
+    assert!(preview.files.iter().all(|f| !f.content.contains(secret_v2)));
+    let stored = fixture.backend.database().unwrap().require_asset(saved.id()).unwrap();
+    assert!(!serde_json::to_string(&stored).unwrap().contains(secret_v2));
+
+    // Clear retained password via set_password(None).
+    fixture.backend.set_password(saved.id(), None).unwrap();
+    assert_eq!(fixture.backend.get_saved_password(saved.id()).unwrap(), None);
+    assert!(fixture.value(&new_key).is_none());
+    let cleared = fixture.backend.database().unwrap().require_asset(saved.id()).unwrap();
+    assert!(
+        !cleared
+            .as_server()
+            .unwrap()
+            .connection
+            .auth
+            .as_ref()
+            .unwrap()
+            .password_saved
+    );
+
+    // 4. Changing host, port, or user invalidates and cleans up the retained password.
+    for field in 0..3 {
+        let secret = format!("p18-endpoint-secret-{field}");
+        fixture.backend.set_password(saved.id(), Some(secret.clone())).unwrap();
+        let rev = fixture.reference(saved.id());
+        let cur = fixture.backend.database().unwrap().require_asset(saved.id()).unwrap();
+        let mut edit = server_input(cur.as_server().unwrap(), Some(saved.id()));
+        let ConnectionInput::Managed { host, port, user, .. } = &mut edit.connection else {
+            unreachable!()
+        };
+        match field {
+            0 => *host = "198.51.100.88".into(),
+            1 => *port = 2222,
+            _ => *user = "ops".into(),
+        }
+        let updated = fixture.backend.save_asset(AssetInput::Vps(edit)).unwrap().asset;
+        assert!(
+            !updated
+                .as_server()
+                .unwrap()
+                .connection
+                .auth
+                .as_ref()
+                .unwrap()
+                .password_saved
+        );
+        assert_eq!(fixture.backend.get_saved_password(saved.id()).unwrap(), None);
+        assert!(fixture.value(&rev).is_none());
+    }
+
+    // 5. Deleting the server removes its credential from the vault.
+    fixture
+        .backend
+        .set_password(saved.id(), Some("p18-delete-secret".into()))
+        .unwrap();
+    let delete_rev = fixture.reference(saved.id());
+    fixture.backend.delete_asset(saved.id(), false).unwrap();
+    assert!(fixture.value(&delete_rev).is_none());
+    assert_ipc(fixture.backend.get_saved_password(saved.id()), IpcErrorId::NotFound);
+
+    // 6. Imported server cannot save password and private read returns None.
+    let mut imported_server = crate::testkit::hk_edge();
+    imported_server.id = "ast_imported_p18".into();
+    imported_server.connection.source = ConnectionSource::Imported;
+    imported_server.connection.ssh_alias = "imported-p18".into();
+    imported_server.connection.host = None;
+    imported_server.connection.port = None;
+    imported_server.connection.user = None;
+    imported_server.connection.auth = None;
+    imported_server.connection.proxy_jump = None;
+    let imported = Asset::Vps(imported_server);
+    fixture.backend.database().unwrap().upsert_asset(&imported).unwrap();
+    assert_ipc(
+        fixture.backend.set_password(imported.id(), Some("nope".into())),
+        IpcErrorId::SettingsInvalid,
+    );
+    assert_eq!(fixture.backend.get_saved_password(imported.id()).unwrap(), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn p18_convert_to_key_auth_retains_saved_password_and_uses_cloudlink_key_path() {
+    let fixture = RevisionFixture::new();
+    let dir = fixture._temp.path();
+    let fake_cmd = dir.join("fake-ssh.cmd");
+    let fake_ps1 = dir.join("fake-ssh.ps1");
+    fs::write(
+        &fake_cmd,
+        "@powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0fake-ssh.ps1\"\r\n",
+    )
+    .unwrap();
+    fs::write(
+        &fake_ps1,
+        r#"if ($env:CLOUDLINK_SSH_ASKPASS -eq '1') {
+    $client = [Net.Sockets.TcpClient]::new('127.0.0.1', [int]$env:CLOUDLINK_ASKPASS_PORT)
+    $stream = $client.GetStream()
+    $token = [Text.Encoding]::ASCII.GetBytes($env:CLOUDLINK_ASKPASS_TOKEN + "`n")
+    $stream.Write($token, 0, $token.Length)
+    $reader = [IO.StreamReader]::new($stream)
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'received-password'), $reader.ReadToEnd())
+    $client.Dispose()
+}
+[Console]::Out.WriteLine('PRETTY_NAME="Ubuntu 24.04 LTS"')
+exit 0
+"#,
+    )
+    .unwrap();
+    fixture
+        .backend
+        .update_settings(SettingsPatch {
+            windows_ssh_path: Some(fake_cmd.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let saved = fixture.save_password_server();
+    let original_password = "p18-convert-secret";
+    fixture
+        .backend
+        .set_password(saved.id(), Some(original_password.into()))
+        .unwrap();
+    let converted = fixture.backend.convert_to_key_auth(saved.id()).unwrap();
+    let server = converted.as_server().unwrap();
+    let auth = server.connection.auth.as_ref().unwrap();
+    assert_eq!(auth.method, AuthMethod::Key);
+    assert!(auth.generated_by_cloud_link);
+    assert!(auth.password_saved, "P18 retains saved password after key conversion");
+    let win_key = auth.identity_file.get(&EnvId::windows()).unwrap();
+    assert!(
+        win_key.ends_with(&format!("cloudlink_{}", server.connection.ssh_alias)),
+        "expected ~/.ssh/cloudlink_<alias>, got {win_key}"
+    );
+    assert_eq!(
+        fixture.backend.get_saved_password(saved.id()).unwrap().as_deref(),
+        Some(original_password)
+    );
+    let key_input = server_input(server, Some(saved.id())).connection;
+    assert_ipc(
+        crate::ssh::connect::saved_password_allowed(server, &key_input),
+        IpcErrorId::PasswordTargetChanged,
+    );
+}

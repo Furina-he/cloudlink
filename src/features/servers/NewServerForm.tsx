@@ -16,7 +16,6 @@ import { useAgentOptions } from "@/features/agents/agentKeys"
 import { copy } from "@/lib/copy"
 import { deliveryOutcome, deliveryProblemsText } from "@/lib/deliveryFeedback"
 import { HOTKEY_OPTIONS, HOTKEYS, isAlertOpen, KEY_HINT } from "@/lib/hotkeys"
-import { ipc } from "@/lib/ipc"
 import { mntToWindows } from "@/lib/paths"
 import { selectCanDistribute, useAssetStore } from "@/stores/assets"
 import { NEW_KEY, useConnectionStore } from "@/stores/connection"
@@ -47,8 +46,8 @@ type Stage = "testing" | EnableStage
 const TEST_ENV: EnvId = "windows"
 
 /**
- * 添加 SSH 服务器（PRD 6.5 分支 A）：居中弹窗里填写，主按钮「连接并启用」一步到位——
- * 测试连接 → 第一次时问要不要加入 SSH 配置 → 保存 → 密码方式自动生成 ed25519 密钥、安装公钥并删除保存的密码（F-108 AC1、AC3）
+ * 添加 SSH 服务器（PRD 6.5 分支 A、P18）：居中弹窗里填写，主按钮「连接并启用」一步到位——
+ * 测试连接 → 第一次时问要不要加入 SSH 配置 → 保存 → 密码方式自动生成 ed25519 密钥、安装公钥并在系统凭据库保留原密码（F-108 AC1、AC3）
  * → 同步给全部已启用的 Agent（档位从只读巡检开始）→ 后台首次探测，然后关闭弹窗回到列表。
  * 表单里不选 Agent、不选档位（2026-11-10）：要改就在资源行的 Agent 图标组和档位菜单上改。
  * 点了「连接并启用」之后，弹窗切到连接过程（ConnectFlow）：逐步显示进度，指纹和加入 SSH 配置都就地确认，
@@ -124,7 +123,6 @@ export function NewServerForm() {
         setStage("converting")
         try {
           asset = (await useConnectionStore.getState().convertToKey(saved.id)) as ServerAsset
-          await ipc.setPassword(saved.id, null)
           await useAssetStore.getState().refresh()
         } catch {
           toast.add({ title: copy.create.keepPassword(saved.name), type: "warning" })

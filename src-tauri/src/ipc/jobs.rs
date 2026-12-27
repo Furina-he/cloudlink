@@ -684,7 +684,8 @@ impl Backend {
             });
             s.updated_at = crate::time::now_rfc3339();
             self.record_generated_key(asset_id, Path::new(&converted.identity_file))?;
-            self.database()?.replace_password_ref(&current, None)?;
+            // P18（F-108 AC3）：转免密密钥后保留系统凭据库中的原密码引用，不再清除。
+            self.database()?.upsert_asset_guarded(&current)?;
             self.write_managed_configs()?;
             self.publish_locked()?;
             current

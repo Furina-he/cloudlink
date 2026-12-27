@@ -77,7 +77,7 @@ function defaultStatus(assetId: string): ServerMonitorStatus {
 
 const HISTORY_LOOKBACK_MS = 7 * 86_400_000
 
-export function MonitorGroup({ asset }: { asset: ServerAsset }) {
+export function MonitorGroup({ asset, embedded = false }: { asset: ServerAsset; embedded?: boolean }) {
   const stored = useMonitorStore((s) => s.byAssetId[asset.id])
   const history = useMonitorStore((s) => s.historyByAssetId[asset.id])
   const busy = useMonitorStore((s) => s.busyByAssetId[asset.id])
@@ -300,150 +300,158 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
     ? (m.stageLabel[monitor.lastError.step] ?? monitor.lastError.step)
     : undefined
 
-  return (
+  const showZeroListenerNote =
+    !embedded ||
+    Boolean(monitor.installedVersion || monitor.lastError || sampleLine || monitor.historyPreserved)
+
+  const monitorBody = (
     <>
-      <ListGroup id="detail-monitor" title={m.groupTitle} action={headerAction}>
-        <PrefRow
-          label={
-            <span className="inline-flex items-center gap-1.5" data-testid="monitor-status-label">
-              <StatusDot tone={kindTone(kind)} />
-              <span>{statusText}</span>
-            </span>
-          }
-          hint={statusHint}
-        >
-          <div className="flex flex-wrap items-center justify-end gap-1.5">
-            {kind === "installing" && (
+      <PrefRow
+        label={
+          <span className="inline-flex items-center gap-1.5" data-testid="monitor-status-label">
+            <StatusDot tone={kindTone(kind)} />
+            <span>{embedded ? `${m.groupTitle} · ${statusText}` : statusText}</span>
+          </span>
+        }
+        hint={statusHint}
+      >
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          {embedded && (kind === "disabled" || kind === "running" || kind === "stale" || kind === "stopped") && headerAction}
+          {embedded && kind === "failed" && monitor.installedVersion && headerAction}
+          {kind === "installing" && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openInstall()}
+              data-testid="monitor-progress-btn"
+            >
+              <Spinner data-icon="inline-start" aria-hidden />
+              {m.dialog.viewProgress}
+            </Button>
+          )}
+          {kind === "disabled" && (
+            <Button
+              size="sm"
+              disabled={!verified || isBusy}
+              onClick={() => openInstall("system-preferred")}
+              data-testid="monitor-install-btn"
+            >
+              <ActivityIcon data-icon="inline-start" />
+              {m.actions.enable}
+            </Button>
+          )}
+          {(kind === "running" || kind === "stale") && (
+            <>
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => openInstall()}
-                data-testid="monitor-progress-btn"
+                disabled={!verified || isBusy}
+                onClick={() => void runSync()}
+                data-testid="monitor-sync-btn"
               >
-                <Spinner data-icon="inline-start" aria-hidden />
-                {m.dialog.viewProgress}
+                {busy === "sync" ? (
+                  <Spinner data-icon="inline-start" aria-hidden />
+                ) : (
+                  <DownloadIcon data-icon="inline-start" />
+                )}
+                {m.actions.sync}
               </Button>
-            )}
-            {kind === "disabled" && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={isBusy}
+                onClick={() => void runStop()}
+                data-testid="monitor-stop-btn"
+              >
+                {busy === "stop" && <Spinner data-icon="inline-start" aria-hidden />}
+                {m.actions.stop}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={isBusy}
+                onClick={() => setConfirmUninstall(true)}
+                data-testid="monitor-uninstall-btn"
+              >
+                {m.actions.uninstall}
+              </Button>
+            </>
+          )}
+          {kind === "stopped" && (
+            <>
+              <Button
+                size="sm"
+                disabled={!verified || isBusy}
+                onClick={() => openInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
+                data-testid="monitor-resume-btn"
+              >
+                {m.actions.resume}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={isBusy}
+                onClick={() => setConfirmUninstall(true)}
+                data-testid="monitor-uninstall-btn"
+              >
+                {m.actions.uninstall}
+              </Button>
+            </>
+          )}
+          {kind === "identity-mismatch" && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!verified || isBusy}
+              onClick={() => void runVerify(false)}
+              data-testid="monitor-verify-btn"
+            >
+              {busy === "verify" && <Spinner data-icon="inline-start" aria-hidden />}
+              {m.actions.reverifyConnection}
+            </Button>
+          )}
+          {(kind === "sync-delayed" || kind === "unverified-switch") && (
+            <>
+              <Button
+                size="sm"
+                disabled={!verified || isBusy}
+                onClick={() => void runVerify(true)}
+                data-testid="monitor-verify-btn"
+              >
+                {busy === "verify" || busy === "sync" ? (
+                  <Spinner data-icon="inline-start" aria-hidden />
+                ) : (
+                  <RefreshCwIcon data-icon="inline-start" />
+                )}
+                {m.actions.verify}
+              </Button>
+              {monitor.installedVersion && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!verified || isBusy}
+                  onClick={() => void runSnapshot()}
+                  data-testid="monitor-snapshot-fallback-btn"
+                >
+                  {busy === "snapshot" && <Spinner data-icon="inline-start" aria-hidden />}
+                  {m.actions.refreshSnapshot}
+                </Button>
+              )}
+            </>
+          )}
+          {kind === "failed" && (
+            <>
               <Button
                 size="sm"
                 disabled={!verified || isBusy}
                 onClick={() => openInstall("system-preferred")}
-                data-testid="monitor-install-btn"
+                data-testid="monitor-retry-btn"
               >
-                <ActivityIcon data-icon="inline-start" />
-                {m.actions.enable}
+                {m.actions.retry}
               </Button>
-            )}
-            {(kind === "running" || kind === "stale") && (
-              <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!verified || isBusy}
-                  onClick={() => void runSync()}
-                  data-testid="monitor-sync-btn"
-                >
-                  {busy === "sync" ? (
-                    <Spinner data-icon="inline-start" aria-hidden />
-                  ) : (
-                    <DownloadIcon data-icon="inline-start" />
-                  )}
-                  {m.actions.sync}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => void runStop()}
-                  data-testid="monitor-stop-btn"
-                >
-                  {busy === "stop" && <Spinner data-icon="inline-start" aria-hidden />}
-                  {m.actions.stop}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => setConfirmUninstall(true)}
-                  data-testid="monitor-uninstall-btn"
-                >
-                  {m.actions.uninstall}
-                </Button>
-              </>
-            )}
-            {kind === "stopped" && (
-              <>
-                <Button
-                  size="sm"
-                  disabled={!verified || isBusy}
-                  onClick={() => openInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
-                  data-testid="monitor-resume-btn"
-                >
-                  {m.actions.resume}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => setConfirmUninstall(true)}
-                  data-testid="monitor-uninstall-btn"
-                >
-                  {m.actions.uninstall}
-                </Button>
-              </>
-            )}
-            {kind === "identity-mismatch" && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!verified || isBusy}
-                onClick={() => void runVerify(false)}
-                data-testid="monitor-verify-btn"
-              >
-                {busy === "verify" && <Spinner data-icon="inline-start" aria-hidden />}
-                {m.actions.reverifyConnection}
-              </Button>
-            )}
-            {(kind === "sync-delayed" || kind === "unverified-switch") && (
-              <>
-                <Button
-                  size="sm"
-                  disabled={!verified || isBusy}
-                  onClick={() => void runVerify(true)}
-                  data-testid="monitor-verify-btn"
-                >
-                  {busy === "verify" || busy === "sync" ? (
-                    <Spinner data-icon="inline-start" aria-hidden />
-                  ) : (
-                    <RefreshCwIcon data-icon="inline-start" />
-                  )}
-                  {m.actions.verify}
-                </Button>
-                {monitor.installedVersion && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={!verified || isBusy}
-                    onClick={() => void runSnapshot()}
-                    data-testid="monitor-snapshot-fallback-btn"
-                  >
-                    {busy === "snapshot" && <Spinner data-icon="inline-start" aria-hidden />}
-                    {m.actions.refreshSnapshot}
-                  </Button>
-                )}
-              </>
-            )}
-            {kind === "failed" && (
-              <>
-                <Button
-                  size="sm"
-                  disabled={!verified || isBusy}
-                  onClick={() => openInstall("system-preferred")}
-                  data-testid="monitor-retry-btn"
-                >
-                  {m.actions.retry}
-                </Button>
+              {embedded && !monitor.installedVersion ? (
+                headerAction
+              ) : (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -454,202 +462,216 @@ export function MonitorGroup({ asset }: { asset: ServerAsset }) {
                   {busy === "snapshot" && <Spinner data-icon="inline-start" aria-hidden />}
                   {m.actions.refreshSnapshot}
                 </Button>
-              </>
-            )}
-          </div>
-        </PrefRow>
-
-        {monitor.lastError && (
-          <PrefRow
-            warn
-            label={
-              <span className="inline-flex items-center gap-1.5" data-testid="monitor-error-row">
-                <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
-                <span>
-                  {errStage ? `${errStage}：${m.error[monitor.lastError.code]}` : m.error[monitor.lastError.code]}
-                </span>
-              </span>
-            }
-            hint={
-              <span className="flex flex-col gap-0.5">
-                {diagReason && <span>{diagReason}</span>}
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {[
-                    monitor.lastError.code,
-                    monitor.lastError.durationMs != null && formatDuration(monitor.lastError.durationMs),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-              </span>
-            }
-          >
-            <div className="flex flex-wrap items-center justify-end gap-1.5">
-              {monitor.lastError.code === "permission-denied" && verified && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={isBusy}
-                  onClick={() => openInstall("user-only")}
-                  data-testid="monitor-install-user-btn"
-                >
-                  {m.actions.installUser}
-                </Button>
               )}
+            </>
+          )}
+        </div>
+      </PrefRow>
+
+      {monitor.lastError && (
+        <PrefRow
+          warn
+          label={
+            <span className="inline-flex items-center gap-1.5" data-testid="monitor-error-row">
+              <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden />
+              <span>
+                {errStage ? `${errStage}：${m.error[monitor.lastError.code]}` : m.error[monitor.lastError.code]}
+              </span>
+            </span>
+          }
+          hint={
+            <span className="flex flex-col gap-0.5">
+              {diagReason && <span>{diagReason}</span>}
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                {[
+                  monitor.lastError.code,
+                  monitor.lastError.durationMs != null && formatDuration(monitor.lastError.durationMs),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </span>
+          }
+        >
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {monitor.lastError.code === "permission-denied" && verified && (
               <Button
-                variant="ghost"
+                variant="secondary"
                 size="sm"
-                onClick={() => useUIStore.getState().setActivityLogOpen(true)}
-                data-testid="monitor-open-log-btn"
+                disabled={isBusy}
+                onClick={() => openInstall("user-only")}
+                data-testid="monitor-install-user-btn"
               >
-                {m.dialog.viewActivityLog}
+                {m.actions.installUser}
               </Button>
-            </div>
-          </PrefRow>
-        )}
-
-        {monitor.installedVersion && (
-          <>
-            <PrefRow
-              label={m.rows.runtime}
-              hint={
-                degradationNotes.length > 0 ? (
-                  <span className="flex flex-col gap-0.5">
-                    <span>{m.persistenceLabel[monitor.persistence]}</span>
-                    {degradationNotes.map((note) => (
-                      <span key={note} data-testid="monitor-degradation-note">
-                        {note}
-                      </span>
-                    ))}
-                  </span>
-                ) : (
-                  m.persistenceLabel[monitor.persistence]
-                )
-              }
-            >
-              <span className="text-xs text-fg-2" data-testid="monitor-scope-value">
-                {m.scopeLabel[monitor.serviceScope]}
-                {monitor.runningUser ? ` · ${monitor.runningUser}` : ""}
-              </span>
-            </PrefRow>
-            <PrefRow
-              label={m.rows.version}
-              hint={
-                upgradeAvailable && monitor.installedVersion && monitor.targetVersion
-                  ? m.upgradeRowHint(monitor.installedVersion, monitor.targetVersion)
-                  : undefined
-              }
-            >
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <span className="font-mono text-xs text-fg-2 tabular-nums" data-testid="monitor-version-value">
-                  {monitor.installedVersion}
-                  {monitor.arch ? ` · linux/${monitor.arch}` : ""}
-                </span>
-                {upgradeAvailable && monitor.targetVersion && verified && !isBusy && (
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() => openInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
-                    data-testid="monitor-upgrade-btn"
-                  >
-                    {m.upgradeAction(monitor.targetVersion)}
-                  </Button>
-                )}
-              </div>
-            </PrefRow>
-            <PrefRow label={m.rows.storage}>
-              <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-storage-value">
-                {m.storageSummary(
-                  formatBytes(monitor.storageBytes ?? 0),
-                  formatBytes(monitor.budgetBytes),
-                  monitor.retentionDays
-                )}
-              </span>
-            </PrefRow>
-            <PrefRow label={m.rows.retention} hint={m.retentionHint}>
-              <Select
-                value={retentionStr}
-                onValueChange={(val) => void runRetentionChange(val)}
-                disabled={!verified || isBusy || monitor.state !== "running"}
-              >
-                <SelectTrigger size="sm" className="min-w-24 text-xs" data-testid="monitor-retention-select">
-                  <SelectValue>{m.retentionDaysLabel(monitor.retentionDays || 30)}</SelectValue>
-                </SelectTrigger>
-                <SelectContent align="end">
-                  {m.retentionOptions.map((days) => (
-                    <SelectItem key={days} value={String(days)} data-testid={`monitor-retention-opt-${days}`}>
-                      {m.retentionDaysLabel(days)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </PrefRow>
-            {coverageSpanDays != null && (
-              <PrefRow label={m.rows.coverage}>
-                <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-coverage-value">
-                  {m.coverageSummary(m.coverageSpanDays(coverageSpanDays), syncedText)}
-                </span>
-              </PrefRow>
             )}
-            {coverage?.trimmedByBudget && (
-              <PrefRow
-                warn
-                label={
-                  <span className="inline-flex items-center gap-1.5" data-testid="monitor-budget-trimmed-row">
-                    <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden />
-                    <span>{m.budgetTrimmedNotice}</span>
-                  </span>
-                }
-              />
-            )}
-          </>
-        )}
-
-        {sampleLine && sample && (
-          <PrefRow
-            label={m.rows.latestSample}
-            hint={`${sample.source === "probe" ? m.sampleSourceProbe : m.sampleSourceSsh} · ${formatRelative(sample.collectedAt)}`}
-          >
-            <span className="font-mono text-xs text-fg-2 tabular-nums" data-testid="monitor-sample-value">
-              {sampleLine}
-            </span>
-          </PrefRow>
-        )}
-
-        {(recentEvents.length > 0 || recentGaps.length > 0) && (
-          <PrefRow
-            warn={recentEvents.some((e) => e.severity === "critical")}
-            label={m.rows.recentEvents}
-            hint={
-              latestEvent
-                ? `${m.eventKindLabel[latestEvent.kind]}（${latestEvent.subjectId}）· ${formatRelative(latestEvent.observedAt)}`
-                : undefined
-            }
-          >
-            <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-events-summary-value">
-              {m.eventSummary(recentEvents.length, recentGaps.length)}
-            </span>
-          </PrefRow>
-        )}
-
-        {monitor.state === "disabled" && monitor.historyPreserved && (
-          <PrefRow label={m.rows.history} hint={m.historyPreservedHint}>
             <Button
               variant="ghost"
               size="sm"
-              className="text-destructive hover:text-destructive"
-              disabled={!verified || isBusy}
-              onClick={() => setConfirmPurge(true)}
-              data-testid="monitor-purge-history-btn"
+              onClick={() => useUIStore.getState().setActivityLogOpen(true)}
+              data-testid="monitor-open-log-btn"
             >
-              <Trash2Icon data-icon="inline-start" />
-              {m.actions.purgeHistory}
+              {m.dialog.viewActivityLog}
             </Button>
-          </PrefRow>
-        )}
+          </div>
+        </PrefRow>
+      )}
 
-        <ListNote icon={<InfoIcon aria-hidden />}>{m.zeroListenerNote}</ListNote>
-      </ListGroup>
+      {monitor.installedVersion && (
+        <>
+          <PrefRow
+            label={m.rows.runtime}
+            hint={
+              degradationNotes.length > 0 ? (
+                <span className="flex flex-col gap-0.5">
+                  <span>{m.persistenceLabel[monitor.persistence]}</span>
+                  {degradationNotes.map((note) => (
+                    <span key={note} data-testid="monitor-degradation-note">
+                      {note}
+                    </span>
+                  ))}
+                </span>
+              ) : (
+                m.persistenceLabel[monitor.persistence]
+              )
+            }
+          >
+            <span className="text-xs text-fg-2" data-testid="monitor-scope-value">
+              {m.scopeLabel[monitor.serviceScope]}
+              {monitor.runningUser ? ` · ${monitor.runningUser}` : ""}
+            </span>
+          </PrefRow>
+          <PrefRow
+            label={m.rows.version}
+            hint={
+              upgradeAvailable && monitor.installedVersion && monitor.targetVersion
+                ? m.upgradeRowHint(monitor.installedVersion, monitor.targetVersion)
+                : undefined
+            }
+          >
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <span className="font-mono text-xs text-fg-2 tabular-nums" data-testid="monitor-version-value">
+                {monitor.installedVersion}
+                {monitor.arch ? ` · linux/${monitor.arch}` : ""}
+              </span>
+              {upgradeAvailable && monitor.targetVersion && verified && !isBusy && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => openInstall(monitor.serviceScope === "user" ? "user-only" : "system-preferred")}
+                  data-testid="monitor-upgrade-btn"
+                >
+                  {m.upgradeAction(monitor.targetVersion)}
+                </Button>
+              )}
+            </div>
+          </PrefRow>
+          <PrefRow label={m.rows.storage}>
+            <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-storage-value">
+              {m.storageSummary(
+                formatBytes(monitor.storageBytes ?? 0),
+                formatBytes(monitor.budgetBytes),
+                monitor.retentionDays
+              )}
+            </span>
+          </PrefRow>
+          <PrefRow label={m.rows.retention} hint={m.retentionHint}>
+            <Select
+              value={retentionStr}
+              onValueChange={(val) => void runRetentionChange(val)}
+              disabled={!verified || isBusy || monitor.state !== "running"}
+            >
+              <SelectTrigger size="sm" className="min-w-24 text-xs" data-testid="monitor-retention-select">
+                <SelectValue>{m.retentionDaysLabel(monitor.retentionDays || 30)}</SelectValue>
+              </SelectTrigger>
+              <SelectContent align="end">
+                {m.retentionOptions.map((days) => (
+                  <SelectItem key={days} value={String(days)} data-testid={`monitor-retention-opt-${days}`}>
+                    {m.retentionDaysLabel(days)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </PrefRow>
+          {coverageSpanDays != null && (
+            <PrefRow label={m.rows.coverage}>
+              <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-coverage-value">
+                {m.coverageSummary(m.coverageSpanDays(coverageSpanDays), syncedText)}
+              </span>
+            </PrefRow>
+          )}
+          {coverage?.trimmedByBudget && (
+            <PrefRow
+              warn
+              label={
+                <span className="inline-flex items-center gap-1.5" data-testid="monitor-budget-trimmed-row">
+                  <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden />
+                  <span>{m.budgetTrimmedNotice}</span>
+                </span>
+              }
+            />
+          )}
+        </>
+      )}
+
+      {sampleLine && sample && (
+        <PrefRow
+          label={m.rows.latestSample}
+          hint={`${sample.source === "probe" ? m.sampleSourceProbe : m.sampleSourceSsh} · ${formatRelative(sample.collectedAt)}`}
+        >
+          <span className="font-mono text-xs text-fg-2 tabular-nums" data-testid="monitor-sample-value">
+            {sampleLine}
+          </span>
+        </PrefRow>
+      )}
+
+      {(recentEvents.length > 0 || recentGaps.length > 0) && (
+        <PrefRow
+          warn={recentEvents.some((e) => e.severity === "critical")}
+          label={m.rows.recentEvents}
+          hint={
+            latestEvent
+              ? `${m.eventKindLabel[latestEvent.kind]}（${latestEvent.subjectId}）· ${formatRelative(latestEvent.observedAt)}`
+              : undefined
+          }
+        >
+          <span className="text-xs text-fg-2 tabular-nums" data-testid="monitor-events-summary-value">
+            {m.eventSummary(recentEvents.length, recentGaps.length)}
+          </span>
+        </PrefRow>
+      )}
+
+      {monitor.state === "disabled" && monitor.historyPreserved && (
+        <PrefRow label={m.rows.history} hint={m.historyPreservedHint}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-destructive hover:text-destructive"
+            disabled={!verified || isBusy}
+            onClick={() => setConfirmPurge(true)}
+            data-testid="monitor-purge-history-btn"
+          >
+            <Trash2Icon data-icon="inline-start" />
+            {m.actions.purgeHistory}
+          </Button>
+        </PrefRow>
+      )}
+
+      {showZeroListenerNote && <ListNote icon={<InfoIcon aria-hidden />}>{m.zeroListenerNote}</ListNote>}
+    </>
+  )
+
+  return (
+    <>
+      {embedded ? (
+        <div id="detail-monitor" className="divide-y divide-line-2">
+          {monitorBody}
+        </div>
+      ) : (
+        <ListGroup id="detail-monitor" title={m.groupTitle} action={headerAction}>
+          {monitorBody}
+        </ListGroup>
+      )}
 
       <AlertDialog open={confirmUninstall} onOpenChange={setConfirmUninstall}>
         <AlertDialogContent>

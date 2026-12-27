@@ -27,6 +27,18 @@ function buildConnection(input: ConnectionInput, saved: ServerAsset | undefined)
   const verified = unchanged ? saved.connection.verified : passed ? { ok: true, at: passed.at, envIds: [passed.envId] } : null
   if (input.source === "imported") return { ...saved!.connection, verified }
   const keyFiles = Object.values(input.auth.identityFile).filter(Boolean) as string[]
+  const sameEndpoint =
+    !!saved &&
+    saved.connection.source === "managed" &&
+    saved.connection.host === input.host &&
+    saved.connection.port === input.port &&
+    saved.connection.user === input.user
+  if (saved && !sameEndpoint) db.passwords.delete(saved.id)
+  const generated =
+    (!!saved?.connection.auth?.generatedByCloudLink &&
+      saved.connection.auth.method === input.auth.method &&
+      JSON.stringify(saved.connection.auth.identityFile) === JSON.stringify(input.auth.identityFile)) ||
+    keyFiles.some((k) => db.cloudlinkKeys.has(k))
   return {
     source: "managed",
     sshAlias: input.sshAlias,
@@ -37,8 +49,8 @@ function buildConnection(input: ConnectionInput, saved: ServerAsset | undefined)
     definedIn: input.definedIn,
     auth: {
       ...input.auth,
-      generatedByCloudLink: keyFiles.some((k) => db.cloudlinkKeys.has(k)),
-      passwordSaved: !!saved && db.passwords.has(saved.id),
+      generatedByCloudLink: generated,
+      passwordSaved: !!saved && sameEndpoint && db.passwords.has(saved.id),
     },
     // 与 Rust build_asset 一致：参数未变时保留已解析的事实，改资料/标题不刷新连接快照。
     resolved: unchanged ? saved.connection.resolved : { hostname: input.host, user: input.user, port: input.port, proxyJump: input.proxyJump, resolvedAt: now() },

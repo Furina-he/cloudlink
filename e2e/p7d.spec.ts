@@ -159,7 +159,7 @@ const SCREENS: { name: string; query?: string; open: (page: Page) => Promise<voi
     name: "16-detail-probed-open",
     open: async (page) => {
       await openServer(page, "hk-edge")
-      await inspector(page).getByRole("button", { name: /^探测结果/ }).click()
+      await inspector(page).getByTestId("fold-probed").click()
       await expect(inspector(page).getByRole("table")).toBeVisible()
       await page.waitForTimeout(500)
     },
@@ -168,6 +168,7 @@ const SCREENS: { name: string; query?: string; open: (page: Page) => Promise<voi
     name: "17-probe-updated",
     open: async (page) => {
       await openServer(page, "hk-edge")
+      await inspector(page).getByTestId("fold-probed").click()
       await inspector(page).getByRole("button", { name: "重新探测", exact: true }).click()
       await expect(page.getByRole("dialog", { name: /探测/ }).getByText(/已更新 \d+ 处/)).toBeVisible({ timeout: 10_000 })
     },
@@ -176,6 +177,7 @@ const SCREENS: { name: string; query?: string; open: (page: Page) => Promise<voi
     name: "18-probe-failed",
     open: async (page) => {
       await openServer(page, "sg-db")
+      await inspector(page).getByTestId("fold-probed").click()
       await inspector(page).getByRole("button", { name: "重新探测", exact: true }).click()
       await expect(page.getByRole("dialog", { name: /探测/ }).getByText(/还不认识 sg-db 的主机密钥/)).toBeVisible({ timeout: 10_000 })
     },

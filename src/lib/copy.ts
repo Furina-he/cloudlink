@@ -1050,12 +1050,12 @@ export const copy = {
     aliasChangedHint: "修改别名后，已有命令和脚本也要相应调整。",
     defaultName: (n: number) => `服务器 ${n}`,
     nameFallback: (name: string) => `留空将使用“${name}”`,
-    advancedHint: "SSH 别名、跳板机、在哪些运行环境里可用",
+    advancedHint: "SSH 别名、跳板机与运行环境",
     footHint: "添加后先是确认变更，并同步给全部 Agent",
     connectEnable: "连接并启用",
     working: "正在添加…",
     saveOnly: "仅保存（暂不启用）",
-    passwordHint: "只用这一次。连接后换成免密密钥，密码不会保存。",
+    passwordHint: "自动配免密密钥，原密码留在系统凭据库供查看。",
     keyHint: "WSL 里的 Agent 也要用它时，添加后可以一键复制过去。",
     /** 添加成功的提示条。名称以英文或数字结尾时后面留一个空格 */
     added: (name: string, dirs: number) =>
@@ -1125,7 +1125,7 @@ export const copy = {
       leave: "修改尚未保存，是否放弃？",
       failed: "修改未保存，输入仍保留在这里，请重试。",
       saving: "正在保存…",
-      connectionHint: "连接改动后需要重新验证",
+      connectionHint: "修改后需重新测试",
     },
     rename: {
       label: (name: string) => `重命名 ${name}`,
@@ -1137,6 +1137,7 @@ export const copy = {
     },
     groups: {
       permission: "Agent 权限",
+      server: "服务器",
       connection: "连接",
       account: "账号",
       repos: "仓库",
@@ -1172,9 +1173,11 @@ export const copy = {
       sharedUnavailableHint: (names: string) => `${names} 共用同一目录；只有明确选择的交集会写入，其他选择没有改变。`,
       sharedPendingMissing: (sharedNames: string, missingNames: string) =>
         `${sharedNames} 共用同一目录；尚未选择 ${missingNames}，该共用目录暂未写入此资源，其他目录的选择不变。`,
+      connectionInfo: "连接信息",
       sshHost: "SSH Host",
       address: "地址",
       auth: "登录方式",
+      envKey: (env: string) => `${env} 私钥`,
       jump: "跳板机",
       definedIn: "写入的运行环境",
       name: "名称",
@@ -1192,6 +1195,21 @@ export const copy = {
       notesHint: "这里的修改仅保存在本机。要更新 Agent 使用的经验，请编辑共享记忆。",
     },
     authMethod: { password: "密码", key: "私钥", agent: "ssh-agent" },
+    authMethodDetail: {
+      keyGenerated: "私钥 · CloudLink 生成",
+      keyCustom: "私钥 · 自选",
+    },
+    copyPath: "复制路径",
+    copyKeyPath: (label: string) => `复制 ${label}`,
+    keyPathCopied: "已复制路径",
+    revealKeyPath: (label: string) => `在文件夹中显示 ${label}`,
+    copySshCommand: "复制 SSH 命令",
+    sshCommandCopied: "已复制 SSH 命令",
+    copyPassword: "复制密码",
+    passwordCopied: "已复制密码",
+    passwordCopyFailed: "复制密码未完成，请重试。",
+    passwordMissing: "系统凭据库中未找到已保存的密码",
+    showPasswordTip: "显示密码（15 秒后自动隐藏）",
     /** 折叠行（PRD 6.4）：默认收起，副行写摘要 */
     more: "更多信息",
     moreEmpty: "标签、云厂商、地域、笔记",
@@ -1340,18 +1358,20 @@ export const copy = {
       "还没有解析结果。下次探测时，CloudLink 会用 ssh -G 读取这个别名的生效配置。",
     resolvedAt: (rel: string) => `解析于${rel}`,
     advanced: "高级",
+    advancedEditHint: "SSH 别名、跳板机、运行环境与导出",
     advancedSummary: (alias: string) =>
       `别名 ${alias || "（未填写）"} · 跳板机 · 运行环境`,
     exportTitle: "让 Agent 知道哪些连接信息",
-    exportResolved: "告诉 Agent 地址、用户和端口",
-    exportResolvedHint: "默认不告诉。Agent 用别名就能连接，一般不需要知道这些。",
-    exportListening: "告诉 Agent 监听端口",
-    exportListeningHint: "默认不告诉。打开后，Agent 能看到这台服务器在监听哪些地址和端口。",
+    exportResolved: "导出连接地址",
+    exportResolvedHint: "允许将 IP、端口和用户写入 Skill",
+    exportListening: "导出监听端口",
+    exportListeningHint: "允许将探测到的监听端口写入 Skill",
     listening: "监听端口",
     listeningEmpty: "还没有监听端口数据，探测后显示。",
-    passwordSaved: "密码已保存在系统凭据库",
-    deletePassword: "删除保存的密码",
-    passwordDeleted: "已删除保存的密码",
+    passwordSaved: "已保存在系统凭据库",
+    retainedPassword: "保留的原密码",
+    deletePassword: "清除",
+    passwordDeleted: "已清除保存的密码",
     mismatchTitle: "ssh 生效的配置和录入的不一致",
     mismatch: (fields: string) =>
       `ssh -G 读到的 ${fields} 和这里录入的不同，可能被 ~/.ssh/config 里更靠前的规则覆盖了。到设置的「SSH 配置」确认它已生效，或者调整那条规则。`,
@@ -1374,20 +1394,19 @@ export const copy = {
     agentKeys: (env: string, n: number | null) =>
       n === null ? `${env}：ssh-agent 不可用` : `${env}：检测到 ${n} 把密钥`,
     password: "密码",
-    passwordKeep: "已保存，留空则不修改",
+    passwordKeep: "已保存，留空不修改",
     showPassword: "显示密码",
     hidePassword: "隐藏密码",
-    passwordAlert:
-      "Agent 无法输入密码。测试连接通过后，可以一键改用密钥登录，否则这台服务器不能分发。",
+    passwordAlert: "仅密码认证时 Agent 无法直接连接，测试通过后可一键转免密密钥。",
     env: "环境",
     alias: "别名",
     aliasHint:
       "Agent 用 ssh <别名> 连接。只能有字母、数字、点、下划线和连字符。",
     proxyJump: "跳板机",
-    proxyJumpHint: "要先经过另一台服务器才能连上时选它。",
+    proxyJumpHint: "留空为直连。",
     proxyJumpPlaceholder: "选择或输入别名",
-    envs: "在哪些运行环境里可用",
-    envsHint: "Agent 在勾选的运行环境里才能用别名连上这台服务器。",
+    envs: "可用运行环境",
+    envsHint: "勾选后，这些环境中的 Agent 可用别名连接。",
     cancel: "取消",
     undo: "撤销",
     save: "保存",
@@ -1402,6 +1421,7 @@ export const copy = {
 
   test: {
     button: "测试连接",
+    idleHint: "保存前可先测试当前连接",
     cancel: "取消",
     undo: "撤销",
     running: "正在连接…",
@@ -1550,8 +1570,8 @@ export const copy = {
 
   convertKey: {
     running: "正在生成密钥并安装公钥…",
-    done: (alias: string) => `${alias} 已改用密钥登录，测试连接通过`,
-    deletePassword: "删除保存的密码",
+    done: (alias: string) => `${alias} 已改用密钥登录，原密码仍保留供查看`,
+    deletePassword: "清除原密码",
     needSave: "改用密钥登录前会先保存这台服务器。",
   },
 
@@ -1651,7 +1671,7 @@ export const copy = {
     empty:
       "还没有服务。探测会自动采集 Docker 容器和 systemd 服务，也可以手动添加。",
     exportImage: "导出镜像版本",
-    exportImageHint: "关闭后，Agent 看不到镜像名和版本。",
+    exportImageHint: "允许将容器镜像版本写入 Skill",
   },
 
   serviceDialog: {

@@ -90,6 +90,7 @@ impl Backend {
                             }
                         }
                         let same = old.is_some_and(|s| connection_matches(&s.connection, &input.connection));
+                        let same_endpoint = old.is_some_and(|s| endpoint_matches(&s.connection, &input.connection));
                         let generated = old.and_then(|s| s.connection.auth.as_ref()).is_some_and(|old_auth| {
                             old_auth.generated_by_cloud_link
                                 && old_auth.identity_file == auth.identity_file
@@ -112,7 +113,7 @@ impl Backend {
                                 password_saved: old
                                     .and_then(|s| s.connection.auth.as_ref())
                                     .is_some_and(|a| a.password_saved)
-                                    && same,
+                                    && same_endpoint,
                             }),
                             proxy_jump: Some(proxy_jump.clone()),
                             defined_in: defined_in.clone(),
@@ -736,14 +737,7 @@ impl Backend {
         let Asset::Vps(server) = &snapshot else {
             return Err(AppError::ipc(IpcErrorId::NotFound));
         };
-        if server.connection.source != ConnectionSource::Managed
-            || (password.is_some()
-                && server
-                    .connection
-                    .auth
-                    .as_ref()
-                    .is_none_or(|a| a.method != AuthMethod::Password))
-        {
+        if server.connection.source != ConnectionSource::Managed || server.connection.auth.is_none() {
             return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
         }
         let value = password.map(SecretString::new).transpose()?;
@@ -784,6 +778,46 @@ impl Backend {
         drop(_writing);
         self.retry_credential_cleanup();
         committed
+    }
+
+    /// P18（F-108 AC3）：仅桌面端 UI 按需读取系统凭据库中保留的原密码（锁外读取、零日志、不写活动记录）。
+    /// 绝不暴露给 cloudlink-guard、Skill 编译器、共享记忆、交接、远程 MCP 或 Hub。
+    pub fn get_saved_password(&self, asset_id: &str) -> Result<Option<String>> {
+        let key = {
+            let db = self.database()?;
+            let saved = db.require_asset(asset_id)?;
+            let server = saved.as_server().ok_or_else(|| AppError::ipc(IpcErrorId::NotFound))?;
+            if server.connection.source != ConnectionSource::Managed {
+                return Ok(None);
+            }
+            match db.password_ref(asset_id)? {
+                Some(key) => key,
+                None => return Ok(None),
+            }
+        };
+        // All state and database locks are released before reading from the OS credential store.
+        let secret = self.credentials.get(&key)?;
+        let Some(secret) = secret else {
+            return Ok(None);
+        };
+        // Re-verify the asset still points to the same password revision after the unlocked read.
+        {
+            let db = self.database()?;
+            let current = match db.get_asset(asset_id)? {
+                Some(asset) => asset,
+                None => return Ok(None),
+            };
+            let Some(server) = current.as_server() else {
+                return Ok(None);
+            };
+            if server.connection.source != ConnectionSource::Managed {
+                return Ok(None);
+            }
+            if db.password_ref(asset_id)?.as_deref() != Some(key.as_str()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(secret.expose().to_string()))
     }
 
     pub(super) fn cleanup_credentials(&self) -> Result<()> {
@@ -890,6 +924,18 @@ impl Backend {
             return Err(AppError::ipc(IpcErrorId::SettingsInvalid));
         }
         Ok(())
+    }
+}
+
+pub(super) fn endpoint_matches(saved: &AssetConnection, input: &ConnectionInput) -> bool {
+    match input {
+        ConnectionInput::Imported { .. } => false,
+        ConnectionInput::Managed { host, port, user, .. } => {
+            saved.source == ConnectionSource::Managed
+                && saved.host.as_ref() == Some(host)
+                && saved.port == Some(*port)
+                && saved.user.as_ref() == Some(user)
+        }
     }
 }
 

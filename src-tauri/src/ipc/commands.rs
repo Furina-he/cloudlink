@@ -200,6 +200,11 @@ pub async fn set_password(state: State<'_, Arc<Backend>>, asset_id: String, pass
 }
 
 #[tauri::command]
+pub async fn get_saved_password(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<Option<String>> {
+    blocking(state, move |backend| backend.get_saved_password(&asset_id)).await
+}
+
+#[tauri::command]
 pub async fn convert_to_key_auth(state: State<'_, Arc<Backend>>, asset_id: String) -> Result<Asset> {
     blocking(state, move |backend| backend.convert_to_key_auth(&asset_id)).await
 }

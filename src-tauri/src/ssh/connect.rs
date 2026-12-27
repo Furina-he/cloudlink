@@ -643,8 +643,8 @@ impl TrustRegistry {
     }
 }
 
-/// 未传新密码、要用已保存的密码时，连接目标必须和保存的记录完全一致（CC-SWITCH 二.4）。
-/// 否则拒绝读取凭据库，绝不把旧目标的密码发往新目标
+/// 未传新密码、要用已保存的密码时，连接目标必须和保存的记录完全一致，且双方认证方式均为 Password（CC-SWITCH 二.4、P18）。
+/// 否则拒绝读取凭据库，绝不把旧目标的密码发往新目标，也不在私钥认证时经 SSH_ASKPASS 发送密码
 pub fn saved_password_allowed(saved: &ServerAsset, req: &ConnectionInput) -> Result<()> {
     let c = &saved.connection;
     let same = match req {
@@ -652,10 +652,11 @@ pub fn saved_password_allowed(saved: &ServerAsset, req: &ConnectionInput) -> Res
             host, port, user, auth, ..
         } => {
             c.source == ConnectionSource::Managed
+                && auth.method == AuthMethod::Password
                 && c.host.as_deref() == Some(host.as_str())
                 && c.port == Some(*port)
                 && c.user.as_deref() == Some(user.as_str())
-                && c.auth.as_ref().map(|a| a.method) == Some(auth.method)
+                && c.auth.as_ref().map(|a| a.method) == Some(AuthMethod::Password)
         }
         ConnectionInput::Imported { .. } => false,
     };
@@ -919,6 +920,24 @@ mod tests {
                     .is_ipc(IpcErrorId::PasswordTargetChanged)
             );
         }
+        // P18: Even if persisted server is Key with retained password, SSH auth must never pull password.
+        let mut key_saved = saved.clone();
+        key_saved.connection.auth.as_mut().unwrap().method = AuthMethod::Key;
+        key_saved.connection.auth.as_mut().unwrap().password_saved = true;
+        let mut key_req = same.clone();
+        if let ConnectionInput::Managed { auth, .. } = &mut key_req {
+            auth.method = AuthMethod::Key;
+        }
+        assert!(
+            saved_password_allowed(&key_saved, &key_req)
+                .unwrap_err()
+                .is_ipc(IpcErrorId::PasswordTargetChanged)
+        );
+        assert!(
+            saved_password_allowed(&key_saved, &same)
+                .unwrap_err()
+                .is_ipc(IpcErrorId::PasswordTargetChanged)
+        );
     }
 
     #[test]

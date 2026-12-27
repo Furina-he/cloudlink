@@ -1,4 +1,4 @@
-// 连接编辑复用既有验证/凭据/Include规则；未保存确认与其他编辑弹窗保持同一底栏（P8 D6）。
+// 连接编辑复用既有验证/凭据/Include规则；未保存确认与其他编辑弹窗保持同一底栏（P8 D6、P18 精修）。
 import { PlugIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 import { FormProvider } from "react-hook-form"
@@ -48,6 +48,14 @@ function ConnectionDialogBody({ asset, onClose }: { asset: ServerAsset; onClose:
       form.reset(formValuesOf(updated), { keepDirtyValues: true })
     }
   }
+  const onPasswordCleared = () => {
+    setInitial((prev) => {
+      if (!prev.connection.auth) return prev
+      const next = structuredClone(prev)
+      if (next.connection.auth) next.connection.auth.passwordSaved = false
+      return next
+    })
+  }
   useEffect(() => () => {
     const s = useConnectionStore.getState()
     if (["running", "host-key"].includes(s.testsByKey[testKey]?.status ?? "")) void s.cancel(testKey).catch(() => undefined)
@@ -55,13 +63,55 @@ function ConnectionDialogBody({ asset, onClose }: { asset: ServerAsset; onClose:
   }, [testKey])
   const runTest = async () => { if (!await conn.run()) { const target = firstError(form.formState.errors); if (target) reveal(target) } }
   const save = () => flow.submit({ after: () => { useConnectionStore.getState().clear(testKey); toast.add({ title: copy.detail.saved }); onClose() } })
+  const hasTestStatus = Boolean(conn.test || converting)
+  const testFailed = conn.test?.status === "failed" && conn.current
+
+  const testBar = managed ? (
+    <div
+      className="flex flex-col gap-2 rounded-[10px] border border-line-2 bg-card-2 px-3 py-2"
+      data-testid="connection-test-bar"
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          {hasTestStatus && !testFailed ? (
+            <TestResult
+              test={conn.test}
+              current={conn.current}
+              method={conn.method}
+              assetId={asset.id}
+              onConvert={canConvert && !flow.confirm ? () => void convert() : undefined}
+            />
+          ) : (
+            <span className="text-xs text-muted-foreground">{copy.test.idleHint}</span>
+          )}
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={flow.saving || converting || !!flow.confirm}
+          onClick={running ? conn.cancel : () => void runTest()}
+        >
+          {running ? <Spinner data-icon="inline-start" aria-hidden /> : <PlugIcon data-icon="inline-start" />}
+          {running ? copy.test.cancel : copy.detail.test}
+        </Button>
+      </div>
+      {testFailed && (
+        <TestResult
+          test={conn.test}
+          current={conn.current}
+          method={conn.method}
+          assetId={asset.id}
+        />
+      )}
+    </div>
+  ) : undefined
 
   return (
     <FormProvider {...form}>
       <DraftDialog
         title={managed ? copy.detail.editConnection : copy.detail.editExport}
         name={asset.name}
-        handle={asset.connection.sshAlias}
         hint={managed ? copy.detail.editor.connectionHint : copy.detail.editExportHint}
         dirty={form.formState.isDirty}
         busy={flow.saving || converting}
@@ -69,10 +119,16 @@ function ConnectionDialogBody({ asset, onClose }: { asset: ServerAsset; onClose:
         saveLabel={managed ? copy.detail.saveConnection : copy.detail.saveExport}
         onClose={onClose}
         onSave={save}
-        actions={managed && <Button type="button" variant="outline" size="sm" disabled={flow.saving || converting || !!flow.confirm} onClick={running ? conn.cancel : () => void runTest()}>{running ? <Spinner data-icon="inline-start" aria-hidden /> : <PlugIcon data-icon="inline-start" />}{running ? copy.test.cancel : copy.detail.test}</Button>}
       >
-        <div inert={!!flow.confirm}><ConnectionEditor asset={initial} ctx={ctx} advancedOpen={advancedOpen} onAdvancedChange={setAdvancedOpen} /></div>
-        {managed && <TestResult test={conn.test} current={conn.current} method={conn.method} assetId={asset.id} onConvert={canConvert && !flow.confirm ? () => void convert() : undefined} />}
+        <ConnectionEditor
+          asset={initial}
+          ctx={ctx}
+          advancedOpen={advancedOpen}
+          onAdvancedChange={setAdvancedOpen}
+          testBar={testBar}
+          fieldsInert={!!flow.confirm}
+          onPasswordCleared={onPasswordCleared}
+        />
         {flow.error && <SaveErrorAlert error={flow.error} onRetry={save} />}
         {flow.confirm?.stage === "unverified" && <Alert><AlertTitle>{copy.serverForm.unverifiedTitle}</AlertTitle><AlertDescription>{copy.serverForm.unverifiedDescription}</AlertDescription><div className="col-span-full flex justify-end gap-2"><Button type="button" autoFocus variant="ghost" size="sm" onClick={flow.cancelConfirm}>{copy.common.cancel}</Button><Button type="button" size="sm" onClick={flow.confirmUnverified}>{copy.serverForm.unverifiedConfirm}</Button></div></Alert>}
         {flow.confirm?.stage === "include" && <Alert><AlertTitle>{copy.include.title}</AlertTitle><AlertDescription>{copy.include.description}</AlertDescription><div className="col-span-full"><IncludeDetails envIds={flow.confirm.envIds} /></div><div className="col-span-full flex justify-end gap-2"><Button type="button" autoFocus variant="ghost" size="sm" onClick={flow.declineInclude}>{copy.include.skip}</Button><Button type="button" size="sm" onClick={() => void flow.acceptInclude()}>{copy.include.add}</Button></div></Alert>}
